@@ -71,7 +71,9 @@ def _block(text, start):
 def lib_symbol(lib, name):
     """The symbol's block from the library, with 'extends' flattened."""
     path = os.path.join(LIB, lib + ".kicad_sym")
-    text = _lib_cache.setdefault(path, open(path).read())
+    if path not in _lib_cache:         # read each library once
+        _lib_cache[path] = open(path).read()
+    text = _lib_cache[path]
     i = text.find(f'(symbol "{name}"')
     if i < 0:
         raise KeyError(f"{lib}:{name}")

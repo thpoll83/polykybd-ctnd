@@ -420,6 +420,13 @@ def main():
         for pat in (r"Single-ended:[^\n]*", r"Multi-point:[^\n]*"):
             m = re.search(pat, log)
             print(m.group(0) if m else log[-2000:])
+        # keep the old board unless the router finished and routed every net
+        if r.returncode != 0:
+            raise SystemExit(f"router exited with {r.returncode}; rig_hat.kicad_pcb not changed")
+        for pat in (r"Single-ended:\s*(\d+)/(\d+) routed", r"Multi-point:\s*(\d+)/(\d+) pads connected"):
+            m = re.search(pat, log)
+            if not m or m.group(1) != m.group(2):
+                raise SystemExit("not every net routed; rig_hat.kicad_pcb not changed")
         board = pcbnew.LoadBoard(out)
     for d in art.GetDrawings():
         if d.GetLayer() == pcbnew.F_SilkS and d.GetClass() == "PCB_SHAPE":

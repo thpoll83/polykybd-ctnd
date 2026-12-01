@@ -822,6 +822,8 @@ def main():
     done = cell_copper(board, netobj)
     nvias, missed = gnd_fanout(board, netobj["GND"], done)
     print(f"GND fan-out: {nvias} vias in all; no spot for {len(missed)} pads {missed[:12]}")
+    if missed:   # a GND pad with neither a via nor a track to the plane
+        raise SystemExit(f"GND pads not joined to the plane: {missed}")
     gnd_plane(board, netobj["GND"])
     # all copper drawn here is fixed: a router may connect to it, not move it
     for t in board.GetTracks():
