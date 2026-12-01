@@ -1,0 +1,8 @@
+*.kicad_prl
+*-backups/
+fp-info-cache
+_autosave-*
+logs/
+__pycache__/
+build/
+.stage-*/
