@@ -26,6 +26,8 @@ Circuits:
 """
 import os
 import re
+import shutil
+import tempfile
 import uuid
 
 LIB = "/usr/share/kicad/symbols"
@@ -903,14 +905,16 @@ def main():
     # no mounting holes: the board sits on the GPIO socket
 
     # write beside OUT, check the netlist, and only then replace OUT
-    tmp = OUT[:-len(".kicad_sch")] + ".tmp.kicad_sch"
-    s.write(tmp)
+    # a staging folder of its own beside OUT, so the same file is written,
+    # checked and moved
+    d = tempfile.mkdtemp(dir=os.path.dirname(os.path.abspath(OUT)), prefix=".stage-")
     try:
+        tmp = os.path.join(d, os.path.basename(OUT))
+        s.write(tmp)
         check_netlist(s, tmp)
         os.replace(tmp, OUT)
     finally:   # a failed check, or kicad-cli failing, leaves OUT as it was
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        shutil.rmtree(d, ignore_errors=True)
     print("wrote", os.path.abspath(OUT))
 
 

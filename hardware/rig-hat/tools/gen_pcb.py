@@ -25,6 +25,7 @@ import re
 import sys
 import subprocess
 import json
+import shutil
 import math
 import tempfile
 
@@ -37,6 +38,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCH = os.path.join(HERE, "..", "rig_hat.kicad_sch")
 PCB = os.path.join(HERE, "..", "rig_hat.kicad_pcb")
 PRO = os.path.join(HERE, "..", "rig_hat.kicad_pro")
+# gen_pcb.py writes the unrouted board here (git-ignored); route_board.py reads
+# it and replaces PCB only with a routed board that passes DRC
+BUILD = os.path.join(HERE, "..", "build")
+UNROUTED = os.path.join(BUILD, "rig_hat.kicad_pcb")
 FPLIB = "/usr/share/kicad/footprints"
 
 # Coordinates are in the Raspberry Pi's frame: (0, 0) is the corner of a standard
@@ -265,11 +270,18 @@ def layout():
         pos[f"R{13 + i}"] = (36.0 + 1.8 * i, 22.3, 90, False)
     return pos
 
-def project_rules():
+def save(path, board):
+    """pcbnew.SaveBoard, stopping when KiCad reports a failed write."""
+    if not pcbnew.SaveBoard(path, board):
+        raise SystemExit(f"KiCad could not save {path}")
+
+
+def project_rules(path=None):
     """SaveBoard rewrites rig_hat.kicad_pro: put the rules and net classes back.
     A standard 2-layer process (JLCPCB): 0.2 mm tracks, 0.15 mm clearance,
     0.6/0.3 mm vias; GND, +3V3, +5V and the light current get 0.4 mm."""
-    pro = json.load(open(PRO))
+    path = path or PRO
+    pro = json.load(open(path))
     rules = pro.setdefault("board", {}).setdefault("design_settings", {}).setdefault("rules", {})
     rules.update({"min_clearance": 0.15, "min_track_width": 0.15, "min_via_diameter": 0.5,
                   "min_through_hole_diameter": 0.3, "min_copper_edge_clearance": EDGE_CLEAR,
@@ -283,7 +295,7 @@ def project_rules():
     ns["classes"] = [default, power]
     ns["netclass_patterns"] = [{"netclass": "Power", "pattern": n}
                                for n in ("GND", "+3V3", "+5V", "/LIGHT_K")]
-    json.dump(pro, open(PRO, "w"), indent=2)
+    json.dump(pro, open(path, "w"), indent=2)
 
 
 def _children(text, start):
@@ -312,14 +324,15 @@ def _children(text, start):
     raise ValueError("unbalanced")
 
 
-def stable_uuids():
+def stable_uuids(path=None):
     """KiCad gives every board item a random uuid and saves the items ordered by
     it. Order the footprints by reference and the drawings by their text, then
     number the uuids, so the same script writes the same file. The footprints'
     links to the schematic are (path ...) entries and stay as they are."""
     import uuid
+    path = path or PCB
     ns = uuid.UUID("6f3c2a1e-6c1b-4d55-9a0e-3b2f6d1c0a02")
-    text_ = open(PCB).read()
+    text_ = open(path).read()
     kids, close = _children(text_, text_.index("("))
     items = [text_[a:b] for a, b in kids]
     strip = lambda t: re.sub(r'\(uuid "[0-9a-f-]{36}"\)', "", t)
@@ -340,7 +353,7 @@ def stable_uuids():
         n[0] += 1
         return f'(uuid "{uuid.uuid5(ns, str(n[0]))}")'
     body = "\n\t".join(re.sub(r'\(uuid "[0-9a-f-]{36}"\)', repl, t) for t in items)
-    open(PCB, "w").write(text_[:kids[0][0]] + body + "\n" + text_[close:])
+    open(path, "w").write(text_[:kids[0][0]] + body + "\n" + text_[close:])
 
 VIA_D, VIA_DRILL, FAN_W = 0.6, 0.3, 0.3     # fan-out via and track, mm
 CLEAR = 0.2                                  # a little above the 0.15 mm rule
@@ -696,13 +709,14 @@ def gnd_plane(board, gnd):
     board.Add(z)
 
 
-def fill_zones():
+def fill_zones(path=None):
     """Fill the zones on the saved board: the filler needs a board loaded from
     disk with its project and connectivity (it crashes on a board built in memory)."""
-    b = pcbnew.LoadBoard(PCB)
+    path = path or PCB
+    b = pcbnew.LoadBoard(path)
     b.BuildConnectivity()
     pcbnew.ZONE_FILLER(b).Fill(b.Zones())
-    pcbnew.SaveBoard(PCB, b)
+    save(path, b)
 
 
 def main():
@@ -828,12 +842,17 @@ def main():
     # all copper drawn here is fixed: a router may connect to it, not move it
     for t in board.GetTracks():
         t.SetLocked(True)
-    pcbnew.SaveBoard(PCB, board)
-    project_rules()
-    fill_zones()
-    stable_uuids()
-    project_rules()   # SaveBoard rewrote the project file again
-    print("wrote", os.path.abspath(PCB))
+    # the unrouted board goes to build/, so a failed routing run leaves the
+    # committed, routed board in place
+    os.makedirs(BUILD, exist_ok=True)
+    pro = UNROUTED[:-len("kicad_pcb")] + "kicad_pro"
+    shutil.copy(PRO, pro)
+    save(UNROUTED, board)
+    project_rules(pro)
+    fill_zones(UNROUTED)
+    stable_uuids(UNROUTED)
+    project_rules(pro)   # SaveBoard rewrote the project file again
+    print("wrote", os.path.abspath(UNROUTED), "(unrouted; route_board.py routes it into rig_hat.kicad_pcb)")
 
 
 if __name__ == "__main__":

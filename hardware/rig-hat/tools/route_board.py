@@ -97,7 +97,12 @@ def trim_dangling(board):
                             joins.append(s)
                 for p in pads[net]:
                     if p.IsOnLayer(layer):
-                        for q, s in ((a, 0.0), (b, 1.0)):
+                        # a pad joins where it overlaps the track: at an end, or
+                        # anywhere along the body (the point nearest its centre)
+                        c = p.GetPosition()
+                        _on, sc = _on_segment((c.x, c.y), a, b, 0)
+                        qc = (round(a[0] + sc * (b[0] - a[0])), round(a[1] + sc * (b[1] - a[1])))
+                        for q, s in ((a, 0.0), (b, 1.0), (qc, sc)):
                             if p.HitTest(pcbnew.VECTOR2I(*q), hw):
                                 joins.append(s)
                 if not joins:
@@ -413,12 +418,14 @@ def main():
         src, out = os.path.join(d, "board.kicad_pcb"), os.path.join(d, "routed.kicad_pcb")
         # the router reads board-level graphics: route without the silkscreen
         # artwork, so it cannot change the routing, and put it back afterwards
-        art = pcbnew.LoadBoard(gen_pcb.PCB)
-        bare = pcbnew.LoadBoard(gen_pcb.PCB)
+        if not os.path.exists(gen_pcb.UNROUTED):
+            raise SystemExit(f"{gen_pcb.UNROUTED} is missing: run gen_pcb.py first")
+        art = pcbnew.LoadBoard(gen_pcb.UNROUTED)
+        bare = pcbnew.LoadBoard(gen_pcb.UNROUTED)
         for d in list(bare.GetDrawings()):
             if d.GetLayer() == pcbnew.F_SilkS and d.GetClass() == "PCB_SHAPE":
                 bare.Delete(d)
-        pcbnew.SaveBoard(src, bare)
+        gen_pcb.save(src, bare)
         for f in (src, out):
             shutil.copy(gen_pcb.PRO, f[:-len("kicad_pcb")] + "kicad_pro")
         r = subprocess.run(["python3", "py_router/route.py", src, out, "--nets", "*", "!GND", *RULES],
@@ -442,36 +449,35 @@ def main():
     print("trimmed", trim_dangling(board), "track ends")
     # a straightened chain can free the space another chain needs: repeat until
     # a pass changes nothing
-    last = None
-    for n in range(1, 9):
+    def segments():
+        return sum(1 for t in board.GetTracks() if t.GetClass() != "PCB_VIA")
+    for n in range(1, 9):   # at most 8 passes
+        before = segments()
         b4, af, rv = pull_tight(board)
-        print(f"pull tight pass {n}: {b4} segments in chains -> {af}; {rv} chains put back after the final check")
-        if af == b4 or (last is not None and af >= last):   # no gain over the last pass
+        after = segments()   # counted on the board, after the final clearance check
+        print(f"pull tight pass {n}: {before} -> {after} track segments; {rv} chains put back after the final check")
+        if after >= before:
             break
-        last = af
         trim_dangling(board)
     publish(board)
 
 
 def publish(board):
-    """Finish the board in a staging folder (rules, zone fill, uuids), check it
-    with DRC against the schematic, and replace rig_hat.kicad_pcb only when the
-    check finds nothing: an interrupted or failed run leaves the old board."""
+    """Finish the board in a staging folder beside rig_hat.kicad_pcb (rules,
+    zone fill, uuids), check it with DRC against the schematic, and only then
+    move it over rig_hat.kicad_pcb with an atomic rename: a failed or
+    interrupted run leaves the old board."""
     pcb, pro = gen_pcb.PCB, gen_pcb.PRO
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(pcb)), prefix=".stage-") as d:
         stage = os.path.join(d, os.path.basename(pcb))
         stage_pro = stage[:-len("kicad_pcb")] + "kicad_pro"
         shutil.copy(pro, stage_pro)
         shutil.copy(gen_pcb.SCH, stage[:-len("kicad_pcb")] + "kicad_sch")
-        gen_pcb.PCB, gen_pcb.PRO = stage, stage_pro
-        try:
-            pcbnew.SaveBoard(stage, board)
-            gen_pcb.project_rules()
-            gen_pcb.fill_zones()
-            gen_pcb.stable_uuids()
-            gen_pcb.project_rules()
-        finally:
-            gen_pcb.PCB, gen_pcb.PRO = pcb, pro
+        gen_pcb.save(stage, board)
+        gen_pcb.project_rules(stage_pro)
+        gen_pcb.fill_zones(stage)
+        gen_pcb.stable_uuids(stage)
+        gen_pcb.project_rules(stage_pro)
         report = os.path.join(d, "drc.txt")
         r = subprocess.run(["kicad-cli", "pcb", "drc", "--severity-all", "--schematic-parity",
                             "-o", report, stage], capture_output=True, text=True)
@@ -480,9 +486,9 @@ def publish(board):
         if r.returncode != 0 or len(found) != 3 or any(n != "0" for n, _ in found):
             print(out[-2000:])
             raise SystemExit("DRC of the routed board is not clean; rig_hat.kicad_pcb not changed")
-        shutil.copy(stage, pcb)
+        os.replace(stage, pcb)
+        os.replace(stage_pro, pro)
     print("wrote", os.path.abspath(pcb), "(DRC 0, parity 0, 0 unconnected)")
-
 
 if __name__ == "__main__":
     main()

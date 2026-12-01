@@ -107,7 +107,8 @@ def outline_texts(board, items, face, bold=True):
         t.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_LEFT)
         t.SetPosition(pcbnew.VECTOR2I(0, mm(10 * i)))     # apart, to tell them by position
         tb.Add(t)
-    pcbnew.SaveBoard(path, tb)
+    if not pcbnew.SaveBoard(path, tb):
+        raise SystemExit(f"KiCad could not save the scratch board {path}")
     src = open(path).read()
     assert "(font\n" in src, "unexpected text format in the scratch board"
     src = src.replace("(font\n", f'(font\n(face "{face}") (bold {"yes" if bold else "no"})\n')

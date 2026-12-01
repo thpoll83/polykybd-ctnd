@@ -4,3 +4,5 @@ fp-info-cache
 _autosave-*
 logs/
 __pycache__/
+build/
+.stage-*/

@@ -165,15 +165,25 @@ silkscreen and 3 mm without; they leave out the pads, the parts and the labels.
 
 ## Regenerate and check
 
-All three KiCad files are generated. Change the scripts, not the KiCad files:
+All three KiCad files are generated. Change the scripts, not the KiCad files.
+The scripts need the Python that imports `pcbnew` (KiCad's own) with Shapely 2
+installed in it (Ubuntu 24.04: `apt install python3-shapely`, version 2.0;
+Shapely 1.8 does not work). Run the steps in a subshell that stops at the first
+failure, so a rejected schematic is not built on:
 
 ```bash
-python3 tools/gen_schematic.py     # rig_hat.kicad_sch; replaced only if every pin is on its net
-python3 tools/gen_pcb.py           # rig_hat.kicad_pcb: placement, cell copper, lanes, GND plane; the rules in rig_hat.kicad_pro
-python3 tools/route_board.py /path/to/KiCadRoutingTools   # routes the rest; replaces rig_hat.kicad_pcb only if its DRC is clean
-kicad-cli sch erc --severity-all rig_hat.kicad_sch
-kicad-cli pcb drc --severity-all --schematic-parity rig_hat.kicad_pcb
+(
+  set -e
+  python3 tools/gen_schematic.py   # rig_hat.kicad_sch; replaced only if every pin is on its net
+  python3 tools/gen_pcb.py         # build/rig_hat.kicad_pcb: placement, cell copper, lanes, GND plane (unrouted)
+  python3 tools/route_board.py /path/to/KiCadRoutingTools   # routes it; replaces rig_hat.kicad_pcb only if its DRC is clean
+  kicad-cli sch erc --severity-all --exit-code-violations rig_hat.kicad_sch
+  kicad-cli pcb drc --severity-all --schematic-parity --exit-code-violations rig_hat.kicad_pcb
+)
 ```
+
+`gen_pcb.py` writes to the git-ignored `build/` folder, so the committed board
+stays routed until `route_board.py` replaces it with one that passes DRC.
 
 The schematic is one A1 sheet with a framed group per functional block. Inside
 a group the pins of a net are joined by wires; a net that leaves its group has a
