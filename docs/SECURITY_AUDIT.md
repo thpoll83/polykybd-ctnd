@@ -79,7 +79,7 @@ signing the firmware image alone was not enough.**
 | HOST-7 | Game bind-file reader (`game_assets/key_files.py`, TF2 and Apex): the bind-line regex backtracked exponentially on a line of backslashes, stalling the game-art build thread | host | ✅ fixed in host [#916](https://github.com/thpoll83/PolyKybdHost/pull/916) before merge |
 | SCAN-6 | 2026-11-23 Aikido on PolyKybdHost: two `yaml.load` calls flagged as unsafe (B506), already `CSafeLoader`/`SafeLoader` on our own specs | host | ✅ checked, not vulnerable; changed to `yaml.safe_load` anyway, host [#1016](https://github.com/thpoll83/PolyKybdHost/pull/1016) (`0bdb99e`) |
 | HOST-8 | 2026-11-23 Aikido on PolyKybdHost: Pillow 12.x CVEs (58 listed). Floor is 13.0.0 on Python 3.11+; Python 3.10 cannot install Pillow 13 | host | 🟡 3.11+ fixed once bootstrap's pip install succeeds (a failed install keeps 12.x until a later launch); 3.10 stays on 12.x, accepted and logged at startup. 🔲 `zerofish` pin (12.2.0) not touched |
-| HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 28 tools and 25 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`) |
+| HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 41 tools and 34 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned) |
 
 ---
 
@@ -289,7 +289,20 @@ not move: the server can do only what the same user can already do with `polyctl
   one; the loader skips an assistant file whose id another script has. `get_tutorial`
   returns a script's text, never its path. `ring_key` asks for 1 to 255 rings, never
   "until cancelled", and is refused while a tutorial runs.
-- **Methods it can reach:** `tools.TOOL_METHODS` names 25 control methods. `HostLink.call()`
+- **Keys, combos, macros and lighting (2026-12-01).** The tools `set_keys`, `swap_keys`,
+  `list_changes`, `undo`, `get_lighting`, `set_lighting`, `list_combos`, `set_combo`,
+  `set_tap_dance`, `clear_combo`, `list_macros`, `set_macro` and `clear_macro` were
+  added. Keys, combos and macros are written only through `assistant.*` control
+  methods: the host checks every change of a call before the first write, puts earlier
+  keys back after a failed write, and logs the call in
+  `assistant_changes.json` (newest 100 changes) for `undo`. `keymap.set`, `combos.set`
+  and `macro.*` are off the allow-list. A macro can type a password, so
+  `assistant.macros` returns labels and sizes only, and `set_macro` overwrites a macro
+  that is not empty only with `replace: true`. The log keeps a replaced macro's text in
+  the config folder for undo; no tool returns it. The new risk: an injected prompt can
+  set a macro that types text, or a combo, on the user's keyboard; `list_changes` and
+  `undo` show and revert it.
+- **Methods it can reach:** `tools.TOOL_METHODS` names 34 control methods. `HostLink.call()`
   refuses every other method before it sends anything, and `settings.get` only for
   `brightness_set_daylight_dependent`. It never reaches `fw.*`, `fontpack.*`, `doom.*`,
   `update.install`, `host.shutdown`, `keymap.reset`, `commands.execute`, `settings.set`,
