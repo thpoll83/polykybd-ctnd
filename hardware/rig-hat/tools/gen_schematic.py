@@ -506,12 +506,16 @@ class Sch:
             stops[n] |= {a, b}
         for p, n in list(self.pins.items()) + list(self.labels.items()):
             stops[n].add(p)
-        split = []
+        split, spans = [], set()
         for a, b, n in self.wires:
             inner = sorted((p for p in stops[n] if _on_seg(p, a, b)),
                            key=lambda p: abs(p[0] - a[0]) + abs(p[1] - a[1]))
             pts = [a] + inner + [b]
-            split += [(p, q, n) for p, q in zip(pts, pts[1:])]
+            for p, q in zip(pts, pts[1:]):
+                key = (n, frozenset((p, q)))     # each span once, in either direction
+                if key not in spans:
+                    spans.add(key)
+                    split.append((p, q, n))
         self.wires = split
         for a, b, n in self.wires:
             self.items.append(f'  (wire (pts (xy {a[0]:.2f} {a[1]:.2f}) (xy {b[0]:.2f} {b[1]:.2f}))\n'
@@ -897,18 +901,25 @@ def main():
 
     # no mounting holes: the board sits on the GPIO socket
 
-    s.write(OUT)
-    check_netlist(s)
+    # write beside OUT, check the netlist, and only then replace OUT
+    tmp = OUT[:-len(".kicad_sch")] + ".tmp.kicad_sch"
+    s.write(tmp)
+    try:
+        check_netlist(s, tmp)
+    except SystemExit:
+        os.remove(tmp)
+        raise
+    os.replace(tmp, OUT)
     print("wrote", os.path.abspath(OUT))
 
 
-def check_netlist(s):
+def check_netlist(s, path):
     """The written schematic must connect exactly the pins main() asked for."""
     import subprocess
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "n.net")
-        subprocess.run(["kicad-cli", "sch", "export", "netlist", "-o", out, OUT], check=True,
+        subprocess.run(["kicad-cli", "sch", "export", "netlist", "-o", out, path], check=True,
                        capture_output=True)
         text = open(out).read()
     got = {}

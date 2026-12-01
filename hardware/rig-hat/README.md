@@ -76,7 +76,7 @@ RUN, J11 right BOOTSEL). Without a jumper the line has no capacitor.
 
 Every header pin has its signal name in the silkscreen.
 
-The light pads (J2, 0.9 mm holes for wires up to 0.5 mm²) sit between the
+The light pads (J2, 1.1 mm drills for wires up to 0.5 mm², 0.9 mm conductor) sit between the
 RUN/BOOTSEL header J7 and the GPIO socket's 5 V pins, with the switch below them. They take a 5 V LED strip
 that limits its own current (one with built-in resistors and no controller):
 
@@ -168,9 +168,9 @@ silkscreen and 3 mm without; they leave out the pads, the parts and the labels.
 All three KiCad files are generated. Change the scripts, not the KiCad files:
 
 ```bash
-python3 tools/gen_schematic.py     # rig_hat.kicad_sch; stops if a pin is not on its net
+python3 tools/gen_schematic.py     # rig_hat.kicad_sch; replaced only if every pin is on its net
 python3 tools/gen_pcb.py           # rig_hat.kicad_pcb: placement, cell copper, lanes, GND plane; the rules in rig_hat.kicad_pro
-python3 tools/route_board.py /path/to/KiCadRoutingTools   # routes the rest into rig_hat.kicad_pcb
+python3 tools/route_board.py /path/to/KiCadRoutingTools   # routes the rest; replaces rig_hat.kicad_pcb only if its DRC is clean
 kicad-cli sch erc --severity-all rig_hat.kicad_sch
 kicad-cli pcb drc --severity-all --schematic-parity rig_hat.kicad_pcb
 ```
@@ -185,7 +185,10 @@ polygons, so the board file needs no font, but regenerating it does.
 `route_board.py` routes a copy without the silkscreen shapes, because the router
 reads board graphics, and copies them back onto the routed board.
 
-Made with KiCad 9.0.9 and [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)
+Made with KiCad 9.0.9 with the 8.0.9 footprint and symbol libraries (Ubuntu
+packages kicad-footprints and kicad-symbols 8.0.9). The 9.0.9 libraries
+differ, for example in J2's drill (1.15 mm instead of 1.1 mm), so regenerate
+with the same libraries to get the same files. Also used: [KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)
 0.24.2 (commit be713c5; `python3 build_router.py` builds its router). The same
 input gives the same files.
 
@@ -204,7 +207,9 @@ plane for every other SMD pad on GND.
 `route_board.py` routes the remaining 85 nets (GPIO socket, connectors, drivers,
 debug switches, ADC, light) with KiCadRoutingTools at the project's rules: 0.2 mm
 tracks, 0.15 mm clearance, 1.5 mm to the board edge, 0.6/0.3 mm vias, 0.3 mm for
-+3V3 and 0.5 mm for the light current. It lowers no rule (`--escalation off`) and moves no locked copper.
++3V3 and 0.5 mm for the light current. It lowers no rule (`--escalation off`) and moves no locked copper; the
+cleanup only shortens the ends of the locked lanes and buses that join nothing
+past their last pin.
 Then it shortens every track end that joins nothing and pulls the router's
 tracks tight: each chain of segments between two branch points becomes as few
 horizontal, vertical and 45 deg segments as the clearances allow. It repeats

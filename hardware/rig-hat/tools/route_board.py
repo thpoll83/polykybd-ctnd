@@ -49,7 +49,12 @@ def trim_dangling(board):
     """Shorten each track end that touches no pad, via or other track of its
     net back to the last point where something joins it; delete a track that
     nothing joins, and a via that joins copper on one layer only. Works on copies of the coordinates and applies the edits
-    after each pass, until a pass changes nothing. Returns the number of edits."""
+    after each pass, until a pass changes nothing. Returns the number of edits.
+
+    This includes the locked copper of gen_pcb.py: its lanes and buses run the
+    full height of a cell column, and their ends past the last pin that uses
+    them join nothing. Only such ends are shortened; locked copper is never
+    moved or rerouted."""
     from collections import defaultdict
     pads = defaultdict(list)
     for f in board.GetFootprints():
@@ -70,11 +75,12 @@ def trim_dangling(board):
             if net == 0:
                 continue
             for i, (t, a, b, layer, hw) in enumerate(tr[net]):
-                # copper joins where it overlaps: a via within its radius of the
-                # centre line, another track's end within half a width
+                # copper joins where it overlaps: a via within its radius plus
+                # half the width of the centre line, another track's end within
+                # both half widths
                 joins = []
                 for v, vr, _ in vi[net]:
-                    on, s = _on_segment(v, a, b, vr)
+                    on, s = _on_segment(v, a, b, vr + hw)
                     if on:
                         joins.append(s)
                 for j, (_, oa, ob, ol, ohw) in enumerate(tr[net]):
@@ -442,12 +448,38 @@ def main():
             break
         last = af
         trim_dangling(board)
-    pcbnew.SaveBoard(gen_pcb.PCB, board)
-    gen_pcb.project_rules()
-    gen_pcb.fill_zones()
-    gen_pcb.stable_uuids()
-    gen_pcb.project_rules()
-    print("wrote", os.path.abspath(gen_pcb.PCB))
+    publish(board)
+
+
+def publish(board):
+    """Finish the board in a staging folder (rules, zone fill, uuids), check it
+    with DRC against the schematic, and replace rig_hat.kicad_pcb only when the
+    check finds nothing: an interrupted or failed run leaves the old board."""
+    pcb, pro = gen_pcb.PCB, gen_pcb.PRO
+    with tempfile.TemporaryDirectory() as d:
+        stage = os.path.join(d, os.path.basename(pcb))
+        stage_pro = stage[:-len("kicad_pcb")] + "kicad_pro"
+        shutil.copy(pro, stage_pro)
+        shutil.copy(gen_pcb.SCH, stage[:-len("kicad_pcb")] + "kicad_sch")
+        gen_pcb.PCB, gen_pcb.PRO = stage, stage_pro
+        try:
+            pcbnew.SaveBoard(stage, board)
+            gen_pcb.project_rules()
+            gen_pcb.fill_zones()
+            gen_pcb.stable_uuids()
+            gen_pcb.project_rules()
+        finally:
+            gen_pcb.PCB, gen_pcb.PRO = pcb, pro
+        report = os.path.join(d, "drc.txt")
+        r = subprocess.run(["kicad-cli", "pcb", "drc", "--severity-all", "--schematic-parity",
+                            "-o", report, stage], capture_output=True, text=True)
+        out = r.stdout + r.stderr
+        found = re.findall(r"Found (\d+) (violations|unconnected items|schematic parity issues)", out)
+        if r.returncode != 0 or len(found) != 3 or any(n != "0" for n, _ in found):
+            print(out[-2000:])
+            raise SystemExit("DRC of the routed board is not clean; rig_hat.kicad_pcb not changed")
+        shutil.copy(stage, pcb)
+    print("wrote", os.path.abspath(pcb), "(DRC 0, parity 0, 0 unconnected)")
 
 
 if __name__ == "__main__":
