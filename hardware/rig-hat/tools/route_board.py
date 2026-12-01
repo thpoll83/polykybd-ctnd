@@ -51,10 +51,12 @@ def trim_dangling(board):
     nothing joins, and a via that joins copper on one layer only. Works on copies of the coordinates and applies the edits
     after each pass, until a pass changes nothing. Returns the number of edits.
 
-    This includes the locked copper of gen_pcb.py: its lanes and buses run the
-    full height of a cell column, and their ends past the last pin that uses
-    them join nothing. Only such ends are shortened; locked copper is never
-    moved or rerouted."""
+    Locked copper from gen_pcb.py is treated the same way: a locked track end
+    that joins nothing is shortened, a locked track that joins nothing at all
+    is deleted, and so is a locked non-GND via with copper on one layer only.
+    In practice this shortens the lanes and buses, which run the full height
+    of a cell column, past the last pin that uses them. Locked copper is never
+    moved, widened or rerouted."""
     from collections import defaultdict
     pads = defaultdict(list)
     for f in board.GetFootprints():

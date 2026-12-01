@@ -482,23 +482,6 @@ class Sch:
                     self._label_at(net, stub, outward=out)
                 else:
                     self._label_at(net, key, outward=out)
-        # junctions where three or more ends meet, or a wire ends on another
-        cnt = defaultdict(int)
-        nets_at = {}
-        for a, b, n in self.wires:
-            for p in (a, b):
-                cnt[p] += 1
-                nets_at[p] = n
-        for p, n in self.pins.items():
-            if p in cnt:
-                cnt[p] += 1
-        for p in list(cnt):
-            for a, b, n in self.wires:
-                if n == nets_at[p] and _on_seg(p, a, b):
-                    cnt[p] += 2
-        for p, c in cnt.items():
-            if c >= 3:
-                self.items.append(f'  (junction (at {p[0]:.2f} {p[1]:.2f}) (diameter 0) (color 0 0 0 0) (uuid "{uid()}"))')
         # split every wire where a wire end, a pin or a label of its net lies on it,
         # so each connection is end to end (kicad-cli joins a T only at one junction)
         stops = defaultdict(set)
@@ -517,6 +500,24 @@ class Sch:
                     spans.add(key)
                     split.append((p, q, n))
         self.wires = split
+        # junctions where three or more ends meet (after the split and the dedupe,
+        # so a span written twice does not count twice)
+        cnt = defaultdict(int)
+        nets_at = {}
+        for a, b, n in self.wires:
+            for p in (a, b):
+                cnt[p] += 1
+                nets_at[p] = n
+        for p, n in self.pins.items():
+            if p in cnt:
+                cnt[p] += 1
+        for p in list(cnt):
+            for a, b, n in self.wires:
+                if n == nets_at[p] and _on_seg(p, a, b):
+                    cnt[p] += 2
+        for p, c in cnt.items():
+            if c >= 3:
+                self.items.append(f'  (junction (at {p[0]:.2f} {p[1]:.2f}) (diameter 0) (color 0 0 0 0) (uuid "{uid()}"))')
         for a, b, n in self.wires:
             self.items.append(f'  (wire (pts (xy {a[0]:.2f} {a[1]:.2f}) (xy {b[0]:.2f} {b[1]:.2f}))\n'
                               f'    (stroke (width 0) (type default)) (uuid "{uid()}"))')
@@ -906,10 +907,10 @@ def main():
     s.write(tmp)
     try:
         check_netlist(s, tmp)
-    except SystemExit:
-        os.remove(tmp)
-        raise
-    os.replace(tmp, OUT)
+        os.replace(tmp, OUT)
+    finally:   # a failed check, or kicad-cli failing, leaves OUT as it was
+        if os.path.exists(tmp):
+            os.remove(tmp)
     print("wrote", os.path.abspath(OUT))
 
 

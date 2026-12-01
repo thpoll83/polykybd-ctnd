@@ -208,8 +208,8 @@ plane for every other SMD pad on GND.
 debug switches, ADC, light) with KiCadRoutingTools at the project's rules: 0.2 mm
 tracks, 0.15 mm clearance, 1.5 mm to the board edge, 0.6/0.3 mm vias, 0.3 mm for
 +3V3 and 0.5 mm for the light current. It lowers no rule (`--escalation off`) and moves no locked copper; the
-cleanup only shortens the ends of the locked lanes and buses that join nothing
-past their last pin.
+cleanup shortens or deletes copper, locked or not, only where it joins nothing
+(in practice the ends of the locked lanes and buses past their last pin).
 Then it shortens every track end that joins nothing and pulls the router's
 tracks tight: each chain of segments between two branch points becomes as few
 horizontal, vertical and 45 deg segments as the clearances allow. It repeats
