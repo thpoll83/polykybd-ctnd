@@ -79,7 +79,7 @@ signing the firmware image alone was not enough.**
 | HOST-7 | Game bind-file reader (`game_assets/key_files.py`, TF2 and Apex): the bind-line regex backtracked exponentially on a line of backslashes, stalling the game-art build thread | host | ✅ fixed in host [#916](https://github.com/thpoll83/PolyKybdHost/pull/916) before merge |
 | SCAN-6 | 2026-11-23 Aikido on PolyKybdHost: two `yaml.load` calls flagged as unsafe (B506), already `CSafeLoader`/`SafeLoader` on our own specs | host | ✅ checked, not vulnerable; changed to `yaml.safe_load` anyway, host [#1016](https://github.com/thpoll83/PolyKybdHost/pull/1016) (`0bdb99e`) |
 | HOST-8 | 2026-11-23 Aikido on PolyKybdHost: Pillow 12.x CVEs (58 listed). Floor is 13.0.0 on Python 3.11+; Python 3.10 cannot install Pillow 13 | host | 🟡 3.11+ fixed once bootstrap's pip install succeeds (a failed install keeps 12.x until a later launch); 3.10 stays on 12.x, accepted and logged at startup. 🔲 `zerofish` pin (12.2.0) not touched |
-| HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 41 tools and 34 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned) |
+| HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 41 tools and 34 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned; no line break or tab in an assistant's macro) |
 
 ---
 
@@ -302,6 +302,15 @@ not move: the server can do only what the same user can already do with `polyctl
   the config folder for undo; no tool returns it. The new risk: an injected prompt can
   set a macro that types text, or a combo, on the user's keyboard; `list_changes` and
   `undo` show and revert it.
+- **No line break in an assistant's macro (2026-12-01).** A line break types Enter, so
+  an injected prompt could put a command plus Enter on a key, and one key press in a
+  terminal would run it. `assistant.macro.set` refuses text with a line break (`\n`,
+  `\r`) or a tab, so the macro only types the text and the user presses Enter after
+  seeing it. The macro text path has no modifier chords (GUI+R and similar are not
+  expressible). Tray → Maintenance → "Made by AI assistants" shows each macro an
+  assistant wrote, its text and the keys that play it, with Remove; that text comes
+  from `assistant.macro.review`, which is not on the MCP allow-list. A notification
+  on each such write is planned with the notification area.
 - **Methods it can reach:** `tools.TOOL_METHODS` names 34 control methods. `HostLink.call()`
   refuses every other method before it sends anything, and `settings.get` only for
   `brightness_set_daylight_dependent`. It never reaches `fw.*`, `fontpack.*`, `doom.*`,
