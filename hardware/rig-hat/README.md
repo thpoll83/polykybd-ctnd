@@ -195,6 +195,17 @@ polygons, so the board file needs no font, but regenerating it does.
 `route_board.py` routes a copy without the silkscreen shapes, because the router
 reads board graphics, and copies them back onto the routed board.
 
+The back silkscreen is added to the finished board in place by
+`tools/back_silk_art.py`: the Pi area as 45° stripes on the same lines as the
+front, and above it the keycap star explosion of the PolyKybd T-shirt
+(`merch/tshirt/polykybd-tee-star-explosion.svg` in the PolyKybd repo), mirrored
+to read from the back. Keycaps that would touch a pad are left out. Its shapes
+are in the group `back_silk_art`, which a second run replaces:
+
+```bash
+python3 tools/back_silk_art.py rig_hat.kicad_pcb /path/to/PolyKybd/merch/tshirt/polykybd-tee-star-explosion.svg
+```
+
 Made with KiCad 9.0.9 with the 8.0.9 footprint and symbol libraries (Ubuntu
 packages kicad-footprints and kicad-symbols 8.0.9). The 9.0.9 libraries
 differ, for example in J2's drill (1.15 mm instead of 1.1 mm), so regenerate
