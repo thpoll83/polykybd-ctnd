@@ -16,7 +16,6 @@ smaller than MIN_GLYPH are drawn without their glyph (the glyph strokes would
 be under the 0.15 mm silk minimum), and keycaps under MIN_TILE are left out."""
 import math
 import re
-import shutil
 import sys
 
 import pcbnew
@@ -217,8 +216,6 @@ def stripes(area):
 
 
 def main(board_path, svg_path):
-    pro = board_path[:-len("kicad_pcb")] + "kicad_pro"
-    shutil.copy(pro, pro + ".keep")          # SaveBoard rewrites the project file
     board = pcbnew.LoadBoard(board_path)
     remove_old(board)
     group = pcbnew.PCB_GROUP(board)
@@ -258,9 +255,8 @@ def main(board_path, svg_path):
         else:
             add_poly(board, group, o)
             n_tile += 1
-    if not pcbnew.SaveBoard(board_path, board):
+    if not pcbnew.SaveBoard(board_path, board, True):   # True: leave the project file as it is
         raise SystemExit(f"KiCad could not save {board_path}")
-    shutil.move(pro + ".keep", pro)
     print(f"scale {s:.4f}: {n_glyph} keycaps with glyph, {n_tile} without; Pi hatch on {SILK}")
 
 
