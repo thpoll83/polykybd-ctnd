@@ -45,7 +45,7 @@ window: 25 graded HIL or apply jobs failed, 22 of them for a rig or unexplained 
   replies also time out, so the master does not answer HID for more than 10 s.
 - **Class:** unexplained. It happened in 7 of more than 40 apply jobs. The console is
   stopped during the firmware-update section, so the log has nothing from the keyboard for that
-  window. Three of the five predate the runtime combos (1.13.3), so they are not the cause.
+  window. Three of the seven predate the runtime combos (1.13.3), so they are not the cause.
 - **Each time the next apply run on the same firmware passed:** 10-23, the 11-07 08:37
   dispatch, 11-09, 43394412385 on 11-13, attempt a2 of 44313791801 on 11-18,
   46143149474 on 11-28 and attempt a2 of 46970217517 on 12-02.
