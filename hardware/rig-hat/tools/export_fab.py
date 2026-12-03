@@ -23,6 +23,7 @@ disagree on a part's reference or value; nothing is
 written then. Every file is made in a staging folder in Gerber/, which then
 replaces the output folder by a rename; the previous output is restored if that fails."""
 import csv
+import hashlib
 import os
 import shutil
 import subprocess
@@ -50,6 +51,11 @@ def natural(ref):
     return head, int(ref[len(head):] or 0)
 
 
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
 def check(board, sch):
     """The board and the schematic have the same references and values, and every
     part the fab places has an LCSC number. Returns the BOM groups."""
@@ -74,6 +80,9 @@ def check(board, sch):
 
 def main(name):
     out = os.path.join("Gerber", name)
+    # each kicad-cli call reads the board file again: a save during the run would mix two
+    # versions of the board in one export, so the file must be unchanged at the end
+    board_sha = digest(BOARD)
     with tempfile.TemporaryDirectory() as d:
         # first the checks: nothing is written while the board and schematic disagree
         net = os.path.join(d, "net.xml")
@@ -91,6 +100,8 @@ def main(name):
         os.chmod(stage, 0o755)
         try:
             write_all(d, stage, name, groups)
+            if digest(BOARD) != board_sha:
+                sys.exit(f"{BOARD} was saved during the export: run it again")
         except BaseException:
             shutil.rmtree(stage, ignore_errors=True)
             raise
