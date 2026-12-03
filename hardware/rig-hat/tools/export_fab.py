@@ -11,13 +11,19 @@
 
     python3 tools/export_fab.py [NAME]       (default RigHat_A, run in hardware/rig-hat)
 
+NAME names the output folder and files (one per board revision); the board is
+always rig_hat.kicad_pcb in the current folder.
+
 Parts marked DNP (the hand-soldered connectors) are left out of the BOM and the
-placement files, as the toolkit's "EXCLUDE DNP" does. The board has no LCSC
-part numbers yet, so that column is empty."""
+placement files, as the toolkit's "EXCLUDE DNP" does; so are footprints marked
+"exclude from BOM / position files" (J2, the light's wire pads). The LCSC part
+numbers come from the schematic's LCSC fields, by reference: the board's
+footprints do not have them. The export stops if the board and the schematic
+disagree on a part's reference or value."""
 import csv
 import os
-import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 import sys
 import tempfile
 import zipfile
@@ -25,6 +31,7 @@ import zipfile
 import pcbnew
 
 BOARD = "rig_hat.kicad_pcb"
+SCHEMATIC = "rig_hat.kicad_sch"
 LAYERS = ("F.Cu,In1.Cu,In2.Cu,B.Cu,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,"
           "F.Mask,B.Mask,Edge.Cuts")
 
@@ -54,6 +61,12 @@ def main(name):
             "--exclude-dnp", "-o", pos, BOARD)
         run("pcb", "export", "ipcd356", "-o", os.path.join(out, "netlist.ipc"), BOARD)
         rows = list(csv.DictReader(open(pos)))
+        net = os.path.join(d, "net.xml")
+        run("sch", "export", "netlist", "--format", "kicadxml", "-o", net, SCHEMATIC)
+        sch = {}
+        for c in ET.parse(net).getroot().iter("comp"):
+            fields = {f.get("name"): (f.text or "") for f in c.iter("field")}
+            sch[c.get("ref")] = (c.findtext("value") or "", fields.get("LCSC", ""))
 
     with open(os.path.join(out, name + "_positions.csv"), "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
@@ -66,8 +79,12 @@ def main(name):
     for fp in board.GetFootprints():
         if fp.IsDNP() or fp.IsExcludedFromBOM():
             continue
-        fields = {f.GetName(): f.GetText() for f in fp.GetFields()}
-        lcsc = next((v for k, v in fields.items() if "lcsc" in k.lower()), "")
+        ref = fp.GetReference()
+        if ref not in sch or sch[ref][0] != fp.GetValue():
+            sys.exit(f"{ref}: board value {fp.GetValue()!r}, schematic {sch.get(ref)!r}: update the board first")
+        lcsc = sch[ref][1]
+        if not lcsc:
+            sys.exit(f"{ref}: no LCSC number in the schematic")
         key = (str(fp.GetFPID().GetLibItemName()), fp.GetValue(), lcsc)
         groups.setdefault(key, []).append(fp.GetReference())
 
