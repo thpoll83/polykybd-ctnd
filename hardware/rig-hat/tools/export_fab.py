@@ -19,9 +19,11 @@ placement files, as the toolkit's "EXCLUDE DNP" does; so are footprints marked
 "exclude from BOM / position files" (J2, the light's wire pads). The LCSC part
 numbers come from the schematic's LCSC fields, by reference: the board's
 footprints do not have them. The export stops if the board and the schematic
-disagree on a part's reference or value."""
+disagree on a part's reference or value; nothing is
+written then, and the output folder is replaced only after every file is made."""
 import csv
 import os
+import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 import sys
@@ -42,65 +44,82 @@ def run(*args):
         sys.exit(r.stdout + r.stderr)
 
 
+def natural(ref):
+    head = ref.rstrip("0123456789")
+    return head, int(ref[len(head):] or 0)
+
+
+def check(board, sch):
+    """The board and the schematic have the same references and values, and every
+    part the fab places has an LCSC number. Returns the BOM groups."""
+    on_board = {fp.GetReference(): fp for fp in board.GetFootprints()}
+    missing = sorted(set(sch) - set(on_board), key=natural)
+    extra = sorted(set(on_board) - set(sch), key=natural)
+    if missing or extra:
+        sys.exit(f"board and schematic differ: only in the schematic {missing}, "
+                 f"only on the board {extra}: update the board first")
+    groups = {}
+    for ref, fp in on_board.items():
+        if sch[ref][0] != fp.GetValue():
+            sys.exit(f"{ref}: board value {fp.GetValue()!r}, schematic {sch[ref][0]!r}: update the board first")
+        if fp.IsDNP() or fp.IsExcludedFromBOM():
+            continue
+        lcsc = sch[ref][1]
+        if not lcsc:
+            sys.exit(f"{ref}: no LCSC number in the schematic")
+        groups.setdefault((str(fp.GetFPID().GetLibItemName()), fp.GetValue(), lcsc), []).append(ref)
+    return groups
+
+
 def main(name):
     out = os.path.join("Gerber", name)
-    os.makedirs(out, exist_ok=True)
     with tempfile.TemporaryDirectory() as d:
-        g = os.path.join(d, "gerber")
-        os.makedirs(g)
-        run("pcb", "export", "gerbers", "--layers", LAYERS, "--subtract-soldermask",
-            "-o", g + "/", BOARD)
-        run("pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th",
-            "--generate-map", "--map-format", "gerberx2", "-o", g + "/", BOARD)
-        with zipfile.ZipFile(os.path.join(out, name + ".zip"), "w", zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(os.listdir(g)):
-                if not f.endswith(".gbrjob"):
-                    z.write(os.path.join(g, f), f)
-        pos = os.path.join(d, "pos.csv")
-        run("pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
-            "--exclude-dnp", "-o", pos, BOARD)
-        run("pcb", "export", "ipcd356", "-o", os.path.join(out, "netlist.ipc"), BOARD)
-        rows = list(csv.DictReader(open(pos)))
+        # first the checks: nothing is written while the board and schematic disagree
         net = os.path.join(d, "net.xml")
         run("sch", "export", "netlist", "--format", "kicadxml", "-o", net, SCHEMATIC)
         sch = {}
         for c in ET.parse(net).getroot().iter("comp"):
             fields = {f.get("name"): (f.text or "") for f in c.iter("field")}
             sch[c.get("ref")] = (c.findtext("value") or "", fields.get("LCSC", ""))
+        groups = check(pcbnew.LoadBoard(BOARD), sch)
 
-    with open(os.path.join(out, name + "_positions.csv"), "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["Designator", "Mid X", "Mid Y", "Rotation", "Layer"])
-        for r in rows:
-            w.writerow([r["Ref"], r["PosX"], r["PosY"], r["Rot"], r["Side"]])
+        # then every file in a staging folder, which replaces the output folder at the end
+        stage = os.path.join(d, name)
+        g = os.path.join(d, "gerber")
+        os.makedirs(stage)
+        os.makedirs(g)
+        run("pcb", "export", "gerbers", "--layers", LAYERS, "--subtract-soldermask",
+            "-o", g + "/", BOARD)
+        run("pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th",
+            "--generate-map", "--map-format", "gerberx2", "-o", g + "/", BOARD)
+        with zipfile.ZipFile(os.path.join(stage, name + ".zip"), "w", zipfile.ZIP_DEFLATED) as z:
+            for f in sorted(os.listdir(g)):
+                if not f.endswith(".gbrjob"):
+                    z.write(os.path.join(g, f), f)
+        pos = os.path.join(d, "pos.csv")
+        run("pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
+            "--exclude-dnp", "-o", pos, BOARD)
+        run("pcb", "export", "ipcd356", "-o", os.path.join(stage, "netlist.ipc"), BOARD)
 
-    board = pcbnew.LoadBoard(BOARD)
-    groups = {}
-    for fp in board.GetFootprints():
-        if fp.IsDNP() or fp.IsExcludedFromBOM():
-            continue
-        ref = fp.GetReference()
-        if ref not in sch or sch[ref][0] != fp.GetValue():
-            sys.exit(f"{ref}: board value {fp.GetValue()!r}, schematic {sch.get(ref)!r}: update the board first")
-        lcsc = sch[ref][1]
-        if not lcsc:
-            sys.exit(f"{ref}: no LCSC number in the schematic")
-        key = (str(fp.GetFPID().GetLibItemName()), fp.GetValue(), lcsc)
-        groups.setdefault(key, []).append(fp.GetReference())
+        with open(os.path.join(stage, name + "_positions.csv"), "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["Designator", "Mid X", "Mid Y", "Rotation", "Layer"])
+            for r in csv.DictReader(open(pos)):
+                w.writerow([r["Ref"], r["PosX"], r["PosY"], r["Rot"], r["Side"]])
+        with open(os.path.join(stage, name + "_bom.csv"), "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
+            w.writerow(["Designator", "Footprint", "Quantity", "Value", "LCSC Part #"])
+            for (footprint, value, lcsc), refs in sorted(groups.items(), key=lambda kv: natural(sorted(kv[1], key=natural)[0])):
+                refs.sort(key=natural)
+                w.writerow([", ".join(refs), footprint, len(refs), value, lcsc])
+        with open(os.path.join(stage, name + "_designators.csv"), "w", encoding="utf-8-sig") as f:
+            for ref in sorted((r for refs in groups.values() for r in refs), key=natural):
+                f.write(f"{ref}:1\n")
 
-    def natural(ref):
-        head = ref.rstrip("0123456789")
-        return head, int(ref[len(head):] or 0)
-
-    with open(os.path.join(out, name + "_bom.csv"), "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
-        w.writerow(["Designator", "Footprint", "Quantity", "Value", "LCSC Part #"])
-        for (footprint, value, lcsc), refs in sorted(groups.items(), key=lambda kv: natural(sorted(kv[1], key=natural)[0])):
-            refs.sort(key=natural)
-            w.writerow([", ".join(refs), footprint, len(refs), value, lcsc])
-    with open(os.path.join(out, name + "_designators.csv"), "w", encoding="utf-8-sig") as f:
-        for ref in sorted((r for refs in groups.values() for r in refs), key=natural):
-            f.write(f"{ref}:1\n")
+        if os.path.isdir(out):
+            shutil.rmtree(out)
+        os.makedirs("Gerber", exist_ok=True)
+        shutil.move(stage, out)
     print(f"wrote {out}: {sum(len(v) for v in groups.values())} placed parts in {len(groups)} BOM lines")
 
 
