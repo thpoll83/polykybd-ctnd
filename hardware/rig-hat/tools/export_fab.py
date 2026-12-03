@@ -17,9 +17,8 @@ always rig_hat.kicad_pcb in the current folder.
 Parts marked DNP (the hand-soldered connectors) are left out of the BOM and the
 placement files, as the toolkit's "EXCLUDE DNP" does; so are footprints marked
 "exclude from BOM / position files" (J2, the light's wire pads). The LCSC part
-numbers come from the schematic's LCSC fields, by reference: the board's
-footprints do not have them. The export stops if the board and the schematic
-disagree on a part's reference or value; nothing is
+numbers come from the footprints' LCSC fields. The export stops if the board and
+the schematic disagree on a part's reference, value or LCSC number; nothing is
 written then. Every file is made in a staging folder in Gerber/, which then
 replaces the output folder by a rename; the previous output is restored if that fails."""
 import csv
@@ -57,8 +56,8 @@ def digest(path):
 
 
 def check(board, sch):
-    """The board and the schematic have the same references and values, and every
-    part the fab places has an LCSC number. Returns the BOM groups."""
+    """The board and the schematic have the same references, values and LCSC numbers,
+    and every part the fab places has one. Returns the BOM groups."""
     on_board = {fp.GetReference(): fp for fp in board.GetFootprints()}
     missing = sorted(set(sch) - set(on_board), key=natural)
     extra = sorted(set(on_board) - set(sch), key=natural)
@@ -69,11 +68,13 @@ def check(board, sch):
     for ref, fp in on_board.items():
         if sch[ref][0] != fp.GetValue():
             sys.exit(f"{ref}: board value {fp.GetValue()!r}, schematic {sch[ref][0]!r}: update the board first")
+        lcsc = fp.GetFieldText("LCSC") if fp.HasFieldByName("LCSC") else ""
+        if lcsc != sch[ref][1]:
+            sys.exit(f"{ref}: board LCSC {lcsc!r}, schematic {sch[ref][1]!r}: update the board first")
         if fp.IsDNP() or fp.IsExcludedFromBOM():
             continue
-        lcsc = sch[ref][1]
         if not lcsc:
-            sys.exit(f"{ref}: no LCSC number in the schematic")
+            sys.exit(f"{ref}: no LCSC number")
         groups.setdefault((str(fp.GetFPID().GetLibItemName()), fp.GetValue(), lcsc), []).append(ref)
     return groups
 

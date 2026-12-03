@@ -201,9 +201,10 @@ layout of the PolyKybd boards (JLC fabrication toolkit):
 
 The hand-soldered connectors (J1, J3-J11, marked DNP) and the light's wire pads
 (J2, marked "exclude from BOM" and "exclude from position files") are not in the
-BOM and the placement file. The LCSC part numbers come from the schematic's LCSC
-fields, matched by reference; the export stops if the board and the schematic
-disagree on a part's value. Run after every board change, from this folder:
+BOM and the placement file. The LCSC part numbers come from the footprints' LCSC
+fields, which "Update PCB from Schematic" copies from the symbols; the export stops
+if the board and the schematic disagree on a part's reference, value or LCSC number.
+Run after every board change, from this folder:
 
 ```bash
 python3 tools/export_fab.py RigHat_A
