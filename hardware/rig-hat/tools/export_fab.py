@@ -20,7 +20,8 @@ placement files, as the toolkit's "EXCLUDE DNP" does; so are footprints marked
 numbers come from the schematic's LCSC fields, by reference: the board's
 footprints do not have them. The export stops if the board and the schematic
 disagree on a part's reference or value; nothing is
-written then, and the output folder is replaced only after every file is made."""
+written then. Every file is made in a staging folder in Gerber/, which then
+replaces the output folder by a rename; the previous output is restored if that fails."""
 import csv
 import os
 import shutil
@@ -83,44 +84,65 @@ def main(name):
             sch[c.get("ref")] = (c.findtext("value") or "", fields.get("LCSC", ""))
         groups = check(pcbnew.LoadBoard(BOARD), sch)
 
-        # then every file in a staging folder, which replaces the output folder at the end
-        stage = os.path.join(d, name)
-        g = os.path.join(d, "gerber")
-        os.makedirs(stage)
-        os.makedirs(g)
-        run("pcb", "export", "gerbers", "--layers", LAYERS, "--subtract-soldermask",
-            "-o", g + "/", BOARD)
-        run("pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th",
-            "--generate-map", "--map-format", "gerberx2", "-o", g + "/", BOARD)
-        with zipfile.ZipFile(os.path.join(stage, name + ".zip"), "w", zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(os.listdir(g)):
-                if not f.endswith(".gbrjob"):
-                    z.write(os.path.join(g, f), f)
-        pos = os.path.join(d, "pos.csv")
-        run("pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
-            "--exclude-dnp", "-o", pos, BOARD)
-        run("pcb", "export", "ipcd356", "-o", os.path.join(stage, "netlist.ipc"), BOARD)
-
-        with open(os.path.join(stage, name + "_positions.csv"), "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            w.writerow(["Designator", "Mid X", "Mid Y", "Rotation", "Layer"])
-            for r in csv.DictReader(open(pos)):
-                w.writerow([r["Ref"], r["PosX"], r["PosY"], r["Rot"], r["Side"]])
-        with open(os.path.join(stage, name + "_bom.csv"), "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
-            w.writerow(["Designator", "Footprint", "Quantity", "Value", "LCSC Part #"])
-            for (footprint, value, lcsc), refs in sorted(groups.items(), key=lambda kv: natural(sorted(kv[1], key=natural)[0])):
-                refs.sort(key=natural)
-                w.writerow([", ".join(refs), footprint, len(refs), value, lcsc])
-        with open(os.path.join(stage, name + "_designators.csv"), "w", encoding="utf-8-sig") as f:
-            for ref in sorted((r for refs in groups.values() for r in refs), key=natural):
-                f.write(f"{ref}:1\n")
-
-        if os.path.isdir(out):
-            shutil.rmtree(out)
+        # then every file in a staging folder beside the output folder, which replaces it
+        # at the end by a rename (the same file system, so no copy that can stop halfway)
         os.makedirs("Gerber", exist_ok=True)
-        shutil.move(stage, out)
+        stage = tempfile.mkdtemp(prefix=f".{name}.new-", dir="Gerber")
+        os.chmod(stage, 0o755)
+        try:
+            write_all(d, stage, name, groups)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+    # the previous export is kept until the new one is in place
+    old = None
+    if os.path.isdir(out):
+        old = os.path.join("Gerber", f".{name}.old")
+        shutil.rmtree(old, ignore_errors=True)
+        os.rename(out, old)
+    try:
+        os.rename(stage, out)
+    except BaseException:
+        if old:
+            os.rename(old, out)
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    if old:
+        shutil.rmtree(old)
     print(f"wrote {out}: {sum(len(v) for v in groups.values())} placed parts in {len(groups)} BOM lines")
+
+
+def write_all(d, stage, name, groups):
+    """Every fabrication file of the board into the folder stage (d: scratch folder)."""
+    g = os.path.join(d, "gerber")
+    os.makedirs(g)
+    run("pcb", "export", "gerbers", "--layers", LAYERS, "--subtract-soldermask",
+        "-o", g + "/", BOARD)
+    run("pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th",
+        "--generate-map", "--map-format", "gerberx2", "-o", g + "/", BOARD)
+    with zipfile.ZipFile(os.path.join(stage, name + ".zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(os.listdir(g)):
+            if not f.endswith(".gbrjob"):
+                z.write(os.path.join(g, f), f)
+    pos = os.path.join(d, "pos.csv")
+    run("pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
+        "--exclude-dnp", "-o", pos, BOARD)
+    run("pcb", "export", "ipcd356", "-o", os.path.join(stage, "netlist.ipc"), BOARD)
+
+    with open(os.path.join(stage, name + "_positions.csv"), "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["Designator", "Mid X", "Mid Y", "Rotation", "Layer"])
+        for r in csv.DictReader(open(pos)):
+            w.writerow([r["Ref"], r["PosX"], r["PosY"], r["Rot"], r["Side"]])
+    with open(os.path.join(stage, name + "_bom.csv"), "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
+        w.writerow(["Designator", "Footprint", "Quantity", "Value", "LCSC Part #"])
+        for (footprint, value, lcsc), refs in sorted(groups.items(), key=lambda kv: natural(sorted(kv[1], key=natural)[0])):
+            refs.sort(key=natural)
+            w.writerow([", ".join(refs), footprint, len(refs), value, lcsc])
+    with open(os.path.join(stage, name + "_designators.csv"), "w", encoding="utf-8-sig") as f:
+        for ref in sorted((r for refs in groups.values() for r in refs), key=natural):
+            f.write(f"{ref}:1\n")
 
 
 if __name__ == "__main__":
