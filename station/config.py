@@ -111,6 +111,10 @@ CAMERA = _c.get("camera")
 # the HAT's pins unless it is enabled. max_keys limits the keys held at once: each
 # key's optocoupler LED draws about 6 mA from the Pi's 3.3 V.
 _hat = _c.get("hat") or {}
+if not isinstance(_hat, dict):     # e.g. "hat: true": warn, do not stop the import
+    logging.getLogger("polykybd-ctnd").warning(
+        "hat: in config.yaml is not a mapping (%r); the rig HAT stays disabled.", _hat)
+    _hat = {}
 HAT_ENABLED = _as_bool(_hat.get("enabled", False))
 _HAT_MAX_KEYS_DEFAULT = 10
 
@@ -122,8 +126,8 @@ def _max_keys(v):
         return _HAT_MAX_KEYS_DEFAULT
     if isinstance(v, int) and not isinstance(v, bool):
         n = v
-    elif isinstance(v, str) and v.strip().isdigit():
-        n = int(v)
+    elif isinstance(v, str) and v.strip().isascii() and v.strip().isdigit():
+        n = int(v)              # ASCII only: "²".isdigit() is True, int("²") raises
     else:                       # a float (3.7, .inf, .nan), a list, a bool, other text
         n = 0
     if n < 1:

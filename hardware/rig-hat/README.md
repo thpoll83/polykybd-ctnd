@@ -142,13 +142,19 @@ the CI runners do) and refuse while another process holds it.
 In Python:
 
 ```python
-from station.rig_hat import KeyMatrix, from_matrix
+from station.rig_hat import KeyMatrix, claim, from_matrix
 
-m = KeyMatrix()
-m.setup()                       # writes zeros, then turns the outputs on
-m.tap([from_matrix(4, 0), from_matrix(8, 7), from_matrix(1, 3)])
-m.close()                       # releases all keys, turns the outputs off
+with claim():                   # needs hat.enabled; takes the rig lock or raises HatUnavailable
+    m = KeyMatrix()
+    m.setup()                   # writes zeros, then turns the outputs on
+    try:
+        m.tap([from_matrix(4, 0), from_matrix(8, 7), from_matrix(1, 3)])
+    finally:
+        m.close()               # releases all keys, turns the outputs off
 ```
+
+`KeyMatrix.setup()` clears the chain first, so keys left pressed by a process
+that was killed are released by the next user of the HAT.
 
 ### Key presses and ghost keys
 

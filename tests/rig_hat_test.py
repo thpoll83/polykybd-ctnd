@@ -284,8 +284,23 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config._max_keys("12"), 12)
         with self.assertLogs("polykybd-ctnd", "WARNING"):
             for bad in ("", "many", 0, -3, True, [1], 3.7, float("inf"), float("-inf"),
-                        float("nan"), "-2"):
+                        float("nan"), "-2", "²", "１２"):
                 self.assertEqual(config._max_keys(bad), 10, bad)
+
+
+class ClaimTest(unittest.TestCase):
+    def test_disabled(self):
+        with mock.patch.object(rig_hat, "HAT_ENABLED", False), \
+                self.assertRaises(rig_hat.HatUnavailable), rig_hat.claim():
+            pass
+
+    def test_takes_and_releases_the_lock(self):
+        with mock.patch.object(rig_hat, "HAT_ENABLED", True), \
+                mock.patch.object(rig_hat.rig_lock, "try_acquire", return_value=5), \
+                mock.patch.object(rig_hat.rig_lock, "release") as rel:
+            with rig_hat.claim():
+                rel.assert_not_called()
+            rel.assert_called_once_with(5)
 
 
 class CliTest(unittest.TestCase):

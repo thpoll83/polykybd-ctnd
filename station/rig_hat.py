@@ -30,6 +30,7 @@ import os
 import sys
 import time
 from collections import namedtuple
+from contextlib import contextmanager
 
 from . import rig_lock
 from .config import HAT_ENABLED, HAT_MAX_KEYS
@@ -331,6 +332,30 @@ class Light:
         g.output(LIGHT, g.HIGH if level else g.LOW)
 
 
+# ── Claiming the rig ─────────────────────────────────────────────────────────
+
+class HatUnavailable(RuntimeError):
+    pass
+
+
+@contextmanager
+def claim():
+    """Use the HAT only inside `with claim():`. Raises HatUnavailable when
+    hat.enabled is false, or when another process (the UI, a CI runner, another
+    HAT user) holds the rig lock (station/rig_lock.py). Releases the lock after."""
+    if not HAT_ENABLED:
+        raise HatUnavailable("the rig HAT is not enabled: set hat.enabled: true in config/config.yaml")
+    lock = rig_lock.try_acquire()
+    if lock is None:
+        who = rig_lock.holder()
+        raise HatUnavailable("the rig is in use" + (f" ({who})" if who else "")
+                             + "; try again when it is free")
+    try:
+        yield
+    finally:
+        rig_lock.release(lock)
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def main(argv=None):
@@ -356,16 +381,11 @@ def main(argv=None):
         for k in sorted(bad):
             print(f"ghost: {k.side}:{k.row}:{k.col}")
         return 1 if bad else 0
-    if not HAT_ENABLED:
-        sys.exit("the rig HAT is not enabled: set hat.enabled: true in config/config.yaml")
-    lock = rig_lock.try_acquire()
-    if lock is None:
-        who = rig_lock.holder()
-        sys.exit("the rig is in use" + (f" ({who})" if who else "") + "; try again when it is free")
     try:
-        _run(a)
-    finally:
-        rig_lock.release(lock)
+        with claim():
+            _run(a)
+    except HatUnavailable as e:
+        sys.exit(str(e))
     return 0
 
 
