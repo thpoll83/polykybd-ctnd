@@ -284,7 +284,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config._max_keys("12"), 12)
         with self.assertLogs("polykybd-ctnd", "WARNING"):
             for bad in ("", "many", 0, -3, True, [1], 3.7, float("inf"), float("-inf"),
-                        float("nan"), "-2", "²", "１２"):
+                        float("nan"), "-2", "²", "１２", "9" * 5000):
                 self.assertEqual(config._max_keys(bad), 10, bad)
 
 
@@ -326,6 +326,17 @@ class CliTest(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             rig_hat.main(["supplies"])
         rel.assert_called_once_with(7)
+
+    def test_release_clears_the_chain_and_turns_outputs_off(self):
+        g = ChainGPIO()
+        g.latched = [1] * 80                       # keys left by a killed process
+        with mock.patch.object(rig_hat, "HAT_ENABLED", True), \
+                mock.patch.object(rig_hat.rig_lock, "try_acquire", return_value=3), \
+                mock.patch.object(rig_hat.rig_lock, "release"), \
+                mock.patch.object(rig_hat, "_gpio", return_value=g):
+            self.assertEqual(rig_hat.main(["release"]), 0)
+        self.assertEqual(sum(g.latched), 0)
+        self.assertEqual(g.level[rig_hat.SR_OE_N], 1)
 
     def test_hardware_commands_need_the_hat_enabled(self):
         with mock.patch.object(rig_hat, "HAT_ENABLED", False), self.assertRaises(SystemExit):

@@ -131,6 +131,7 @@ A key is `side:row:col`, with row 1-5 and column 1-8 as on the silkscreen
 ```bash
 python3 -m station.rig_hat check left:5:1 left:4:1 left:5:3   # ghost keys of a key set, no hardware
 python3 -m station.rig_hat tap left:5:1 right:4:8 left:5:3 left:2:4 --hold 0.1
+python3 -m station.rig_hat release                            # all keys up
 python3 -m station.rig_hat supplies                           # VDD and VSUP of both halves
 python3 -m station.rig_hat debug left                         # or right, off; prints the line levels
 python3 -m station.rig_hat light 0.5
@@ -153,8 +154,10 @@ with claim():                   # needs hat.enabled; takes the rig lock or raise
         m.close()               # releases all keys, turns the outputs off
 ```
 
-`KeyMatrix.setup()` clears the chain first, so keys left pressed by a process
-that was killed are released by the next user of the HAT.
+If a process is killed while it holds keys, the keys stay pressed until the
+next `KeyMatrix.setup()`, which shifts in zeros first. `tap` and `release` call
+it; `supplies`, `debug` and `light` do not. To release them, run
+`python3 -m station.rig_hat release`.
 
 ### Key presses and ghost keys
 

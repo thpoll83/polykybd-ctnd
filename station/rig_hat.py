@@ -19,6 +19,7 @@ as pressed. KeyMatrix refuses a set of keys that has such a ghost.
 
     python3 -m station.rig_hat check left:5:1 left:4:1 left:5:3
     python3 -m station.rig_hat tap left:5:1 right:4:8 left:2:4 --hold 0.1
+    python3 -m station.rig_hat release
     python3 -m station.rig_hat supplies
     python3 -m station.rig_hat debug left|right|off
     python3 -m station.rig_hat light 0.5
@@ -368,6 +369,7 @@ def main(argv=None):
     t.add_argument("--hold", type=float, default=0.05, help="seconds (default 0.05)")
     t.add_argument("--allow-ghosts", action="store_true",
                    help="press a key set with ghosts anyway (bench test of the ghost limit)")
+    sub.add_parser("release", help="release all keys (also keys left pressed by a killed process)")
     sub.add_parser("supplies", help="read VDD and VSUP of both halves")
     d = sub.add_parser("debug", help="connect the debug pins to a half")
     d.add_argument("side", choices=["left", "right", "off"])
@@ -397,6 +399,10 @@ def _run(a):
             m.tap([parse_key(k) for k in a.keys], a.hold)
         finally:
             m.close()
+    elif a.cmd == "release":
+        m = KeyMatrix()
+        m.setup()                       # shifts in zeros: every key released
+        m.close()
     elif a.cmd == "supplies":
         for name, volts in SupplyMonitor().read_all().items():
             print(f"{name}: {volts:.3f} V")

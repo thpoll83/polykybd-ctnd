@@ -127,7 +127,10 @@ def _max_keys(v):
     if isinstance(v, int) and not isinstance(v, bool):
         n = v
     elif isinstance(v, str) and v.strip().isascii() and v.strip().isdigit():
-        n = int(v)              # ASCII only: "²".isdigit() is True, int("²") raises
+        try:                    # ASCII only: "²".isdigit() is True, int("²") raises
+            n = int(v)
+        except ValueError:      # more digits than sys.get_int_max_str_digits()
+            n = 0
     else:                       # a float (3.7, .inf, .nan), a list, a bool, other text
         n = 0
     if n < 1:
