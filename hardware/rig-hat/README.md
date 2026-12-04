@@ -136,6 +136,9 @@ python3 -m station.rig_hat debug left                         # or right, off; p
 python3 -m station.rig_hat light 0.5
 ```
 
+The commands that drive the HAT take the rig lock (`var/rig.lock`, as the UI and
+the CI runners do) and refuse while another process holds it.
+
 In Python:
 
 ```python

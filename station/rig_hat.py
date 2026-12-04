@@ -31,6 +31,7 @@ import sys
 import time
 from collections import namedtuple
 
+from . import rig_lock
 from .config import HAT_ENABLED, HAT_MAX_KEYS
 
 # ── Pi pins (BCM), fixed by the board ────────────────────────────────────────
@@ -185,8 +186,10 @@ class KeyMatrix:
 
     def close(self):
         if self._g:
-            self._write(frozenset())
-            self._g.output(SR_OE_N, self._g.HIGH)
+            try:
+                self._write(frozenset())
+            finally:            # outputs off even when the zero frame failed
+                self._g.output(SR_OE_N, self._g.HIGH)
 
 
 # ── Debug port switch ────────────────────────────────────────────────────────
@@ -289,6 +292,7 @@ class SupplyMonitor:
 # ── Light ────────────────────────────────────────────────────────────────────
 
 PWM_PERIOD_NS = 40000      # 25 kHz
+PWM_DEVICE = "fe20c000.pwm"   # BCM2711 PWM0; dtoverlay=pwm,pin=12,func=4 uses it
 
 
 class Light:
@@ -297,7 +301,9 @@ class Light:
 
     def __init__(self, gpio=None, sysfs="/sys/class/pwm"):
         self._g = gpio
-        chips = sorted(glob.glob(os.path.join(sysfs, "pwmchip*")))
+        # only the BCM2711 PWM block that the overlay routes to BCM 12 (PWM0 channel 0)
+        chips = [c for c in sorted(glob.glob(os.path.join(sysfs, "pwmchip*")))
+                 if PWM_DEVICE in os.path.realpath(c)]
         self._chip = chips[0] if chips else None
 
     def _pwm(self, name, value):
@@ -352,6 +358,18 @@ def main(argv=None):
         return 1 if bad else 0
     if not HAT_ENABLED:
         sys.exit("the rig HAT is not enabled: set hat.enabled: true in config/config.yaml")
+    lock = rig_lock.try_acquire()
+    if lock is None:
+        who = rig_lock.holder()
+        sys.exit("the rig is in use" + (f" ({who})" if who else "") + "; try again when it is free")
+    try:
+        _run(a)
+    finally:
+        rig_lock.release(lock)
+    return 0
+
+
+def _run(a):
     if a.cmd == "tap":
         m = KeyMatrix(allow_ghosts=a.allow_ghosts)
         m.setup()
@@ -371,7 +389,6 @@ def main(argv=None):
                 print(f"{name}: {level}")
     elif a.cmd == "light":
         Light().set(a.level)
-    return 0
 
 
 if __name__ == "__main__":

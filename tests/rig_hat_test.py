@@ -171,6 +171,13 @@ class KeyMatrixTest(unittest.TestCase):
         self.assertEqual(self.m.held, frozenset())
         self.assertEqual(sum(self.g.latched), 0)
 
+    def test_close_turns_outputs_off_when_the_write_fails(self):
+        self.m.press(Key("left", 2, 4))
+        with mock.patch.object(self.m, "_write", side_effect=OSError("gpio")), \
+                self.assertRaises(OSError):
+            self.m.close()
+        self.assertEqual(self.g.level[rig_hat.SR_OE_N], 1)
+
     def test_close_turns_everything_off(self):
         self.m.press(Key("left", 2, 4))
         self.m.close()
@@ -235,9 +242,11 @@ class SupplyMonitorTest(unittest.TestCase):
 class LightTest(unittest.TestCase):
     def test_pwm_sysfs(self):
         with tempfile.TemporaryDirectory() as d:
-            chip = os.path.join(d, "pwmchip0")
+            chip = os.path.join(d, "devices", "fe20c000.pwm", "pwm", "pwmchip0")
             os.makedirs(os.path.join(chip, "pwm0"))
-            rig_hat.Light(sysfs=d).set(0.25)
+            os.makedirs(os.path.join(d, "class"))
+            os.symlink(chip, os.path.join(d, "class", "pwmchip0"))
+            rig_hat.Light(sysfs=os.path.join(d, "class")).set(0.25)
 
             def read(name):
                 with open(os.path.join(chip, "pwm0", name)) as f:
@@ -245,6 +254,17 @@ class LightTest(unittest.TestCase):
             self.assertEqual(read("period"), "40000")
             self.assertEqual(read("duty_cycle"), "10000")
             self.assertEqual(read("enable"), "1")
+
+    def test_other_pwm_controller_is_not_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            chip = os.path.join(d, "devices", "other.pwm", "pwm", "pwmchip0")
+            os.makedirs(os.path.join(chip, "pwm0"))
+            os.makedirs(os.path.join(d, "class"))
+            os.symlink(chip, os.path.join(d, "class", "pwmchip0"))
+            g = FakeGPIO()
+            rig_hat.Light(gpio=g, sysfs=os.path.join(d, "class")).set(1.0)
+            self.assertEqual(g.level[rig_hat.LIGHT], 1)
+            self.assertFalse(os.path.exists(os.path.join(chip, "pwm0", "enable")))
 
     def test_gpio_without_pwm(self):
         with tempfile.TemporaryDirectory() as d:
@@ -271,6 +291,25 @@ class CliTest(unittest.TestCase):
     def test_check_needs_no_hardware(self):
         self.assertEqual(rig_hat.main(["check", "left:5:1", "right:4:8", "left:5:3"]), 0)
         self.assertEqual(rig_hat.main(["check", "left:5:1", "left:4:1", "left:5:3"]), 1)
+
+    def test_refuses_while_the_rig_is_in_use(self):
+        with mock.patch.object(rig_hat, "HAT_ENABLED", True), \
+                mock.patch.object(rig_hat.rig_lock, "try_acquire", return_value=None), \
+                mock.patch.object(rig_hat.rig_lock, "holder", return_value="123 test_runner"), \
+                mock.patch.object(rig_hat, "_run") as run, \
+                self.assertRaises(SystemExit) as e:
+            rig_hat.main(["supplies"])
+        self.assertIn("in use", str(e.exception))
+        run.assert_not_called()
+
+    def test_releases_the_lock(self):
+        with mock.patch.object(rig_hat, "HAT_ENABLED", True), \
+                mock.patch.object(rig_hat.rig_lock, "try_acquire", return_value=7), \
+                mock.patch.object(rig_hat.rig_lock, "release") as rel, \
+                mock.patch.object(rig_hat, "_run", side_effect=RuntimeError("x")), \
+                self.assertRaises(RuntimeError):
+            rig_hat.main(["supplies"])
+        rel.assert_called_once_with(7)
 
     def test_hardware_commands_need_the_hat_enabled(self):
         with mock.patch.object(rig_hat, "HAT_ENABLED", False), self.assertRaises(SystemExit):
