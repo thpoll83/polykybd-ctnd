@@ -120,11 +120,13 @@ def _max_keys(v):
     station from starting (config is imported everywhere): warn, use the default."""
     if v is None:
         return _HAT_MAX_KEYS_DEFAULT
-    try:
+    if isinstance(v, int) and not isinstance(v, bool):
+        n = v
+    elif isinstance(v, str) and v.strip().isdigit():
         n = int(v)
-    except (TypeError, ValueError):
+    else:                       # a float (3.7, .inf, .nan), a list, a bool, other text
         n = 0
-    if isinstance(v, bool) or n < 1:
+    if n < 1:
         logging.getLogger("polykybd-ctnd").warning(
             "hat.max_keys=%r is not a positive number; using %d.", v, _HAT_MAX_KEYS_DEFAULT)
         return _HAT_MAX_KEYS_DEFAULT

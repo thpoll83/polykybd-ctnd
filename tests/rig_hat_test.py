@@ -283,7 +283,8 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config._max_keys(4), 4)
         self.assertEqual(config._max_keys("12"), 12)
         with self.assertLogs("polykybd-ctnd", "WARNING"):
-            for bad in ("", "many", 0, -3, True, [1]):
+            for bad in ("", "many", 0, -3, True, [1], 3.7, float("inf"), float("-inf"),
+                        float("nan"), "-2"):
                 self.assertEqual(config._max_keys(bad), 10, bad)
 
 
