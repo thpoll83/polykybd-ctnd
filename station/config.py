@@ -106,3 +106,10 @@ UPDATE_BRANCH = _c.get("update", {}).get("branch") or "main"
 # unchanged, so a wrong value (camera: false, camera: []) reaches the validation
 # and disables the camera with the reason; a missing or empty block is None.
 CAMERA = _c.get("camera")
+
+# Rig HAT (hardware/rig-hat, optional): station/rig_hat.py. The CLI refuses to drive
+# the HAT's pins unless it is enabled. max_keys limits the keys held at once: each
+# key's optocoupler LED draws about 6 mA from the Pi's 3.3 V.
+_hat = _c.get("hat") or {}
+HAT_ENABLED = _as_bool(_hat.get("enabled", False))
+HAT_MAX_KEYS = int(_hat.get("max_keys", 10))

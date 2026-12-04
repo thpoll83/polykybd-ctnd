@@ -12,6 +12,12 @@ gpio:
   # inverted: false = direct drive           (GPIO LOW  = pin LOW = asserted)
   inverted: true
 
+# Rig HAT (optional, hardware/rig-hat; station/rig_hat.py). Its RUN/BOOTSEL
+# switches use the gpio pins above. Its other pins are fixed by the board.
+hat:
+  enabled: false
+  max_keys: 10      # keys held at once; each draws about 6 mA from the Pi's 3.3 V
+
 # uhubctl — USB hub and port assignments
 # Find your hub location by running: uhubctl
 usb:

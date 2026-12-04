@@ -3,6 +3,11 @@
 Extracted from `CLAUDE.md` 2026-09-14. The prose is unchanged; only heading levels
 and relative links were adjusted to suit a standalone file.
 
+The rig HAT ([`hardware/rig-hat/`](../hardware/rig-hat/README.md)) has this circuit
+on the board, plus key presses on both halves, a switch to either half's debug
+port, supply-voltage readings and a light. Wiring diagram and software:
+[`hardware/rig-hat/README.md`](../hardware/rig-hat/README.md) → *Wiring*, *Software*.
+
 ## Reset / BOOTSEL driver circuit (per pin)
 
 ```
