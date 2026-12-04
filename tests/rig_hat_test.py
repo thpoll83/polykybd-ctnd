@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline tests for the rig HAT drivers (no GPIO, no I2C, no PWM)."""
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -276,6 +277,13 @@ class LightTest(unittest.TestCase):
                 light.set(0.5)
 
 
+def _over_int_limit():
+    """A digit string one longer than Python's int conversion limit, when the
+    limit is on (Python 3.11+, sys.get_int_max_str_digits() > 0)."""
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    return ("9" * (limit + 1),) if limit else ()
+
+
 class ConfigTest(unittest.TestCase):
     def test_max_keys_parse(self):
         from station import config
@@ -284,7 +292,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config._max_keys("12"), 12)
         with self.assertLogs("polykybd-ctnd", "WARNING"):
             for bad in ("", "many", 0, -3, True, [1], 3.7, float("inf"), float("-inf"),
-                        float("nan"), "-2", "²", "１２", "9" * 5000):
+                        float("nan"), "-2", "²", "１２") + _over_int_limit():
                 self.assertEqual(config._max_keys(bad), 10, bad)
 
 
