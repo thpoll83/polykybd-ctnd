@@ -3,8 +3,15 @@
 A Raspberry Pi 4 HAT for the HIL rig. It replaces the hand-wired RUN/BOOTSEL
 circuit and adds key presses on both keyboard halves, a switched connection to
 either half's debug port, and a switched 5 V light.
-KiCad 9 project, 4 layers, fully routed: 0 ERC and 0 DRC violations, 0 open
-connections.
+KiCad 9 project, 4 layers, fully routed: 0 ERC violations, 0 open connections;
+DRC reports only the 3 known thermal reliefs on J1 (see *Edit and check*).
+
+| Top | Bottom |
+|---|---|
+| ![The rig HAT from the top, with the hand-soldered headers fitted](renders/rig_hat_side.png) | ![The rig HAT from below: the Pi area hatch, the GPIO socket and the keycap art](renders/rig_hat_under.png) |
+
+More views in [`renders/`](renders/). Gerbers, drill files, BOM and placement
+files: [`Gerber/RigHat_A/`](Gerber/RigHat_A/) (see *Fabrication files*).
 
 ## What is on the board
 
@@ -178,6 +185,30 @@ kicad-cli pcb drc --severity-all --schematic-parity --exit-code-violations rig_h
 
 The 3 `starved_thermal` reports on J1 pins 9 and 20 (GND) are known: both pins
 reach GND through the In1.Cu plane.
+
+## Fabrication files
+
+`tools/export_fab.py` writes the files for the fab into `Gerber/<name>/`, in the
+layout of the PolyKybd boards (JLC fabrication toolkit):
+
+| File | Content |
+|---|---|
+| `RigHat_A.zip` | gerbers of the 4 copper layers, mask, paste, silkscreen and edge, the PTH and NPTH drill files and their maps |
+| `RigHat_A_bom.csv` | Designator, Footprint, Quantity, Value, LCSC Part # |
+| `RigHat_A_designators.csv` | one line per placed part |
+| `RigHat_A_positions.csv` | Designator, Mid X, Mid Y, Rotation, Layer |
+| `netlist.ipc` | IPC-D-356 netlist for the electrical test |
+
+The hand-soldered connectors (J1, J3-J11, marked DNP) and the light's wire pads
+(J2, marked "exclude from BOM" and "exclude from position files") are not in the
+BOM and the placement file. The LCSC part numbers come from the footprints' LCSC
+fields, which "Update PCB from Schematic" copies from the symbols; the export stops
+if the board and the schematic disagree on a part's reference, value or LCSC number.
+Run after every board change, from this folder:
+
+```bash
+python3 tools/export_fab.py RigHat_A
+```
 
 ## How rev A was generated
 

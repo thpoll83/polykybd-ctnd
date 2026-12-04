@@ -12,7 +12,8 @@ them. That scan also reached a **fifth** repo the ID scheme did not cover
 (`Adafruit-GFX-Library`); tracked under `SCAN-1` rather than a new prefix, since the
 finding was in an accidentally-committed build directory rather than in our code.
 
-**2026-11-24**: FW-13, found by code review while choosing new fuzz targets (after
+**2026-12-03**: SCAN-7, a Sourcery `defusedxml` finding on the rig-hat fab export
+(ctnd#197): inert, the input is our own kicad-cli netlist. **2026-11-24**: FW-13, found by code review while choosing new fuzz targets (after
 qmk#476): the slave's split-link `set_buffer` trusted a peer `size` byte; fixed in qmk#479.
 The fuzz work in qmk#476 also fixed a font-pack sort index that wrote below a stack array
 for packs over 129 fonts (an unsigned resource, see FW-11 for the same input). **2026-11-23**: SCAN-6, an Aikido scan of PolyKybdHost: two `yaml.load` findings (false
@@ -957,6 +958,31 @@ handled both.
 cd PolyKybdHost
 .venv/bin/python -c "import yaml; print(yaml.__with_libyaml__)"        # True: CSafeLoader was used
 grep -rn "yaml.load(" --include=*.py . | grep -v "^./.venv"            # no match after #1016
+```
+
+### SCAN-7 — Sourcery: `xml.etree` parse in the rig-hat fab export (2026-12-03)
+
+Sourcery (opengrep rule `python.lang.security.use-defused-xml-parse`) flagged
+`hardware/rig-hat/tools/export_fab.py`, the `ET.parse` of the schematic netlist, on
+[#197](https://github.com/thpoll83/polykybd-ctnd/pull/197).
+
+**Not vulnerable.**
+
+- The parsed file is the netlist that `kicad-cli sch export netlist` has just written
+  from our own `rig_hat.kicad_sch` into a new `tempfile.TemporaryDirectory()`. The script
+  is a developer tool run by hand; no outside input reaches it, and the netlist has no
+  `<!DOCTYPE>` or `<!ENTITY>`.
+- `xml.etree` does not fetch external entities: a `SYSTEM` entity is a `ParseError`
+  ("undefined entity"). Entity expansion ("billion laughs") is stopped by expat's
+  amplification limit (expat 2.4.0 and later; the container has 2.9.0).
+- `defusedxml` would add a dependency to a KiCad script for no gain, so the call stays.
+
+```bash
+python3 -c 'import pyexpat; print(pyexpat.EXPAT_VERSION)'               # expat_2.9.0
+printf '<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/hostname">]><x>&e;</x>' > /tmp/x.xml
+python3 -c 'import xml.etree.ElementTree as E; E.parse("/tmp/x.xml")'   # ParseError: undefined entity
+cd hardware/rig-hat && kicad-cli sch export netlist --format kicadxml -o /tmp/n.xml rig_hat.kicad_sch \
+  && grep -c '<!DOCTYPE\|<!ENTITY' /tmp/n.xml                           # 0
 ```
 
 ### If a scan lands again, the disposition goes here — even when nothing changes
