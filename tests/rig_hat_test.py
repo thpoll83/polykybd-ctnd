@@ -316,6 +316,21 @@ class CliTest(unittest.TestCase):
         self.assertEqual(rig_hat.main(["check", "left:5:1", "right:4:8", "left:5:3"]), 0)
         self.assertEqual(rig_hat.main(["check", "left:5:1", "left:4:1", "left:5:3"]), 1)
 
+    def test_tap_hold_is_limited(self):
+        for bad in ("10.01", "-1", "nan", "inf", "x"):
+            with self.subTest(hold=bad), mock.patch.object(rig_hat, "_run") as run, \
+                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as e:
+                rig_hat.main(["tap", "left:1:1", "--hold", bad])
+            self.assertEqual(e.exception.code, 2)
+            run.assert_not_called()
+        for good in ("0", "10"):
+            with self.subTest(hold=good), mock.patch.object(rig_hat, "HAT_ENABLED", True), \
+                    mock.patch.object(rig_hat.rig_lock, "try_acquire", return_value=1), \
+                    mock.patch.object(rig_hat.rig_lock, "release"), \
+                    mock.patch.object(rig_hat, "_run") as run:
+                self.assertEqual(rig_hat.main(["tap", "left:1:1", "--hold", good]), 0)
+            self.assertEqual(run.call_args.args[0].hold, float(good))
+
     def test_refuses_while_the_rig_is_in_use(self):
         with mock.patch.object(rig_hat, "HAT_ENABLED", True), \
                 mock.patch.object(rig_hat.rig_lock, "try_acquire", return_value=None), \

@@ -359,6 +359,18 @@ def claim():
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
+MAX_HOLD_S = 10.0   # longest `tap --hold`; a longer press is `press` and `release` in Python
+
+
+def _hold(text):
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not 0 <= v <= MAX_HOLD_S:     # also refuses nan and inf
+        raise argparse.ArgumentTypeError(f"must be 0 to {MAX_HOLD_S:g} seconds, got {text}")
+    return v
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="station.rig_hat", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -366,7 +378,8 @@ def main(argv=None):
     c.add_argument("keys", nargs="+")
     t = sub.add_parser("tap", help="press keys together, then release them")
     t.add_argument("keys", nargs="+")
-    t.add_argument("--hold", type=float, default=0.05, help="seconds (default 0.05)")
+    t.add_argument("--hold", type=_hold, default=0.05,
+                   help=f"seconds, 0 to {MAX_HOLD_S:g} (default 0.05)")
     t.add_argument("--allow-ghosts", action="store_true",
                    help="press a key set with ghosts anyway (bench test of the ghost limit)")
     sub.add_parser("release", help="release all keys (also keys left pressed by a killed process)")
