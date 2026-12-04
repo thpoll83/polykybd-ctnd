@@ -116,9 +116,11 @@ The light strip goes to J2. Plug the HAT onto the Pi with the Pi switched off.
 
 [`station/rig_hat.py`](../../station/rig_hat.py) drives the HAT. Enable it on the Pi:
 
-1. `/boot/firmware/config.txt`: `dtparam=i2c_arm=on` for the ADS1115, and
-   `dtoverlay=pwm,pin=12,func=4` to dim the light (without it the light is only
-   on or off). Reboot. `setup.sh` does not set these lines.
+1. I2C for the ADS1115: `sudo raspi-config nonint do_i2c 0`. It sets
+   `dtparam=i2c_arm=on` and loads the `i2c-dev` module, which makes
+   `/dev/i2c-1`. To dim the light, add `dtoverlay=pwm,pin=12,func=4` to
+   `/boot/firmware/config.txt` (without it the light is only on or off).
+   Reboot. `setup.sh` does not do these steps.
 2. `config/config.yaml`: `hat: enabled: true`. `hat: max_keys` (default 10)
    limits the keys held at once; each key draws about 6 mA from the Pi's 3.3 V.
 

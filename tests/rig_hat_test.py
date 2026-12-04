@@ -100,6 +100,10 @@ class GhostTest(unittest.TestCase):
         got = rig_hat.ghosts(self.k("left:1:1", "left:2:1", "left:2:2", "left:3:2"))
         self.assertEqual(got, set(self.k("left:1:2", "left:3:1")))
 
+    def test_iterator_input(self):
+        got = rig_hat.ghosts(iter(self.k("right:1:1", "right:2:1", "right:2:2")))
+        self.assertEqual(got, set(self.k("right:1:2")))
+
     def test_halves_are_separate(self):
         self.assertEqual(rig_hat.ghosts(self.k("left:1:1", "right:1:2", "right:2:1")), set())
 
@@ -160,6 +164,12 @@ class KeyMatrixTest(unittest.TestCase):
             self.m.tap([Key("left", 2, 4)], hold_s=0.2)
         sleep.assert_called_once_with(0.2)
         self.assertEqual(self.m.held, frozenset())
+
+    def test_tap_with_an_iterator_releases(self):
+        with mock.patch.object(rig_hat.time, "sleep"):
+            self.m.tap(iter([Key("left", 2, 4), Key("right", 1, 1)]))
+        self.assertEqual(self.m.held, frozenset())
+        self.assertEqual(sum(self.g.latched), 0)
 
     def test_close_turns_everything_off(self):
         self.m.press(Key("left", 2, 4))
@@ -244,6 +254,17 @@ class LightTest(unittest.TestCase):
             self.assertEqual(g.level[rig_hat.LIGHT], 1)
             with self.assertRaises(RuntimeError):
                 light.set(0.5)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_max_keys_parse(self):
+        from station import config
+        self.assertEqual(config._max_keys(None), 10)
+        self.assertEqual(config._max_keys(4), 4)
+        self.assertEqual(config._max_keys("12"), 12)
+        with self.assertLogs("polykybd-ctnd", "WARNING"):
+            for bad in ("", "many", 0, -3, True, [1]):
+                self.assertEqual(config._max_keys(bad), 10, bad)
 
 
 class CliTest(unittest.TestCase):

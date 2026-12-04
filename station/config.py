@@ -112,4 +112,23 @@ CAMERA = _c.get("camera")
 # key's optocoupler LED draws about 6 mA from the Pi's 3.3 V.
 _hat = _c.get("hat") or {}
 HAT_ENABLED = _as_bool(_hat.get("enabled", False))
-HAT_MAX_KEYS = int(_hat.get("max_keys", 10))
+_HAT_MAX_KEYS_DEFAULT = 10
+
+
+def _max_keys(v):
+    """hat.max_keys as a positive int. An empty or wrong value must not stop the
+    station from starting (config is imported everywhere): warn, use the default."""
+    if v is None:
+        return _HAT_MAX_KEYS_DEFAULT
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = 0
+    if isinstance(v, bool) or n < 1:
+        logging.getLogger("polykybd-ctnd").warning(
+            "hat.max_keys=%r is not a positive number; using %d.", v, _HAT_MAX_KEYS_DEFAULT)
+        return _HAT_MAX_KEYS_DEFAULT
+    return n
+
+
+HAT_MAX_KEYS = _max_keys(_hat.get("max_keys"))

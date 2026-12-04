@@ -86,6 +86,7 @@ def ghosts(keys):
     on the same half joins them (row - col - row - col ...). The rows and columns
     of each half form a graph with one edge per held key; every (row, col) pair
     in one connected part reads as pressed."""
+    keys = tuple(keys)          # read once per half, so an iterator must not run out
     out = set()
     for side in SIDES:
         held = {k for k in keys if k.side == side}
@@ -175,6 +176,7 @@ class KeyMatrix:
 
     def tap(self, keys, hold_s=0.05):
         """Press `keys` together, hold them for hold_s, release them."""
+        keys = tuple(keys)      # used twice: press and release
         self.press(*keys)
         try:
             time.sleep(hold_s)
