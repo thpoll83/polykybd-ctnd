@@ -273,21 +273,20 @@ class CiSyncTest(unittest.TestCase):
     # ── the command line ──────────────────────────────────────────────────────
 
     def test_module_runs_from_the_checkout_and_fails_on_a_held_lock(self):
-        """`python -m station.ci_sync` in a copy of the station package, with
-        the wait shortened in that copy."""
+        """`python -m station.ci_sync` in a copy of the station package."""
         shutil.copytree(ROOT / "station", self.repo / "station",
                         ignore=shutil.ignore_patterns("__pycache__", "ui"))
-        t = self.repo / "station" / "timeouts.py"
-        t.write_text(t.read_text().replace("CI_SYNC_LOCK_WAIT_S = 900", "CI_SYNC_LOCK_WAIT_S = 1"))
         new = self.commit("second")
 
-        def run():
-            return subprocess.run([sys.executable, "-u", "-m", "station.ci_sync"],
+        def run(*args):
+            return subprocess.run([sys.executable, "-u", "-m", "station.ci_sync", *args],
                                   cwd=self.repo, env=self.env, capture_output=True,
                                   text=True, timeout=60)
 
+        r = run("--lock-wait", "-1")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         stop = self.hold_lock()
-        r = run()
+        r = run("--lock-wait", "1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("was still held after 1 s", r.stdout)
         self.assertNotEqual(self.head(), new)
@@ -295,6 +294,16 @@ class CiSyncTest(unittest.TestCase):
         r = run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.head(), new)
+
+
+class CiSyncArgsTest(unittest.TestCase):
+    def test_default_wait_is_the_constant_and_the_flag_replaces_it(self):
+        with mock.patch.object(ci_sync, "sync", return_value=0) as sync:
+            self.assertEqual(ci_sync.main([]), 0)
+            self.assertEqual(sync.call_args.kwargs["lock_wait_s"], ci_sync.CI_SYNC_LOCK_WAIT_S)
+            self.assertEqual(sync.call_args.kwargs["branch"], "main")
+            ci_sync.main(["--lock-wait", "600"])
+            self.assertEqual(sync.call_args.kwargs["lock_wait_s"], 600)
 
 
 if __name__ == "__main__":

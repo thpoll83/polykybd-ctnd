@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Sync the installed station to ``origin/main`` before a CI job, under the rig lock.
 
-    cd /opt/polykybd-ctnd && venv/bin/python -u -m station.ci_sync
+    cd /opt/polykybd-ctnd && venv/bin/python -u -m station.ci_sync [--lock-wait SECONDS]
 
 The CI jobs run the installed checkout, and this step forces it to the current
 ctnd ``main`` first. The checkout is also the code a run started from the UI
@@ -10,7 +10,7 @@ the rig lock (``station/rig_lock.py``) while it changes files:
 
 * The lock is free: sync at once.
 * The lock is held (a UI run, or self-update.sh): wait up to
-  ``CI_SYNC_LOCK_WAIT_S``, then exit 1 with a message that names the holder.
+  ``CI_SYNC_LOCK_WAIT_S`` (or ``--lock-wait``), then exit 1 with a message that names the holder.
   The job fails; re-run it when the rig is free.
 
 A failed fetch does not fail the job: the run continues on the installed code,
@@ -152,12 +152,18 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--branch", default="main",
                     help="branch of origin to sync to (default: main)")
+    ap.add_argument("--lock-wait", type=float, default=CI_SYNC_LOCK_WAIT_S, metavar="SECONDS",
+                    help="how long to wait for the rig lock (default: %(default)s). "
+                         "Keep it below the job's own time limit, so the job ends with "
+                         "the message of this step and not with a cancelled job.")
     args = ap.parse_args(argv)
+    if args.lock_wait < 0:
+        ap.error("--lock-wait must not be negative")
 
     def log(msg):
         print(msg, flush=True)
 
-    return sync(branch=args.branch, log=log)
+    return sync(branch=args.branch, log=log, lock_wait_s=args.lock_wait)
 
 
 if __name__ == "__main__":

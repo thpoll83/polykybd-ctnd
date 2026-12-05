@@ -42,7 +42,9 @@ and relative links were adjusted to suit a standalone file.
   - Lock held (a run started from the UI, or this script): it waits up to
     `CI_SYNC_LOCK_WAIT_S` (15 min). If the lock is still held, it prints an
     `ERROR` line with the holder and exits 1, so the job fails and the code is
-    not changed. Re-run the job when the rig is free.
+    not changed. Re-run the job when the rig is free. `--lock-wait SECONDS`
+    sets a shorter wait for a job whose own time limit is 15 min or less (the
+    perf job), so the job ends with this message and is not cancelled.
   - Fetch failed or gave no answer in time: a `WARNING` line, exit 0, and the
     job runs on the installed code (as before).
   - `git checkout` gave no answer in time: exit 1. The checkout can then hold
