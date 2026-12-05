@@ -1142,6 +1142,7 @@ def _update_in_process() -> None:
         return
 
     emit_log("[ui] falling back to running scripts/self-update.sh directly.")
+    head_before = _git("rev-parse", "HEAD")
     try:
         proc = subprocess.Popen(
             ["bash", str(UPDATE_SCRIPT), "--no-restart"],
@@ -1169,7 +1170,15 @@ def _update_in_process() -> None:
     if rig_fd is None:
         emit_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
                  f"not restarting {CTND_SERVICE} now.")
-        emit_log("[ui] press Update again when the run has finished.")
+        if _git("rev-parse", "HEAD") != head_before:
+            # The script applied the update before the other process took the
+            # lock. Update would now answer "already up to date" and restart
+            # nothing, so name the command that loads the new code.
+            emit_log("[ui] the code IS updated — it runs after the next restart or reboot. "
+                     "When the run has finished:")
+            emit_log(f"[ui]   sudo systemctl restart {CTND_SERVICE}")
+        else:
+            emit_log("[ui] press Update again when the run has finished.")
         return
 
     emit_log(f"[ui] restarting {CTND_SERVICE} to apply — the UI will reconnect.")
