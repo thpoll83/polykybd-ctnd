@@ -321,6 +321,15 @@ fi
 defer_if_busy
 defer_if_checkout_broken
 
+# Read again, now with the rig lock: a CI sync can have moved the checkout
+# since LOCAL was read. This is the commit the files go back to when the
+# fast-forward below is cut off.
+LOCAL=$(git_local rev-parse HEAD)
+# Whether tracked files have local edits (exit 1), which a fast-forward keeps.
+# Anything but exit 0 counts as "has edits": then nothing is reset.
+TREE_CLEAN=true
+git_local diff --quiet HEAD -- 2>/dev/null || TREE_CLEAN=false
+
 # ── Apply ─────────────────────────────────────────────────────────────────────
 # pipefail is set, so the pipeline has git's (or timeout's) exit code.
 rc=0
@@ -331,7 +340,14 @@ if [[ $rc -eq 124 ]]; then
     # files of the old commit back while this script still holds the rig lock.
     # When that fails too, mark the checkout like a failed CI sync does: the
     # UI then refuses runs and does not restart until a sync has repaired it.
-    if timeout "$GIT_CHECKOUT_TIMEOUT_S" git reset -q --hard "$LOCAL" 2>&1 | sed 's/^/[self-update]   /'; then
+    # A reset would also remove local edits of tracked files, which the
+    # fast-forward keeps: with such edits there is no reset, only the mark.
+    if ! $TREE_CLEAN; then
+        mkdir -p "$REPO_DIR/var" 2>/dev/null \
+            && printf 'the fast-forward reached its time limit in a checkout with local edits; the files can be a mix of two commits\n' > "$CHECKOUT_BROKEN" 2>/dev/null \
+            || log "cannot write $CHECKOUT_BROKEN"
+        log "tracked files have local edits, so the files are not reset. $CHECKOUT_BROKEN marks the checkout: the station UI refuses runs until a CI sync has repaired it (that sync discards the edits)."
+    elif timeout "$GIT_CHECKOUT_TIMEOUT_S" git reset -q --hard "$LOCAL" 2>&1 | sed 's/^/[self-update]   /'; then
         log "the files of $(git_local rev-parse --short HEAD 2>/dev/null || echo "$LOCAL") are restored. Not touching the service."
     else
         mkdir -p "$REPO_DIR/var" 2>/dev/null \

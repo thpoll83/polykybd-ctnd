@@ -575,6 +575,40 @@ class CiSyncTest(unittest.TestCase):
         self.assertEqual([p.name for p in (self.repo / ".git").glob("index.lock*")],
                          ["index.lock"])
 
+    def test_a_replaced_lock_that_cannot_be_put_back_is_kept_and_fails_the_sync(self):
+        """Git A made a new lock after the scan; it was moved aside. Before it
+        can be linked back, git B makes a lock. A's lock must not be deleted:
+        it stays under the other name, B's lock stays, and there is no
+        checkout."""
+        git_dir = self.repo / ".git"
+        lock = git_dir / "index.lock"
+        lock.write_text("")
+        self.commit("second")
+        old = self.head()
+
+        def scan(repo):
+            lock.unlink()
+            lock.write_text("the lock of git A")
+            return False
+
+        real_link = os.link
+
+        def link(src, dst):
+            Path(dst).write_text("the lock of git B")     # B is faster
+            return real_link(src, dst)
+
+        with mock.patch.object(ci_sync, "_git_running", scan), \
+             mock.patch.object(ci_sync.os, "link", link):
+            self.assertEqual(self.sync(), 1)
+        self.assertEqual(lock.read_text(), "the lock of git B")
+        aside = [p for p in git_dir.glob("index.lock.stale.*")]
+        self.assertEqual(len(aside), 1)
+        self.assertEqual(aside[0].read_text(), "the lock of git A")
+        self.assertIn("cannot be put back", self.text)
+        self.assertIn("NOT synced", self.text)
+        self.assertEqual(self.head(), old)
+        self.assertFalse((self.repo / ci_sync.CHECKOUT_BROKEN).exists())
+
     # ── the command line ──────────────────────────────────────────────────────
 
     def test_module_runs_from_the_checkout_and_fails_on_a_held_lock(self):

@@ -205,6 +205,44 @@ echo ended > "$FAKE_SUDO_DONE"
             self.assertIn("did not end on SIGTERM", logs[0])
             self.assertIn("has ended", logs[1])
 
+    def test_an_interrupt_during_a_sudo_command_waits_for_its_end(self):
+        """KeyboardInterrupt while the command runs. The exception goes on
+        only after sudo has ended, also when terminate() is refused, and there
+        is no SIGKILL."""
+        for refused in (False, True):
+            with self.subTest(terminate_refused=refused):
+                events = []
+                polls = iter([None, None, 0])
+                proc = mock.Mock(pid=4242, stdin=None, stdout=None, stderr=None)
+                proc.communicate.side_effect = KeyboardInterrupt()
+                if refused:
+                    proc.terminate.side_effect = PermissionError(1, "Operation not permitted")
+                proc.wait.side_effect = subprocess.TimeoutExpired("sudo", 1)
+
+                def poll():
+                    r = next(polls)
+                    events.append(("poll", r))
+                    return r
+                proc.poll.side_effect = poll
+
+                with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc), \
+                     mock.patch.object(timeouts, "_child_pids", return_value=[4243]), \
+                     mock.patch.object(timeouts.time, "sleep",
+                                       lambda s: events.append(("sleep", s))):
+                    with self.assertRaises(KeyboardInterrupt):
+                        timeouts.run_bounded(["sudo", "picotool", "load", "fw.uf2"], 300,
+                                             log=lambda m: events.append(("log", m)))
+                proc.terminate.assert_called_once()
+                proc.kill.assert_not_called()
+                # Polled until the process had ended (the third poll).
+                self.assertEqual([e for e in events if e[0] == "poll"],
+                                 [("poll", None), ("poll", None), ("poll", 0)])
+                logs = [e[1] for e in events if e[0] == "log"]
+                self.assertEqual(len(logs), 2)
+                self.assertIn("was interrupted and did not end on SIGTERM", logs[0])
+                self.assertIn("sudo kill 4243", logs[0])
+                self.assertIn("has ended", logs[1])
+
     def test_sudo_runs_in_its_own_session_and_other_commands_do_not(self):
         """sudo drops a signal that comes from its command's process group."""
         proc = mock.Mock(returncode=0)

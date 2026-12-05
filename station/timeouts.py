@@ -138,8 +138,9 @@ def _child_pids(pid: int, proc_dir: str = "/proc") -> list:
     return sorted(found)
 
 
-def _end_sudo(proc, argv, timeout, log) -> None:
-    """A sudo command reached its time limit: return when it has really ended.
+def _end_sudo(proc, argv, why, log) -> None:
+    """A sudo command reached its time limit, or this process was interrupted
+    (``why`` says which): return when the command has really ended.
 
     Only SIGTERM is sent, and never SIGKILL. sudo passes SIGTERM on to the
     command it started and exits when that command has exited, so the exit of
@@ -162,7 +163,7 @@ def _end_sudo(proc, argv, timeout, log) -> None:
     target = children[0] if children else proc.pid
     log(f"[rig] '{' '.join(map(str, argv))}' (sudo pid {proc.pid}"
         + (f", command pid {target}" if children else "")
-        + f") reached its time limit of {timeout:g} s and did not end on SIGTERM. "
+        + f") {why} and did not end on SIGTERM. "
         f"The rig stays locked until it has ended. To end it by hand: sudo kill {target}")
     while proc.poll() is None:
         time.sleep(LINGER_POLL_S)
@@ -205,19 +206,17 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         if sudo:
-            _end_sudo(proc, argv, timeout, log)
+            _end_sudo(proc, argv, f"reached its time limit of {timeout:g} s", log)
         else:
             _stop(proc)
         _close_pipes(proc)
         raise
     except BaseException:
-        # An interrupt of this process. No unbounded wait here; sudo still
-        # gets no SIGKILL.
+        # An interrupt of this process (KeyboardInterrupt, SystemExit). The
+        # same rule: the exception goes on only when the command has ended,
+        # because the caller's cleanup releases the rig lock.
         if sudo:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            _end_sudo(proc, argv, "was interrupted", log)
         else:
             _stop(proc)
         _close_pipes(proc)

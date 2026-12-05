@@ -657,7 +657,9 @@ UI refuses its rig actions (Flash, Run Tests, Measure Perf) and skips the runnin
 query. On 2026-11-26 a UI action during a HIL job left a staging session open, which failed
 the combos and FW_CHUNK tests.
 
-The CI sync step (`python -m station.ci_sync`) changes the code that all of these run. It
+The CI sync (`python -m station.ci_sync`) changes the code that all of these run. The
+firmware workflow calls it after a follow-up change in `qmk_firmware`; until then the
+workflow's sync step runs without the lock. It
 takes the same lock, waits for it at most 15 min, and fails the job when the lock is still
 held. `scripts/self-update.sh` takes the lock without waiting and also skips its run while
 a `Runner.Worker` process exists. The UI service restarts itself after the sync changed its

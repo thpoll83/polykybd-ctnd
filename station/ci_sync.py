@@ -168,7 +168,7 @@ def _lock_id(lock: Path):
     return st.st_ino, st.st_mtime_ns, st.st_size
 
 
-def _remove_stale_index_lock(repo: Path, log) -> None:
+def _remove_stale_index_lock(repo: Path, log) -> bool:
     """Remove ``.git/index.lock`` when no git process works in the checkout.
 
     A git that was killed at its time limit cannot remove its lock, and every
@@ -178,38 +178,45 @@ def _remove_stale_index_lock(repo: Path, log) -> None:
 
     The file is moved aside and compared before it is deleted. If a git
     process created a new lock after the scan, the file that was moved is that
-    new one: it is moved back."""
+    new one: it is linked back. A lock of a running git is never deleted: when
+    it cannot be linked back (a second git made a lock in the meantime), the
+    moved file stays where it is and this function returns False. The caller
+    then stops without a checkout. True in every other case."""
     lock = repo / ".git" / "index.lock"
     before = _lock_id(lock)
     if before is None:
-        return
+        return True
     if _git_running(repo):
         log(f"WARNING: {lock} exists and a git process works in the checkout, or one "
             "cannot be inspected; not removing it")
-        return
+        return True
     aside = lock.with_name(f"index.lock.stale.{os.getpid()}")
     try:
         os.rename(lock, aside)
     except OSError as exc:
         log(f"WARNING: cannot remove {lock} ({exc})")
-        return
+        return True
     if _lock_id(aside) != before:
         # Not the file that was examined: a git process made it after the scan.
         try:
             os.link(aside, lock)      # fails when there is a lock again
-        except OSError:
-            pass
+        except OSError as exc:
+            log(f"ERROR: {lock} was replaced by a git process during the check and "
+                f"cannot be put back ({exc}). It is kept as {aside}. Two git processes "
+                "work in the checkout; not checking out.")
+            return False
         try:
-            os.unlink(aside)
+            os.unlink(aside)          # the second name only; the lock exists again
         except OSError:
             pass
         log(f"WARNING: {lock} was replaced by a git process during the check; left in place")
-        return
+        return True
     try:
         os.unlink(aside)
         log(f"[ci-sync] removed {lock}, left by a git process that has ended")
     except OSError as exc:
         log(f"WARNING: cannot remove {aside} ({exc})")
+    return True
 
 
 def sync(repo: Path = REPO_ROOT, branch: str = "main", log=print,
@@ -253,7 +260,9 @@ def _checkout(repo: Path, branch: str, log) -> bool:
     succeeds removes the file."""
     marker = repo / CHECKOUT_BROKEN
     # A lock left by a checkout that an earlier sync had to kill.
-    _remove_stale_index_lock(repo, log)
+    if not _remove_stale_index_lock(repo, log):
+        log("ERROR: the station code is NOT synced (nothing was changed). This job stops here.")
+        return False
     for attempt in (1, 2):
         rc, out = _git(repo, "checkout", "-q", "-f", "-B", branch, f"origin/{branch}",
                        timeout=GIT_CHECKOUT_TIMEOUT_S)
@@ -267,7 +276,8 @@ def _checkout(repo: Path, branch: str, log) -> bool:
             return True
         log(f"WARNING: git checkout of origin/{branch} failed "
             f"({out or f'exit {rc}'}), attempt {attempt} of 2")
-        _remove_stale_index_lock(repo, log)
+        if not _remove_stale_index_lock(repo, log):
+            break
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(f"git checkout of origin/{branch} failed; "

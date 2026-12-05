@@ -1385,6 +1385,8 @@ def _dependencies_missing() -> str:
     When the checked-out requirements.txt is another one, an install failed or
     has not run yet, and a restart could start a service that cannot import
     its modules. The next sync or timer run installs and records it."""
+    if not (REPO_ROOT / ".git").exists():
+        return ""    # not a git checkout: no sync or update installs here
     want = ci_sync.req_blob(REPO_ROOT)
     if want is None:
         # Not "no file": the next check asks git again.
@@ -1757,13 +1759,16 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
                  f"{f' (pid {who})' if who else ''} — {what} ignored. If no CI job runs: "
                  f"sudo fuser -v {rig_lock.LOCK_PATH}")
         return False
-    # Again, now with the rig lock: a CI sync can have written the file and
-    # released the lock between the check above and this point.
-    if CHECKOUT_BROKEN.exists():
+    # With the rig lock: a CI sync can have written the file and released the
+    # lock between the check above and this point. The same sync can have
+    # checked out new code and failed its pip install: the venv is then not
+    # the one of any requirements.txt, and a run on it proves nothing.
+    why = _checkout_incomplete() or _dependencies_missing()
+    if why:
         rig_lock.release(rig_fd)
         _RIG_LOCK.release()
-        emit_log(f"[ui] a sync left the checkout incomplete ({CHECKOUT_BROKEN}) — "
-                 f"{what} ignored. The next CI job repairs it.")
+        emit_log(f"[ui] {what} ignored: {why}. The next CI job or update repairs it, or "
+                 f"over SSH: cd {REPO_ROOT} && venv/bin/python -m station.ci_sync")
         return False
     set_status(busy_status)
 

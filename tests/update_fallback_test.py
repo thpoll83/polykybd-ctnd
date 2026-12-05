@@ -344,6 +344,7 @@ class RunExclusiveTest(unittest.TestCase):
                  mock.patch.object(app, "emit_log", logs.append), \
                  mock.patch.object(app.rig_lock, "try_acquire", try_acquire), \
                  mock.patch.object(app.rig_lock, "release", release), \
+                 mock.patch.object(app, "_dependencies_missing", return_value=""), \
                  mock.patch.object(app, "set_status") as set_status, \
                  mock.patch.object(app, "_RIG_LOCK", threading.Lock()):
                 self.assertFalse(app._run_exclusive("run_tests", "testing", body))
@@ -352,6 +353,61 @@ class RunExclusiveTest(unittest.TestCase):
         set_status.assert_not_called()
         release.assert_called_once_with(7)
         self.assertIn("left the checkout incomplete", logs[0])
+
+    def _run_with_deps(self, deps):
+        logs = []
+        ran = threading.Event()
+        release = mock.Mock()
+        seen = {}
+
+        def missing():
+            seen["rig_lock_taken"] = try_acquire.called
+            return deps
+
+        try_acquire = mock.Mock(return_value=7)
+        with mock.patch.object(app, "CHECKOUT_BROKEN", Path("/nonexistent/checkout-broken")), \
+             mock.patch.object(app, "_ci_job_on_rig", return_value=False), \
+             mock.patch.object(app, "emit_log", logs.append), \
+             mock.patch.object(app.rig_lock, "try_acquire", try_acquire), \
+             mock.patch.object(app.rig_lock, "release", release), \
+             mock.patch.object(app, "_dependencies_missing", missing), \
+             mock.patch.object(app, "set_status") as set_status, \
+             mock.patch.object(app, "_RIG_LOCK", threading.Lock()):
+            started = app._run_exclusive("run_tests", "testing", ran.set)
+            if started:
+                self.assertTrue(ran.wait(5))
+                for _ in range(100):
+                    if release.called:
+                        break
+                    time.sleep(0.02)
+            locked = app._RIG_LOCK.locked()
+        return started, logs, release, set_status, seen, locked
+
+    def test_a_run_is_refused_while_the_dependencies_are_not_installed(self):
+        """A sync checked out new code and its pip failed. The check is made
+        with the rig lock held; both locks are free afterwards."""
+        started, logs, release, set_status, seen, locked = self._run_with_deps(
+            "the dependencies of the checked-out requirements.txt are not installed")
+        self.assertFalse(started)
+        self.assertTrue(seen["rig_lock_taken"])
+        set_status.assert_not_called()
+        release.assert_called_once_with(7)
+        self.assertFalse(locked)
+        self.assertIn("run_tests ignored", logs[0])
+        self.assertIn("are not installed", logs[0])
+
+    def test_a_run_starts_when_the_dependencies_are_installed(self):
+        started, logs, release, set_status, seen, locked = self._run_with_deps("")
+        self.assertTrue(started)
+        set_status.assert_called_once_with("testing")
+        release.assert_called_once_with(7)
+
+    def test_no_dependency_check_outside_a_git_checkout(self):
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(app, "REPO_ROOT", Path(d)), \
+             mock.patch.object(app.ci_sync, "req_blob") as blob:
+            self.assertEqual(app._dependencies_missing(), "")
+        blob.assert_not_called()
 
 
 @unittest.skipIf(app is None, "Flask not installed")

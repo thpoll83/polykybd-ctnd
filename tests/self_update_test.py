@@ -623,6 +623,44 @@ exit $rc
         self.assertIn("the checkout is marked incomplete", r.stdout)
         self.assertEqual(self.restarts(), 0)
 
+    def test_a_cut_off_fast_forward_keeps_local_edits_and_marks_the_checkout(self):
+        """A tracked file has a local edit, which a fast-forward keeps. A reset
+        would remove it: no reset, the checkout is marked."""
+        (self.upstream / "other.txt").write_text("one")
+        self.git(self.upstream, "add", "other.txt")
+        self.commit("second")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        (self.repo / "other.txt").write_text("a local edit")
+        self.commit("third")
+        self.fake_git(self._merge_that_writes_a_file_and_hangs()
+                      + '\nif [[ "$1" == reset ]]; then touch reset-ran; fi')
+        r = self.run_update()
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("tracked files have local edits", r.stdout)
+        self.assertFalse((self.repo / "reset-ran").exists())
+        self.assertEqual((self.repo / "other.txt").read_text(), "a local edit")
+        self.assertTrue((self.repo / "var" / "checkout-broken").exists())
+        self.assertEqual(self.restarts(), 0)
+
+    def test_the_restore_goes_to_the_commit_read_with_the_rig_lock(self):
+        """A CI sync moves the checkout after the script read HEAD and before
+        it took the rig lock (here: during the /status request). The files go
+        back to the commit of the sync, not to the one read first."""
+        first = self.head()
+        second = self.commit("second")
+        third = self.commit("third")
+        curl = self.bin / "curl"
+        curl.write_text(f'#!/usr/bin/env bash\n"{shutil.which("git")}" -C "{self.repo}" '
+                        f'reset -q --hard {second}\n' + FAKE_CURL.split("\n", 1)[1])
+        self.fake_git(self._merge_that_writes_a_file_and_hangs())
+        r = self.run_update()
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("are restored", r.stdout)
+        self.assertEqual(self.head(), second)
+        self.assertNotEqual(self.head(), first)
+        self.assertEqual((self.repo / "file.txt").read_text(), "second")
+        self.assertNotEqual(third, second)
+
     def test_the_marker_is_the_one_of_the_ci_sync(self):
         from station import ci_sync
         self.assertIn(f'CHECKOUT_BROKEN="$REPO_DIR/{ci_sync.CHECKOUT_BROKEN}"', SCRIPT.read_text())
