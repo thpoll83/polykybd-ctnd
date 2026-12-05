@@ -17,10 +17,6 @@
 #    A CI job is a separate process that /status does not report, so the script
 #    also defers while the rig lock (var/rig.lock, station/rig_lock.py) is held,
 #    and holds that lock itself while it applies.
-#  - When the checkout is already up to date but is not at the commit of the
-#    last restart this script recorded (var/service-restart.commit), it only
-#    restarts the service. That is the state after a CI job force-synced the
-#    checkout: without the restart the service keeps running the old code.
 #  - config.yaml is gitignored, so the fast-forward never clobbers local config.
 #  - The whole body is wrapped in a `{ ... }` group with an explicit exit so bash
 #    parses the entire file before executing: a fast-forward that rewrites *this*
@@ -83,12 +79,15 @@ REMOTE=$(git rev-parse FETCH_HEAD)
 # The rig lock of station/rig_lock.py (fcntl.flock, so flock(1) sees it). A CI
 # job (`python -m station.test_runner`, `station.perf_runner`) holds it for the
 # whole run. The CI job is a separate process, so /status does not report it.
-LOCK_FILE="$REPO_DIR/var/rig.lock"
-# The commit the checkout was at when this script last restarted $SERVICE.
-STAMP_FILE="$REPO_DIR/var/service-restart.commit"
+# station/rig_lock.py builds the path from the physical location of the
+# checkout (Path.resolve()), so use the physical path here too, not the
+# logical $REPO_DIR, which can contain a symlink.
+REPO_PHYS=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+LOCK_FILE="$REPO_PHYS/var/rig.lock"
 
 # Exit 0 when the rig is in use. On return the script holds the rig lock on
-# fd 9 until it exits, so a CI job that starts now waits for the restart.
+# fd 9 until it exits, so a CI job that starts now waits until this script has
+# ended (with --no-restart that is before the caller restarts the service).
 defer_if_busy() {
     local status state rc
     status=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/status" 2>/dev/null || true)
@@ -97,16 +96,19 @@ defer_if_busy() {
     # `set -e` that would end the script here with exit 1.
     state=$(printf '%s' "$status" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/') || true
     if [[ -n "$state" && "$state" != "idle" && "$state" != "error" ]]; then
-        log "station busy (status='$state') — deferring until idle (will retry next cycle)"
+        log "station busy (status='$state') — deferring update until idle (will retry next cycle)"
         exit 0
     fi
+    # The three failures below do not defer: the script continues without the
+    # rig lock and says so. Deferring would stop every update on a rig where
+    # the lock can never be taken.
     if ! command -v flock >/dev/null 2>&1; then
-        log "flock not installed — cannot check the rig lock, continuing"
+        log "WARNING: flock is not installed — the rig lock is NOT checked; continuing without it"
         return 0
     fi
     # Append mode creates the file and keeps the holder text the station wrote.
-    if ! mkdir -p "$REPO_DIR/var" 2>/dev/null || ! exec 9>>"$LOCK_FILE"; then
-        log "cannot open $LOCK_FILE — cannot check the rig lock, continuing"
+    if ! mkdir -p "$REPO_PHYS/var" 2>/dev/null || ! { exec 9>>"$LOCK_FILE"; } 2>/dev/null; then
+        log "WARNING: cannot open $LOCK_FILE — the rig lock is NOT checked; continuing without it"
         return 0
     fi
     rc=0
@@ -115,48 +117,13 @@ defer_if_busy() {
         log "rig lock held ($(head -c 120 "$LOCK_FILE" 2>/dev/null | head -1)) — deferring until it is free (will retry next cycle)"
         exit 0
     elif [[ $rc -ne 0 ]]; then
-        log "flock on $LOCK_FILE failed (exit $rc) — continuing without the rig lock"
+        log "WARNING: flock on $LOCK_FILE failed (exit $rc) — the rig lock is NOT held; continuing without it"
     fi
     return 0
 }
 
-# Restart $SERVICE and record the commit it now runs.
-restart_service() {
-    local head
-    head=$(git rev-parse HEAD)
-    # Write the new stamp first: when var/ is not writable, a restart could
-    # never be recorded and every cycle would restart again.
-    if ! printf '%s\n' "$head" > "$STAMP_FILE.new" 2>/dev/null; then
-        log "cannot write $STAMP_FILE.new — not restarting $SERVICE"
-        exit 1
-    fi
-    log "restarting $SERVICE"
-    if sudo -n systemctl restart "$SERVICE" 2>/dev/null; then
-        mv -f "$STAMP_FILE.new" "$STAMP_FILE"
-        log "done — $SERVICE restarted on $(git rev-parse --short HEAD)"
-    else
-        rm -f "$STAMP_FILE.new"
-        log "could not restart $SERVICE (need NOPASSWD sudo for 'systemctl restart $SERVICE')."
-        log "code is updated; it will run after the next manual restart/reboot."
-        exit 1
-    fi
-}
-
 if [[ "$LOCAL" == "$REMOTE" ]]; then
     log "up to date with origin/$BRANCH ($(git rev-parse --short HEAD))"
-    if $CHECK_ONLY || $NO_RESTART; then
-        exit 0
-    fi
-    # The checkout can change without this script: a CI job force-syncs it to
-    # origin/main and does not restart $SERVICE. Restart when the checkout is
-    # not at the commit of the last recorded restart (or none is recorded).
-    STAMP=$(head -n 1 "$STAMP_FILE" 2>/dev/null || true)
-    if [[ "$STAMP" == "$LOCAL" ]]; then
-        exit 0
-    fi
-    log "checkout changed since the last recorded restart of $SERVICE (recorded: ${STAMP:-none})"
-    defer_if_busy
-    restart_service
     exit 0
 fi
 
@@ -199,6 +166,13 @@ if $NO_RESTART; then
     exit 0
 fi
 
-restart_service
+log "restarting $SERVICE"
+if sudo -n systemctl restart "$SERVICE" 2>/dev/null; then
+    log "done — $SERVICE restarted on $(git rev-parse --short HEAD)"
+else
+    log "could not restart $SERVICE (need NOPASSWD sudo for 'systemctl restart $SERVICE')."
+    log "code is updated; it will run after the next manual restart/reboot."
+    exit 1
+fi
 exit 0
 }

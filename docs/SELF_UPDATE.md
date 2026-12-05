@@ -21,17 +21,17 @@ and relative links were adjusted to suit a standalone file.
   `fcntl.flock` taken in `station/rig_lock.py`) for the whole run. The script
   asks for the same lock with `flock -n`. When the lock is held it skips this
   tick. When it gets the lock it keeps it until it exits, so a CI job that
-  starts during the apply waits for the restart to finish.
-- **A checkout that CI moved gets a restart only.** The HIL jobs force-sync the
-  checkout to `origin/main` and do not restart `polykybd-ctnd`, so the service
-  keeps running the code it loaded at its start. After each restart the script
-  writes the checkout's commit to `var/service-restart.commit`. When the
-  checkout is up to date but that file names another commit (or does not
-  exist), the script waits for an idle rig as above and restarts the service
-  without a pull. The file records only restarts made by this script: after a
-  restart by hand, by the UI's fallback path or by a reboot, the next tick can
-  restart the service one more time. `--check` and `--no-restart` never
-  restart and never write the file.
+  starts during the apply waits until the script has ended. With
+  `--no-restart` (the UI's fallback path) the script ends, and releases the
+  lock, before the UI restarts the service.
+  When `flock` is not installed, or the lock file cannot be opened, the script
+  logs a `WARNING` line and continues without the lock.
+- **Known gaps.**
+  - The CI force-sync in the firmware workflow (`git checkout -q -f -B main
+    origin/main`) changes the checkout without taking the rig lock. It can run
+    while this script applies an update.
+  - After a CI force-sync the checkout is up to date, so this script does
+    nothing. The UI service keeps running the old code until its next restart.
 - **`polykybd-update.service`** (oneshot) runs the script in its **own cgroup**,
   so the `restart polykybd-ctnd` it issues at the end does not kill the updater.
   **`polykybd-update.timer`** fires it `OnBootSec=2min` then every 5 min.
