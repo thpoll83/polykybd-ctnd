@@ -1157,6 +1157,21 @@ def _update_in_process() -> None:
         emit_log(f"[ui] self-update.sh exited {rc} — not restarting the station.")
         return
 
+    # Exit 0 also means "deferred": the script does not update while a CI job
+    # holds the rig lock, and it releases its own lock when it ends. Take the
+    # lock here, so the restart cannot stop a HIL run. The restart ends this
+    # process, and that releases the lock.
+    try:
+        rig_fd = rig_lock.try_acquire()
+    except OSError as exc:
+        emit_log(f"[ui] cannot open the rig lock ({exc}) — not restarting {CTND_SERVICE}.")
+        return
+    if rig_fd is None:
+        emit_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
+                 f"not restarting {CTND_SERVICE} now.")
+        emit_log("[ui] press Update again when the run has finished.")
+        return
+
     emit_log(f"[ui] restarting {CTND_SERVICE} to apply — the UI will reconnect.")
     try:
         res = subprocess.run(["sudo", "-n", "systemctl", "restart", CTND_SERVICE],
@@ -1168,6 +1183,8 @@ def _update_in_process() -> None:
         emit_log(f"[ui] could not restart: {res.stderr.strip() or res.returncode}")
         emit_log("[ui] the code IS updated — it runs after the next restart or reboot:")
         emit_log(f"[ui]   sudo systemctl restart {CTND_SERVICE}")
+    # Reached only when the restart did not end this process.
+    rig_lock.release(rig_fd)
 
 
 @socketio.on("update_now")
