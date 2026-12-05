@@ -323,8 +323,17 @@ if $NO_REINSTALL; then
         # Other errors are ignored as before (the unit can be stopped already).
         # 124 is the time limit of the wrapper: the stop can still be running,
         # so the credentials are not removed under a runner that may be alive.
-        if [[ $stop_rc -eq 124 ]] || timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl is-active --quiet "$RUNNER_UNIT"; then
+        # The credentials are removed only when systemd says the unit is not
+        # active: is-active exits 3 for that. 0 is active. Anything else (124
+        # is the time limit of the query) means the state is not known.
+        active_rc=0
+        timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl is-active --quiet "$RUNNER_UNIT" || active_rc=$?
+        if [[ $stop_rc -eq 124 || $active_rc -eq 0 ]]; then
             echo "Error: $RUNNER_UNIT did not stop (exit $stop_rc). The registration is unchanged." >&2
+            echo "Check 'systemctl status $RUNNER_UNIT' and run this again." >&2
+            exit 1
+        elif [[ $active_rc -ne 3 ]]; then
+            echo "Error: could not read the state of $RUNNER_UNIT (systemctl is-active: exit $active_rc). The registration is unchanged." >&2
             echo "Check 'systemctl status $RUNNER_UNIT' and run this again." >&2
             exit 1
         fi

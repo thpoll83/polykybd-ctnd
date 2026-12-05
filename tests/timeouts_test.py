@@ -4,9 +4,11 @@
 The shell scripts cannot import the Python constants, so they repeat the values
 they use. The copies must stay equal.
 """
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -51,12 +53,50 @@ class ShellCopiesTest(unittest.TestCase):
         install and a token to run."""
         text = (ROOT / "scripts/register-runner.sh").read_text()
         stop = text.index('runner_ctl stop "$RUNNER_UNIT" 2>/dev/null || stop_rc=$?')
-        check = text.index('if [[ $stop_rc -eq 124 ]] || timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" '
-                           'systemctl is-active --quiet "$RUNNER_UNIT"; then')
+        check = text.index('timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" '
+                           'systemctl is-active --quiet "$RUNNER_UNIT" || active_rc=$?')
         wipe = text.index("rm -f .runner .credentials .credentials_rsaparams")
         self.assertLess(stop, check)
         self.assertLess(check, wipe)
         self.assertIn("exit 1", text[check:wipe])
+
+    def _stop_block(self, stop_rc, active_rc):
+        """Run the stop block of register-runner.sh --no-reinstall with a
+        wrapper that exits ``stop_rc`` and a `systemctl is-active` that exits
+        ``active_rc``. Returns the result; "wipe" on stdout means the script
+        would go on to remove the credentials."""
+        text = (ROOT / "scripts/register-runner.sh").read_text()
+        start = text.index("        stop_rc=0\n")
+        end = text.index("    else\n", start)
+        block = text[start:end]
+        self.assertIn("active_rc", block)
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "systemctl"
+            fake.write_text(f"#!/usr/bin/env bash\nexit {active_rc}\n")
+            fake.chmod(0o755)
+            script = ("set -euo pipefail\nSYSTEMCTL_QUERY_TIMEOUT_S=10\nRUNNER_UNIT=x.service\n"
+                      f"runner_ctl() {{ return {stop_rc}; }}\n" + block + "    fi\necho wipe\n")
+            script = "if true; then\n" + script
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"},
+                                  timeout=30)
+
+    def test_credentials_are_removed_only_when_the_runner_is_known_to_be_stopped(self):
+        r = self._stop_block(0, 3)                  # inactive
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "wipe"), r.stderr)
+        r = self._stop_block(1, 3)                  # stop failed, the unit is stopped
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "wipe"), r.stderr)
+        for stop_rc, active_rc, text in ((0, 0, "did not stop"),
+                                         (124, 3, "did not stop"),
+                                         (0, 124, "could not read the state"),
+                                         (1, 124, "could not read the state"),
+                                         (0, 1, "could not read the state")):
+            with self.subTest(stop_rc=stop_rc, active_rc=active_rc):
+                r = self._stop_block(stop_rc, active_rc)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertNotIn("wipe", r.stdout)
+                self.assertIn(text, r.stderr)
+                self.assertIn("The registration is unchanged", r.stderr)
 
     def test_every_limit_is_a_positive_number(self):
         for name, value in vars(timeouts).items():
@@ -105,17 +145,87 @@ class RunBoundedTest(unittest.TestCase):
                 timeouts.run_bounded([sys.executable, "-c", code], 1.0, **self.PIPES)
         self.assertLess(time.monotonic() - start, 10)
 
-    def test_a_command_that_cannot_be_stopped_is_waited_for(self):
-        """A root child of sudo: both signals are refused. run_bounded must not
-        return while it runs, must log it once with its pid, and must raise
-        when it has ended."""
-        events = []
-        polls = iter([None, None, None, 0])      # ends at the fourth look
+    # ── sudo commands: SIGTERM only, and a wait for the real exit ─────────────
 
+    # Stands in for sudo: starts the command as its child, passes SIGTERM on to
+    # it, and exits when the command has exited. Writes a file when it ends in
+    # the normal way, which a SIGKILL would prevent.
+    FAKE_SUDO = """#!/usr/bin/env bash
+"$@" &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM
+while kill -0 "$child" 2>/dev/null; do wait "$child"; done
+echo ended > "$FAKE_SUDO_DONE"
+"""
+    # The root command: ignores SIGTERM, records it, runs 3 s in all.
+    STUBBORN = ("import signal, sys, time\n"
+                "open(sys.argv[1] + '.pid', 'w').write(str(__import__('os').getpid()))\n"
+                "signal.signal(signal.SIGTERM, lambda *a: open(sys.argv[1] + '.term', 'w').close())\n"
+                "end = time.time() + 3\n"
+                "while time.time() < end: time.sleep(0.05)\n"
+                "open(sys.argv[1] + '.end', 'w').write(str(time.time()))\n")
+
+    def test_a_sudo_command_that_ignores_sigterm_is_waited_for_and_never_killed(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            sudo = tmp / "sudo"
+            sudo.write_text(self.FAKE_SUDO)
+            sudo.chmod(0o755)
+            base = tmp / "cmd"
+            logs = []
+            kills = []
+            real_kill = subprocess.Popen.kill
+
+            def kill(proc):
+                kills.append(proc.pid)
+                real_kill(proc)
+
+            with mock.patch.dict(os.environ, {"FAKE_SUDO_DONE": str(tmp / "sudo.done")}), \
+                 mock.patch.object(subprocess.Popen, "kill", kill), \
+                 mock.patch.object(timeouts, "TERMINATE_GRACE_S", 0.5), \
+                 mock.patch.object(timeouts, "LINGER_POLL_S", 0.05):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    timeouts.run_bounded(
+                        [str(sudo), sys.executable, "-c", self.STUBBORN, str(base)],
+                        0.5, log=logs.append)
+                returned = time.time()
+            # SIGTERM reached the command (passed on by the wrapper).
+            self.assertTrue(Path(str(base) + ".term").exists())
+            # run_bounded returned only after the command had ended.
+            ended = float(Path(str(base) + ".end").read_text())
+            self.assertGreaterEqual(returned, ended)
+            # No SIGKILL: none was sent, and the wrapper ended in the normal way.
+            self.assertEqual(kills, [])
+            self.assertEqual((tmp / "sudo.done").read_text().strip(), "ended")
+            # One line names the command's own pid for a kill by hand.
+            cmd_pid = Path(str(base) + ".pid").read_text()
+            self.assertEqual(len(logs), 2)
+            self.assertIn(f"command pid {cmd_pid}", logs[0])
+            self.assertIn(f"sudo kill {cmd_pid}", logs[0])
+            self.assertIn("did not end on SIGTERM", logs[0])
+            self.assertIn("has ended", logs[1])
+
+    def test_sudo_runs_in_its_own_session_and_other_commands_do_not(self):
+        """sudo drops a signal that comes from its command's process group."""
+        proc = mock.Mock(returncode=0)
+        proc.communicate.return_value = ("", "")
+        with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc) as popen:
+            timeouts.run_bounded(["sudo", "-n", "true"], 5)
+            self.assertIs(popen.call_args.kwargs["start_new_session"], True)
+            timeouts.run_bounded(["/usr/bin/sudo", "-n", "true"], 5)
+            self.assertIs(popen.call_args.kwargs["start_new_session"], True)
+            timeouts.run_bounded(["git", "status"], 5)
+            self.assertNotIn("start_new_session", popen.call_args.kwargs)
+
+    def test_a_sudo_command_whose_signal_is_refused_is_waited_for(self):
+        """sudo ran the command directly: the process is root's and SIGTERM is
+        refused. No kill; the call returns when the process has ended, and the
+        log names the sudo pid (it has no child)."""
+        events = []
+        polls = iter([None, None, 0])
         proc = mock.Mock(pid=4242, stdin=None, stdout=None, stderr=None)
         proc.communicate.side_effect = subprocess.TimeoutExpired("sudo", 1)
         proc.terminate.side_effect = PermissionError(1, "Operation not permitted")
-        proc.kill.side_effect = PermissionError(1, "Operation not permitted")
         proc.wait.side_effect = subprocess.TimeoutExpired("sudo", 1)
 
         def poll():
@@ -125,20 +235,27 @@ class RunBoundedTest(unittest.TestCase):
         proc.poll.side_effect = poll
 
         with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(timeouts, "_child_pids", return_value=[]), \
              mock.patch.object(timeouts.time, "sleep", lambda s: events.append(("sleep", s))):
             with self.assertRaises(subprocess.TimeoutExpired):
                 timeouts.run_bounded(["sudo", "picotool", "load", "fw.uf2"], 300,
                                      log=lambda m: events.append(("log", m)))
+        proc.kill.assert_not_called()
         logs = [e[1] for e in events if e[0] == "log"]
         self.assertEqual(len(logs), 2)
-        self.assertIn("'sudo picotool load fw.uf2' (pid 4242)", logs[0])
-        self.assertIn("could not be stopped", logs[0])
-        self.assertIn("The rig stays locked", logs[0])
-        self.assertIn("pid 4242 has ended", logs[1])
-        # The exception comes after the poll that saw the exit, not before.
-        self.assertEqual(events[-2], ("poll", 0))
-        self.assertEqual(sum(1 for e in events if e == ("poll", None)), 3)
-        self.assertGreaterEqual(sum(1 for e in events if e[0] == "sleep"), 2)
+        self.assertIn("'sudo picotool load fw.uf2' (sudo pid 4242)", logs[0])
+        self.assertIn("sudo kill 4242", logs[0])
+        self.assertEqual(events[-2], ("poll", 0))    # raised after the exit was seen
+
+    def test_child_pids_reads_the_parent_field(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pid, comm, ppid in ((10, "sudo", 1), (11, "pico tool) x", 10), (12, "bash", 11)):
+                (Path(d) / str(pid)).mkdir()
+                (Path(d) / str(pid) / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 1 0\n")
+            (Path(d) / "self").mkdir()
+            self.assertEqual(timeouts._child_pids(10, d), [11])
+            self.assertEqual(timeouts._child_pids(99, d), [])
+        self.assertEqual(timeouts._child_pids(1, "/nonexistent"), [])
 
     def test_a_stopped_command_is_not_reported_as_stuck(self):
         logs = []

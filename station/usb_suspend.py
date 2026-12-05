@@ -42,6 +42,11 @@ USB_SUSPEND_CTL = "/usr/local/sbin/polykybd-usb-suspend"
 GRANT_PROBE_TIMEOUT_S = 10.0   # grant_missing(): sudo -n answers in well under 1 s
 
 
+class CtlTimeout(RuntimeError):
+    """A wrapper operation reached its time limit. Whether it took effect is
+    not known."""
+
+
 def sudo_ctl(*args: str) -> None:
     """Run one wrapper operation as root: ``unbind``/``bind`` <intf> [driver],
     ``control`` <dev> on|auto, or ``delay`` <dev> <ms>.
@@ -52,8 +57,8 @@ def sudo_ctl(*args: str) -> None:
         run_bounded(["sudo", "-n", USB_SUSPEND_CTL, *args], SUDO_WRAPPER_TIMEOUT_S,
                     check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"polykybd-usb-suspend {' '.join(args)} gave no answer within "
-                           f"{SUDO_WRAPPER_TIMEOUT_S} s") from exc
+        raise CtlTimeout(f"polykybd-usb-suspend {' '.join(args)} gave no answer within "
+                         f"{SUDO_WRAPPER_TIMEOUT_S} s") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or b"").decode("utf-8", "replace").strip()
         raise RuntimeError(f"polykybd-usb-suspend {' '.join(args)} failed: {detail} "
@@ -214,12 +219,17 @@ class UsbSuspend:
             else:
                 try:
                     self._ctl("unbind", intf, drv)
+                except CtlTimeout:
+                    # The time limit is a failure of suspend(). The interface
+                    # stays recorded, so the caller's resume() binds it again
+                    # when the unbind took effect.
+                    raise
                 except RuntimeError:
                     # A wrapper installed before cdc_acm and snd-usb-audio were
                     # added refuses them. The driver stays bound, the device stays
                     # awake, and suspend() raises HeldAwake (a SKIP, not a FAIL).
-                    # After a refusal at the time limit the driver can be gone:
-                    # then the interface stays recorded.
+                    # If the driver is gone all the same, the interface stays
+                    # recorded.
                     if self._driver_of(intf) == drv:
                         self._unbound.pop()
                     continue

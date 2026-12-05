@@ -8,6 +8,7 @@ restarts while the rig is in use.
 
 Skipped where Flask is not installed (the app module needs it).
 """
+import os
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,34 @@ class RestartStationTest(unittest.TestCase):
         env.restart.assert_not_called()
         self.assertIn("left the checkout incomplete", env.text)
 
+    def test_dependencies_are_checked_again_with_the_rig_lock(self):
+        """A CI sync checked out another commit and its pip failed, between
+        the first check and the rig lock. No restart; both locks are free."""
+        env = _Env(self)
+        app._dependencies_missing.side_effect = ["", "are not installed (B)"]
+        self.assertEqual(app._restart_station(), "busy")
+        env.restart.assert_not_called()
+        env.release.assert_called_once_with(7)
+        self.assertFalse(app._RIG_LOCK.locked())
+        self.assertIn("are not installed (B)", env.text)
+
+    def test_the_marker_is_read_again_with_the_rig_lock(self):
+        env = _Env(self)
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "checkout-broken"
+
+            def try_acquire():
+                marker.write_text("x\n")
+                return 7
+
+            env.try_acquire.side_effect = try_acquire
+            with mock.patch.object(app, "CHECKOUT_BROKEN", marker):
+                self.assertEqual(app._restart_station(), "busy")
+        env.restart.assert_not_called()
+        env.release.assert_called_once_with(7)
+        self.assertFalse(app._RIG_LOCK.locked())
+        self.assertIn("left the checkout incomplete", env.text)
+
     def test_a_restart_at_its_time_limit_keeps_the_locks_while_systemd_has_the_job(self):
         """systemctl gave no answer in time. The job can still restart the
         service, so both locks stay held until systemd reports no job."""
@@ -223,14 +252,15 @@ class RestartStationTest(unittest.TestCase):
         with mock.patch.object(app, "_restart_job_pending", job_pending), \
              mock.patch.object(app.threading, "Thread", _Thread), \
              mock.patch.object(app, "_code_watch", {"failed": "abc"}):
-            self.assertEqual(app._restart_station(), "failed")
+            # "timeout", not "failed": the code watch does not remember it.
+            self.assertEqual(app._restart_station(), "timeout")
             self.assertIn(f"no answer within {app.T.SERVICE_RESTART_TIMEOUT_S} s", env.text)
             # Returned, and nothing is released yet.
             self.assertTrue(app._RIG_LOCK.locked())
             env.release.assert_not_called()
             self.assertEqual(len(started), 1)
             started[0].run()
-            self.assertIsNone(app._code_watch["failed"])    # the watch may try again
+            self.assertEqual(app._code_watch["failed"], "abc")   # not touched by the thread
         self.assertEqual(state, [(True, False)] * 3)
         env.release.assert_called_once_with(7)
         self.assertFalse(app._RIG_LOCK.locked())
@@ -257,7 +287,7 @@ class DependenciesTest(unittest.TestCase):
             if recorded is not None:
                 state.write_text(recorded + "\n")
             with mock.patch.object(app, "REQ_INSTALLED", state), \
-                 mock.patch.object(app, "_git", return_value=blob):
+                 mock.patch.object(app.ci_sync, "req_blob", return_value=blob):
                 return app._dependencies_missing()
 
     def test_recorded_blob_equals_the_checked_out_one(self):
@@ -268,7 +298,12 @@ class DependenciesTest(unittest.TestCase):
         self.assertIn("are not installed", self._check("abc123", None))
 
     def test_no_requirements_file_in_the_commit(self):
-        self.assertEqual(self._check(None, None), "")
+        self.assertEqual(self._check("", None), "")
+
+    def test_a_failed_lookup_is_not_read_as_no_file(self):
+        """git gave no answer (None): the restart waits for the next check."""
+        self.assertIn("git could not read requirements.txt", self._check(None, None))
+        self.assertIn("git could not read requirements.txt", self._check(None, "abc123"))
 
     def test_the_state_file_is_the_one_ci_sync_writes(self):
         from station import ci_sync
@@ -289,6 +324,33 @@ class RunExclusiveTest(unittest.TestCase):
             self.assertFalse(app._run_exclusive("run_tests", "testing", body))
             self.assertFalse(app._RIG_LOCK.locked())
         body.assert_not_called()
+        self.assertIn("left the checkout incomplete", logs[0])
+
+    def test_the_marker_is_read_again_with_the_rig_lock(self):
+        """A CI sync writes the marker and releases the rig lock after the
+        first check. The run must not start, and both locks are free again."""
+        logs = []
+        body = mock.Mock()
+        release = mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "checkout-broken"
+
+            def try_acquire():
+                marker.write_text("x\n")     # the sync, just before it released
+                return 7
+
+            with mock.patch.object(app, "CHECKOUT_BROKEN", marker), \
+                 mock.patch.object(app, "_ci_job_on_rig", return_value=False), \
+                 mock.patch.object(app, "emit_log", logs.append), \
+                 mock.patch.object(app.rig_lock, "try_acquire", try_acquire), \
+                 mock.patch.object(app.rig_lock, "release", release), \
+                 mock.patch.object(app, "set_status") as set_status, \
+                 mock.patch.object(app, "_RIG_LOCK", threading.Lock()):
+                self.assertFalse(app._run_exclusive("run_tests", "testing", body))
+                self.assertFalse(app._RIG_LOCK.locked())
+        body.assert_not_called()
+        set_status.assert_not_called()
+        release.assert_called_once_with(7)
         self.assertIn("left the checkout incomplete", logs[0])
 
 
@@ -408,6 +470,37 @@ class StreamScriptTest(unittest.TestCase):
         script_pid, child_pid = (int(x) for x in logs[0].split())
         self.assertTrue(self._gone(script_pid), "the script still runs")
         self.assertTrue(self._gone(child_pid), "the script's child still runs")
+
+    def test_a_child_in_another_process_group_is_ended_before_the_return(self):
+        """`timeout` in the script puts git and pip into a process group of
+        their own. Such a child is in the script's session all the same; it
+        must have ended when the function returns, also when it ignores
+        SIGTERM."""
+        child = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 "print('ready', flush=True); time.sleep(60)")
+        code = ("import os, subprocess, sys, time; "
+                f"c = subprocess.Popen([sys.executable, '-c', {child!r}], "
+                "process_group=0, stdout=subprocess.PIPE); c.stdout.readline(); "
+                "print(os.getpid(), c.pid, os.getpgid(c.pid), flush=True); time.sleep(60)")
+        with mock.patch.object(app.T, "TERMINATE_GRACE_S", 0.5):
+            rc, logs = self._run(code, 1)
+        self.assertIsNone(rc)
+        script_pid, child_pid, child_pgid = (int(x) for x in logs[0].split())
+        self.assertNotEqual(child_pgid, script_pid)
+        # No wait here: both are gone at the return.
+        self.assertFalse(self._alive(child_pid), "the child in the other group still runs")
+        self.assertFalse(self._alive(script_pid), "the script still runs")
+
+    def test_session_pids_reads_field_six(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pid, name, state, sid in ((10, "bash", "S", 10), (11, "a b) c", "S", 10),
+                                          (12, "pip", "Z", 10), (13, "x", "S", 99)):
+                os.makedirs(os.path.join(d, str(pid)))
+                Path(d, str(pid), "stat").write_text(
+                    f"{pid} ({name}) {state} 1 {pid} {sid} 0 -1 0\n")
+            os.makedirs(os.path.join(d, "self"))
+            self.assertEqual(app._session_pids(10, d), [10, 11])
+            self.assertEqual(app._session_pids(10, d + "/missing"), [])
 
     def test_a_child_that_keeps_the_pipe_open_does_not_block(self):
         # The script ends at once; its child holds stdout for 8 s, the way a

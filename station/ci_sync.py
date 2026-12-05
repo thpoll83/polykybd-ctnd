@@ -65,13 +65,16 @@ def _git(repo: Path, *args: str, timeout: float):
     return res.returncode, (res.stdout.strip() or res.stderr.strip())
 
 
-def _req_blob(repo: Path) -> str:
-    """The blob id of requirements.txt in the commit that is checked out, or
-    "". The tracked blob, not the file: a local edit of the file does not
-    change what the venv was installed from."""
+def req_blob(repo: Path):
+    """The blob id of requirements.txt in the commit that is checked out.
+    "" when the commit has no requirements.txt (git answers with exit 1).
+    None when git could not say: its time limit, or another error. The
+    callers must not read None as "no file"."""
     rc, out = _git(repo, "rev-parse", "--verify", "--quiet", "HEAD:requirements.txt",
                    timeout=GIT_LOCAL_TIMEOUT_S)
-    return out if rc == 0 else ""
+    if rc == 0:
+        return out
+    return "" if rc == 1 else None
 
 
 def installed_requirements(repo: Path) -> str:
@@ -90,6 +93,18 @@ def _pip_install(repo: Path, blob: str, log) -> bool:
     scripts/self-update.sh, which uses the same file), also when
     requirements.txt does not change again."""
     pip = repo / "venv" / "bin" / "pip"
+    state = repo / REQ_INSTALLED
+    # Remove the record before pip starts. A pip that changed some packages and
+    # then failed leaves a venv that matches no requirements.txt, also not the
+    # one of the old record: a later checkout back to that file must install.
+    try:
+        state.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log(f"ERROR: cannot remove {state} ({exc}); not installing over a record that "
+            "would stay valid after a failed install")
+        return False
     try:
         # Audit: a literal argv with no shell. Both paths are built from the
         # location of this checkout; no input from the network or the CI job
@@ -107,7 +122,6 @@ def _pip_install(repo: Path, blob: str, log) -> bool:
     if res.returncode != 0:
         log(f"ERROR: pip install failed (exit {res.returncode})")
         return False
-    state = repo / REQ_INSTALLED
     try:
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(blob + "\n")
@@ -118,8 +132,10 @@ def _pip_install(repo: Path, blob: str, log) -> bool:
 
 def _git_running(repo: Path, proc: str = "/proc") -> bool:
     """True when a git process works in this checkout (its working directory
-    is inside it, or its command line names it). True also when the process
-    list cannot be read."""
+    is inside it, or its command line names it), and True whenever that cannot
+    be ruled out: the process list cannot be read, or a process cannot be
+    inspected (a git of another user, whose working directory this user may
+    not read). Only a process that has ended in the meantime is skipped."""
     root = str(repo.resolve())
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
@@ -130,15 +146,26 @@ def _git_running(repo: Path, proc: str = "/proc") -> bool:
             with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
                 argv = f.read().decode("utf-8", "replace").split("\0")
             if not os.path.basename(argv[0]).startswith("git"):
-                continue
+                continue    # also a kernel thread: its command line is empty
             if any(root in a for a in argv[1:]):
                 return True
             cwd = os.path.realpath(os.readlink(os.path.join(proc, pid, "cwd")))
             if cwd == root or cwd.startswith(root + os.sep):
                 return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue        # ended between the listing and the read
         except OSError:
-            continue
+            return True     # cannot be inspected: do not rule it out
     return False
+
+
+def _lock_id(lock: Path):
+    """What identifies one index.lock file, or None when there is none."""
+    try:
+        st = lock.stat()
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
 
 
 def _remove_stale_index_lock(repo: Path, log) -> None:
@@ -146,18 +173,43 @@ def _remove_stale_index_lock(repo: Path, log) -> None:
 
     A git that was killed at its time limit cannot remove its lock, and every
     later checkout then fails. Called only while this process holds the rig
-    lock. A lock that a running git owns is left alone."""
+    lock. The lock stays when a git process works in the checkout, or when
+    that cannot be ruled out; the checkout then fails and so does the sync.
+
+    The file is moved aside and compared before it is deleted. If a git
+    process created a new lock after the scan, the file that was moved is that
+    new one: it is moved back."""
     lock = repo / ".git" / "index.lock"
-    if not lock.exists():
+    before = _lock_id(lock)
+    if before is None:
         return
     if _git_running(repo):
-        log(f"WARNING: {lock} exists and a git process works in the checkout; not removing it")
+        log(f"WARNING: {lock} exists and a git process works in the checkout, or one "
+            "cannot be inspected; not removing it")
         return
+    aside = lock.with_name(f"index.lock.stale.{os.getpid()}")
     try:
-        lock.unlink()
-        log(f"[ci-sync] removed {lock}, left by a git process that has ended")
+        os.rename(lock, aside)
     except OSError as exc:
         log(f"WARNING: cannot remove {lock} ({exc})")
+        return
+    if _lock_id(aside) != before:
+        # Not the file that was examined: a git process made it after the scan.
+        try:
+            os.link(aside, lock)      # fails when there is a lock again
+        except OSError:
+            pass
+        try:
+            os.unlink(aside)
+        except OSError:
+            pass
+        log(f"WARNING: {lock} was replaced by a git process during the check; left in place")
+        return
+    try:
+        os.unlink(aside)
+        log(f"[ci-sync] removed {lock}, left by a git process that has ended")
+    except OSError as exc:
+        log(f"WARNING: cannot remove {aside} ({exc})")
 
 
 def sync(repo: Path = REPO_ROOT, branch: str = "main", log=print,
@@ -259,9 +311,23 @@ def _sync_locked(repo: Path, branch: str, log) -> int:
 def _pip_if_needed(repo: Path, log) -> int:
     """Install the requirements when the checked-out requirements.txt is not
     the one of the last install that succeeded."""
-    blob = _req_blob(repo)
+    blob = req_blob(repo)
+    if blob is None:
+        log("ERROR: git could not read requirements.txt of the checkout, so it is not "
+            "known whether the station dependencies are installed. This job stops here.")
+        return EXIT_FAILED
     if not blob or blob == installed_requirements(repo):
         return EXIT_OK
+    # pip reads the file, and the record gets the id of the committed one. After
+    # a checkout they are the same. After a failed fetch there was no checkout,
+    # and the file can have a local change.
+    rc, file_id = _git(repo, "hash-object", "--", str(repo / "requirements.txt"),
+                       timeout=GIT_LOCAL_TIMEOUT_S)
+    if rc != 0 or file_id != blob:
+        log("ERROR: requirements.txt in the checkout is not the committed file (a local "
+            "change), so it is not installed. This job stops here. To undo the change: "
+            f"git -C {repo} checkout -- requirements.txt")
+        return EXIT_FAILED
     log("[ci-sync] requirements.txt is not the one that was last installed: "
         "installing the station dependencies")
     if _pip_install(repo, blob, log):

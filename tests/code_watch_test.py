@@ -108,6 +108,15 @@ class CodeWatchTest(unittest.TestCase):
         self.results = ["restarted"]
         self.assertEqual(app._code_watch_once(), "restarted")
 
+    def test_a_restart_at_its_time_limit_is_tried_again(self):
+        """ "timeout" is not remembered for the commit: when the locks are
+        free again the next check restarts."""
+        self.results = ["timeout", "restarted"]
+        self.assertEqual(app._code_watch_once(), "timeout")
+        self.assertIsNone(app._code_watch["failed"])
+        self.assertEqual(app._code_watch_once(), "restarted")
+        self.assertEqual(self.restart.call_count, 2)
+
     def test_a_process_outside_the_service_does_not_restart(self):
         self.in_service.return_value = False
         self.assertEqual(app._code_watch_once(), "not-service")

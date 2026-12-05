@@ -497,6 +497,136 @@ exit $rc
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.restarts(), 1)
 
+    def test_failed_install_then_a_revert_installs_again(self):
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'echo x >> "{ran}"\n')
+        self.commit_requirements("flask\n")
+        self.assertEqual(self.run_update().returncode, 0)
+        good = self.installed()
+        self.assertEqual(good, self.blob())
+        self.fake_pip("exit 3\n")
+        self.commit_requirements("flask\npyyaml\n")
+        self.assertEqual(self.run_update().returncode, 1)
+        self.assertEqual(self.installed(), "")              # removed before pip ran
+        self.fake_pip(f'echo x >> "{ran}"\n')
+        self.commit_requirements("flask\n")                 # the revert
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.blob(), good)
+        self.assertEqual(ran.read_text(), "x\nx\n")
+        self.assertEqual(self.installed(), good)
+
+    def fake_git(self, body):
+        """A git on PATH that runs ``body`` first and then the real git.
+        ``$real`` is the real git."""
+        fake = self.bin / "git"
+        fake.write_text(f'#!/usr/bin/env bash\nreal="{shutil.which("git")}"\n{body}\n'
+                        'exec "$real" "$@"\n')
+        fake.chmod(0o755)
+
+    def test_a_failed_requirements_lookup_does_not_restart(self):
+        """git gives no answer for HEAD:requirements.txt after the
+        fast-forward. That is not "no requirements.txt": no restart."""
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'touch "{ran}"\n')
+        new = self.commit_requirements("flask\n")
+        self.fake_git('for a in "$@"; do [[ "$a" == HEAD:requirements.txt ]] && exit 128; done')
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("git could not read requirements.txt of the checkout (exit 128)", r.stdout)
+        self.assertEqual(self.head(), new)
+        self.assertFalse(ran.exists())
+        self.assertEqual(self.restarts(), 0)
+        # The next run asks again, installs and restarts.
+        (self.bin / "git").unlink()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(ran.exists())
+        self.assertEqual(self.restarts(), 1)
+
+    def test_a_local_change_of_requirements_is_not_installed(self):
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'touch "{ran}"\n')
+        self.commit_requirements("flask\npyyaml\n")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        (self.repo / "requirements.txt").write_text("flask\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("requirements.txt has a local change", r.stdout)
+        self.assertFalse(ran.exists())
+        self.assertEqual(self.installed(), "")
+        self.assertEqual(self.restarts(), 0)
+
+    def test_pending_install_waits_while_the_checkout_is_marked_incomplete(self):
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'touch "{ran}"\n')
+        self.commit_requirements("flask\n")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        marker = self.repo / "var" / "checkout-broken"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text("x\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the checkout is marked incomplete", r.stdout)
+        self.assertFalse(ran.exists())
+        self.assertEqual(self.restarts(), 0)
+        marker.unlink()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(ran.exists())
+        self.assertEqual(self.restarts(), 1)
+
+    def test_no_update_while_the_checkout_is_marked_incomplete(self):
+        old = self.head()
+        self.commit("second")
+        marker = self.repo / "var" / "checkout-broken"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text("x\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the checkout is marked incomplete", r.stdout)
+        self.assertEqual(self.head(), old)
+        self.assertEqual(self.restarts(), 0)
+
+    def _merge_that_writes_a_file_and_hangs(self):
+        """`git merge` changes a tracked file, does not move HEAD, and sleeps
+        past its time limit: a fast-forward that was cut off."""
+        self.shorten("GIT_CHECKOUT_TIMEOUT_S", 2)
+        return ('if [[ "$1" == merge ]]; then echo half > file.txt; exec sleep 30; fi')
+
+    def test_a_fast_forward_at_its_time_limit_restores_the_old_files(self):
+        old = self.head()
+        self.commit("second")
+        self.fake_git(self._merge_that_writes_a_file_and_hangs())
+        r = self.run_update()
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("fast-forward gave no answer within 2 s", r.stdout)
+        self.assertIn("are restored", r.stdout)
+        self.assertEqual(self.head(), old)
+        self.assertEqual((self.repo / "file.txt").read_text(), "first")
+        self.assertFalse((self.repo / "var" / "checkout-broken").exists())
+        self.assertEqual(self.restarts(), 0)
+
+    def test_a_fast_forward_that_cannot_be_undone_marks_the_checkout(self):
+        self.commit("second")
+        self.fake_git(self._merge_that_writes_a_file_and_hangs()
+                      + '\nif [[ "$1" == reset ]]; then echo "fatal: cannot" >&2; exit 128; fi')
+        r = self.run_update()
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("could not restore the files", r.stdout)
+        self.assertTrue((self.repo / "var" / "checkout-broken").exists())
+        self.assertEqual(self.restarts(), 0)
+        # The mark stops the next run before it changes anything.
+        (self.bin / "git").unlink()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the checkout is marked incomplete", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_the_marker_is_the_one_of_the_ci_sync(self):
+        from station import ci_sync
+        self.assertIn(f'CHECKOUT_BROKEN="$REPO_DIR/{ci_sync.CHECKOUT_BROKEN}"', SCRIPT.read_text())
+
     def test_pip_that_does_not_end_does_not_restart(self):
         self.fake_pip("exec sleep 30\n")
         self.shorten("PIP_INSTALL_TIMEOUT_S", 1)

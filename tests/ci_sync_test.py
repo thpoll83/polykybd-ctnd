@@ -330,6 +330,56 @@ class CiSyncTest(unittest.TestCase):
         self.assertEqual(self.sync(), 0)
         self.assertEqual(ran.read_text(), "x\n")
 
+    def test_a_failed_requirements_lookup_fails_the_sync(self):
+        """git gives no answer for HEAD:requirements.txt. That is not "the
+        commit has no requirements.txt": the sync fails and pip does not run."""
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'touch "{ran}"\n')
+        self.commit("flask\n", name="requirements.txt")
+        real = ci_sync._git
+
+        def git(repo, *args, timeout):
+            if "HEAD:requirements.txt" in args:
+                return None, "no answer within 20 s"
+            return real(repo, *args, timeout=timeout)
+
+        with mock.patch.object(ci_sync, "_git", git):
+            self.assertEqual(self.sync(), 1)
+        self.assertFalse(ran.exists())
+        self.assertIn("git could not read requirements.txt", "\n".join(self.logs))
+        self.assertEqual(ci_sync.installed_requirements(self.repo), "")
+
+    def test_req_blob_tells_no_file_from_a_failed_lookup(self):
+        self.assertEqual(ci_sync.req_blob(self.repo), "")           # no file: exit 1
+        with mock.patch.object(ci_sync, "_git", return_value=(None, "no answer")):
+            self.assertIsNone(ci_sync.req_blob(self.repo))
+        with mock.patch.object(ci_sync, "_git", return_value=(128, "fatal: not a repository")):
+            self.assertIsNone(ci_sync.req_blob(self.repo))
+        self._fake_pip("exit 0\n")
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(ci_sync.req_blob(self.repo), self._blob())
+
+    def test_a_local_change_of_requirements_is_not_installed_or_recorded(self):
+        """The fetch fails, so there is no checkout, and requirements.txt has
+        a local change. pip would read the file while the record would get the
+        id of the committed one."""
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'touch "{ran}"\n')
+        self.commit("flask\npyyaml\n", name="requirements.txt")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        (self.repo / "requirements.txt").write_text("flask\n")
+        self.git(self.repo, "remote", "set-url", "origin", str(self.repo / "missing.git"))
+        self.assertEqual(self.sync(), 1)
+        self.assertFalse(ran.exists())
+        self.assertEqual(ci_sync.installed_requirements(self.repo), "")
+        self.assertIn("is not the committed file", "\n".join(self.logs))
+        # Without the local change the same sync installs and records.
+        self.git(self.repo, "checkout", "--", "requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        self.assertTrue(ran.exists())
+        self.assertEqual(ci_sync.installed_requirements(self.repo), self._blob())
+
     def test_no_requirements_file_runs_no_pip(self):
         ran = self.repo / "pip.log"
         self._fake_pip(f'touch "{ran}"\n')
@@ -370,6 +420,37 @@ class CiSyncTest(unittest.TestCase):
         self.assertEqual(self.sync(), 0)
         self.assertEqual(ran.read_text(), "x\n")
 
+    def test_failed_install_then_a_revert_installs_again(self):
+        """pip fails after it changed packages. Then origin goes back to the
+        requirements.txt of the last good install: pip must still run."""
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'echo x >> "{ran}"\n')
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        good = ci_sync.installed_requirements(self.repo)
+        self.assertEqual(good, self._blob())
+        self._fake_pip("exit 3\n")
+        self.commit("flask\npyyaml\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(ci_sync.installed_requirements(self.repo), "")
+        self._fake_pip(f'echo x >> "{ran}"\n')
+        self.commit("flask\n", name="requirements.txt")     # the revert
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self._blob(), good)
+        self.assertEqual(ran.read_text(), "x\nx\n")
+        self.assertEqual(ci_sync.installed_requirements(self.repo), good)
+
+    def test_the_record_is_removed_before_pip_starts(self):
+        seen = self.repo / "seen"
+        state = self.repo / "var" / "requirements-installed"
+        self._fake_pip("exit 0\n")
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        self._fake_pip(f'[[ -e "{state}" ]] && echo present > "{seen}" || echo absent > "{seen}"\n')
+        self.commit("flask\npyyaml\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(seen.read_text().strip(), "absent")
+
     def test_slow_or_missing_pip_fails_the_job(self):
         self.commit("flask\n", name="requirements.txt")
         self.assertEqual(self.sync(), 1)                 # no venv/bin/pip
@@ -399,17 +480,22 @@ class CiSyncTest(unittest.TestCase):
         self.assertTrue(lock.exists())
         self.assertIn("a git process works in the checkout", self.text)
 
-    def test_git_running_finds_a_git_process_of_this_checkout_only(self):
+    def _proc(self):
         proc = Path(self._tmp.name) / "proc"
         other = Path(self._tmp.name) / "other"
-        other.mkdir()
+        other.mkdir(exist_ok=True)
 
-        def add(pid, argv, cwd):
+        def add(pid, argv, cwd=None):
             d = proc / str(pid)
             d.mkdir(parents=True)
-            (d / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
-            (d / "cwd").symlink_to(cwd)
+            (d / "cmdline").write_bytes("\0".join(argv).encode() + b"\0" if argv else b"")
+            if cwd is not None:
+                (d / "cwd").symlink_to(cwd)
+        return proc, other, add
 
+    def test_git_running_finds_a_git_process_of_this_checkout_only(self):
+        proc, other, add = self._proc()
+        add(9, [], other)                                   # a kernel thread
         add(10, ["python3", "-m", "station.ci_sync"], self.repo)
         add(11, ["/usr/bin/git", "fetch"], other)
         self.assertFalse(ci_sync._git_running(self.repo, str(proc)))
@@ -419,6 +505,75 @@ class CiSyncTest(unittest.TestCase):
         add(13, ["/usr/lib/git-core/git", "-C", str(self.repo), "checkout", "x"], other)
         self.assertTrue(ci_sync._git_running(self.repo, str(proc)))
         self.assertTrue(ci_sync._git_running(self.repo, str(proc / "missing")))
+
+    def test_git_running_is_true_for_a_git_that_cannot_be_inspected(self):
+        """A git of another user with relative arguments: its working directory
+        cannot be read. It can hold the lock, so it is not ruled out."""
+        proc, other, add = self._proc()
+        add(20, ["git", "checkout", "main"], other)
+        real = os.readlink
+
+        def readlink(path, *a, **k):
+            if str(path).endswith("/20/cwd"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+
+        with mock.patch.object(ci_sync.os, "readlink", readlink):
+            self.assertTrue(ci_sync._git_running(self.repo, str(proc)))
+        # A process that ended between the listing and the read is skipped.
+        proc2 = Path(self._tmp.name) / "proc2"
+        (proc2 / "30").mkdir(parents=True)                  # no cmdline: gone
+        self.assertFalse(ci_sync._git_running(self.repo, str(proc2)))
+
+    def test_git_running_is_true_when_a_command_line_cannot_be_read(self):
+        proc, other, add = self._proc()
+        add(40, ["bash"], other)
+        real = open
+
+        def fake_open(path, *a, **k):
+            if str(path).endswith("/40/cmdline"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+
+        with mock.patch("builtins.open", fake_open):
+            self.assertTrue(ci_sync._git_running(self.repo, str(proc)))
+
+    def test_an_uninspectable_git_keeps_the_lock_and_fails_the_sync(self):
+        self.commit("second")
+        lock = self.repo / ".git" / "index.lock"
+        lock.write_text("")
+        real = os.readlink
+
+        def readlink(path, *a, **k):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        proc, other, add = self._proc()
+        add(20, ["git", "checkout", "main"], other)
+        real_running = ci_sync._git_running
+        with mock.patch.object(ci_sync.os, "readlink", readlink), \
+             mock.patch.object(ci_sync, "_git_running",
+                               lambda repo: real_running(repo, str(proc))):
+            self.assertEqual(self.sync(), 1)
+        self.assertTrue(lock.exists())
+        self.assertIn("cannot be inspected; not removing it", self.text)
+
+    def test_a_lock_replaced_during_the_check_is_left_in_place(self):
+        """After the scan found no git, a git process starts and makes a new
+        lock. That file must stay."""
+        lock = self.repo / ".git" / "index.lock"
+        lock.write_text("")
+
+        def scan(repo):
+            lock.unlink()
+            lock.write_text("the lock of a new git process")
+            return False
+
+        with mock.patch.object(ci_sync, "_git_running", scan):
+            ci_sync._remove_stale_index_lock(self.repo, self.logs.append)
+        self.assertEqual(lock.read_text(), "the lock of a new git process")
+        self.assertIn("was replaced by a git process during the check", self.text)
+        self.assertEqual([p.name for p in (self.repo / ".git").glob("index.lock*")],
+                         ["index.lock"])
 
     # ── the command line ──────────────────────────────────────────────────────
 

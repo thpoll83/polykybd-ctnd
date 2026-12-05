@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 if "hid" not in sys.modules:  # pragma: no cover - environment shim
     _hid = types.ModuleType("hid")
@@ -317,6 +318,38 @@ class UsbSuspendTest(unittest.TestCase):
         s._ctl = real
         s.resume()
         self.assertEqual(fs.bound(), before)
+
+    def test_a_non_hid_unbind_at_its_time_limit_fails_the_suspend(self):
+        """The unbind of a cdc_acm or audio interface took effect and the
+        wrapper then reached its time limit. suspend() must raise, not go on
+        and return a time; resume() binds the interface again."""
+        from station.usb_suspend import CtlTimeout
+        fs = FakeSysfs(self.root, full=True)
+        sleep, clock = self._clock()
+        real = fs.ctl
+
+        def ctl(op, target, value=None):
+            real(op, target, value)
+            if op == "unbind" and value is not None:
+                raise CtlTimeout(f"polykybd-usb-suspend unbind {target} gave no answer")
+
+        before = fs.bound()
+        s = UsbSuspend(fs.DEV, root=self.root, ctl=ctl, sleep=sleep, clock=clock)
+        with self.assertRaises(CtlTimeout):
+            s.suspend()
+        self.assertNotIn("control", [w[0] for w in fs.writes])   # it did not go on
+        self.assertNotEqual(fs.bound(), before)
+        s._ctl = real
+        s.resume()
+        self.assertEqual(fs.bound(), before)
+
+    def test_sudo_ctl_raises_ctl_timeout_at_the_time_limit(self):
+        from station import usb_suspend
+        with mock.patch.object(usb_suspend, "run_bounded",
+                               side_effect=subprocess.TimeoutExpired("sudo", 15)):
+            with self.assertRaises(usb_suspend.CtlTimeout):
+                usb_suspend.sudo_ctl("unbind", "1-1.3:1.5", "cdc_acm")
+        self.assertTrue(issubclass(usb_suspend.CtlTimeout, RuntimeError))
 
     def test_an_unbind_that_failed_and_did_not_happen_gets_no_bind(self):
         fs = FakeSysfs(self.root)

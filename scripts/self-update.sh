@@ -157,19 +157,57 @@ REMOTE=$(git_local rev-parse --verify --quiet "refs/remotes/origin/$BRANCH") \
 # (REQ_INSTALLED) and station/ui/app.py reads it.
 REQ_INSTALLED="$REPO_DIR/var/requirements-installed"
 
-# True when the checked-out requirements.txt is not the installed one.
+# A failed checkout wrote this file (station/ci_sync.py, or the fast-forward
+# below): the files can be a mix of two commits. station/ui/app.py reads it.
+CHECKOUT_BROKEN="$REPO_DIR/var/checkout-broken"
+
+# True when the checked-out requirements.txt is not the installed one. git
+# answers with exit 1 when the commit has no requirements.txt: then nothing is
+# to install. Any other failure (the time limit, a damaged repository) is not
+# "no file": the script ends without a restart and the next run asks again.
 requirements_differ() {
-    local want have=""
+    local want have="" rc=0
     [[ -x "$REPO_DIR/venv/bin/pip" ]] || return 1
-    want=$(git_local rev-parse --verify --quiet "HEAD:requirements.txt") || return 1
+    want=$(git_local rev-parse --verify --quiet "HEAD:requirements.txt") || rc=$?
+    if [[ $rc -eq 1 ]]; then
+        return 1
+    elif [[ $rc -ne 0 ]]; then
+        $CHECK_ONLY && return 1
+        log "git could not read requirements.txt of the checkout (exit $rc) — not restarting $SERVICE; the next run checks again"
+        exit 1
+    fi
     [[ -r "$REQ_INSTALLED" ]] && have=$(head -1 "$REQ_INSTALLED")
     [[ "$want" != "$have" ]]
 }
 
+# Call with the rig lock held (after defer_if_busy). Ends the script while the
+# checkout is marked incomplete: no install from these files and no restart on
+# them. A CI sync that succeeds repairs the checkout and removes the file.
+defer_if_checkout_broken() {
+    [[ -e "$CHECKOUT_BROKEN" ]] || return 0
+    log "the checkout is marked incomplete ($CHECKOUT_BROKEN) — not installing and not restarting."
+    log "the next CI job repairs it, or on the Pi: cd $REPO_DIR && venv/bin/python -m station.ci_sync"
+    exit 0
+}
+
 # Install requirements.txt into the venv and record it. Returns pip's result.
 install_requirements() {
-    local rc=0 want
+    local rc=0 want file
     want=$(git_local rev-parse --verify --quiet "HEAD:requirements.txt") || return 1
+    # pip reads the file, and the record gets the id of the committed one. So
+    # the two must be the same: a local edit of the file is not installed.
+    file=$(git_local hash-object -- "$REPO_DIR/requirements.txt") || return 1
+    if [[ "$file" != "$want" ]]; then
+        log "requirements.txt has a local change — not installing it. Undo it on the Pi: git -C $REPO_DIR checkout -- requirements.txt"
+        return 1
+    fi
+    # Remove the record before pip starts. A pip that changed some packages
+    # and then failed leaves a venv that matches no requirements.txt, also not
+    # the one of the old record.
+    if ! rm -f "$REQ_INSTALLED" 2>/dev/null; then
+        log "cannot remove $REQ_INSTALLED — not installing over a record that would stay valid"
+        return 1
+    fi
     timeout "$PIP_INSTALL_TIMEOUT_S" "$REPO_DIR/venv/bin/pip" install -q -r "$REPO_DIR/requirements.txt" \
         2>&1 | sed 's/^/[self-update]   /' || rc=$?
     if [[ $rc -eq 0 ]]; then
@@ -249,6 +287,7 @@ retry_pending_install() {
     $CHECK_ONLY && return 0
     log "requirements.txt is not the one that was last installed — installing"
     defer_if_busy
+    defer_if_checkout_broken
     install_or_exit
     PENDING_INSTALLED=true
 }
@@ -280,6 +319,7 @@ fi
 
 # ── Defer until idle: don't reboot the rig mid flash/test ─────────────────────
 defer_if_busy
+defer_if_checkout_broken
 
 # ── Apply ─────────────────────────────────────────────────────────────────────
 # pipefail is set, so the pipeline has git's (or timeout's) exit code.
@@ -287,7 +327,18 @@ rc=0
 timeout "$GIT_CHECKOUT_TIMEOUT_S" git merge --ff-only "$REMOTE" 2>&1 | sed 's/^/[self-update]   /' || rc=$?
 if [[ $rc -eq 124 ]]; then
     log "fast-forward gave no answer within ${GIT_CHECKOUT_TIMEOUT_S} s and was stopped."
-    log "check the checkout on the Pi (git -C $REPO_DIR status). Not touching the service."
+    # git can have written some of the new files and not moved HEAD. Put the
+    # files of the old commit back while this script still holds the rig lock.
+    # When that fails too, mark the checkout like a failed CI sync does: the
+    # UI then refuses runs and does not restart until a sync has repaired it.
+    if timeout "$GIT_CHECKOUT_TIMEOUT_S" git reset -q --hard "$LOCAL" 2>&1 | sed 's/^/[self-update]   /'; then
+        log "the files of $(git_local rev-parse --short HEAD 2>/dev/null || echo "$LOCAL") are restored. Not touching the service."
+    else
+        mkdir -p "$REPO_DIR/var" 2>/dev/null \
+            && printf 'the fast-forward reached its time limit and the reset failed; the files can be a mix of two commits\n' > "$CHECKOUT_BROKEN" 2>/dev/null \
+            || log "cannot write $CHECKOUT_BROKEN"
+        log "could not restore the files. $CHECKOUT_BROKEN marks the checkout: the station UI refuses runs until a CI sync has repaired it."
+    fi
     exit 75
 elif [[ $rc -ne 0 ]]; then
     log "fast-forward failed — local checkout has diverged from origin/$BRANCH."

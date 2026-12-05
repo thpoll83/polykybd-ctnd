@@ -8,6 +8,7 @@ reached when the call hangs. The shell scripts cannot import this module:
 they use, and ``tests/timeouts_test.py`` compares the copies.
 """
 import logging
+import os
 import subprocess
 import time
 
@@ -99,13 +100,13 @@ def _default_log(msg: str) -> None:
 
 
 def _stop(proc) -> bool:
-    """Ask a command that reached its time limit to end: SIGTERM, then
+    """Ask a command that is NOT run through sudo to end: SIGTERM, then
     SIGKILL. True when it has ended."""
     for send in (proc.terminate, proc.kill):
         try:
             send()
         except OSError:
-            pass   # PermissionError: a root process; or it has ended already
+            pass   # it has ended already
         try:
             proc.wait(timeout=TERMINATE_GRACE_S)
             return True
@@ -114,23 +115,86 @@ def _stop(proc) -> bool:
     return proc.poll() is not None
 
 
+def _is_sudo(argv) -> bool:
+    return bool(argv) and os.path.basename(str(argv[0])) == "sudo"
+
+
+def _child_pids(pid: int, proc_dir: str = "/proc") -> list:
+    """The pids whose parent is ``pid`` (field 4 of /proc/<pid>/stat)."""
+    found = []
+    try:
+        entries = [e for e in os.listdir(proc_dir) if e.isdigit()]
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            with open(os.path.join(proc_dir, entry, "stat")) as f:
+                # The command name (field 2) can contain spaces and brackets.
+                fields = f.read().rsplit(")", 1)[1].split()
+            if int(fields[1]) == pid:
+                found.append(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    return sorted(found)
+
+
+def _end_sudo(proc, argv, timeout, log) -> None:
+    """A sudo command reached its time limit: return when it has really ended.
+
+    Only SIGTERM is sent, and never SIGKILL. sudo passes SIGTERM on to the
+    command it started and exits when that command has exited, so the exit of
+    the sudo process is the exit of the root command. SIGKILL cannot be passed
+    on: it would end sudo, the wait would return, and the root command (a
+    picotool load, a driver unbind) could still run while the caller releases
+    the rig lock. Where sudo runs the command directly, without a child, the
+    process is the command itself and the signal can be refused; the wait is
+    then for that process. Either way the wait has no time limit."""
+    try:
+        proc.terminate()
+    except OSError:
+        pass   # PermissionError: the root command itself; or it has ended
+    try:
+        proc.wait(timeout=TERMINATE_GRACE_S)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    children = _child_pids(proc.pid)
+    target = children[0] if children else proc.pid
+    log(f"[rig] '{' '.join(map(str, argv))}' (sudo pid {proc.pid}"
+        + (f", command pid {target}" if children else "")
+        + f") reached its time limit of {timeout:g} s and did not end on SIGTERM. "
+        f"The rig stays locked until it has ended. To end it by hand: sudo kill {target}")
+    while proc.poll() is None:
+        time.sleep(LINGER_POLL_S)
+    log(f"[rig] sudo pid {proc.pid} has ended")
+
+
 def run_bounded(argv, timeout, check=False, log=None, **kwargs):
     """``subprocess.run(argv, timeout=timeout)`` for a ``sudo`` command.
 
     The rule: a time limit never lets the caller continue while the command
     may still run. The callers hold the rig lock, and a root ``picotool load``
     that still writes while the next run starts is worse than a run that
-    waits. So after the limit the command gets SIGTERM, then SIGKILL. A child
-    of ``sudo`` runs as root and this user's signal can be refused; then this
-    function logs one line with the command and its pid and waits until the
-    command has really ended. Only then it raises subprocess.TimeoutExpired.
-    The limit therefore turns a silent hang into a logged one, and the
-    operation counts as failed when the command is gone.
+    waits. After the limit a sudo command gets SIGTERM only (see _end_sudo()),
+    one line with the command and its pid is logged, and this function waits
+    until sudo has ended, which is when its command has ended. Only then it
+    raises subprocess.TimeoutExpired. The limit therefore turns a silent hang
+    into a logged one, and the operation counts as failed when the command is
+    gone. A command that is not run through sudo gets SIGTERM, then SIGKILL.
+
+    sudo runs in its own session (``start_new_session``). sudo does not pass
+    on a signal that comes from the process group of its command, and without
+    a pty the command is in sudo's group. In the caller's group the SIGTERM
+    above would be dropped. A new session also means sudo cannot ask for a
+    password on the terminal; the rig's commands have NOPASSWD grants.
 
     With ``check``, a non-zero exit raises subprocess.CalledProcessError, like
     ``subprocess.run``. A command that runs into the limit counts as failed
     also when it ends with exit 0 afterwards."""
     log = log or _default_log
+    sudo = _is_sudo(argv)
+    if sudo:
+        kwargs.setdefault("start_new_session", True)
     # Audit: every caller passes a literal argv list with no shell. The
     # variable parts are module constants, config.yaml values of the rig owner
     # (hub location, port number), a firmware path that _selected_firmware()
@@ -140,17 +204,22 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        if not _stop(proc):
-            log(f"[rig] '{' '.join(map(str, argv))}' (pid {proc.pid}) reached its time limit "
-                f"of {timeout:g} s and could not be stopped. The rig stays locked until it "
-                f"has ended. To end it by hand: sudo kill {proc.pid}")
-            while proc.poll() is None:
-                time.sleep(LINGER_POLL_S)
-            log(f"[rig] pid {proc.pid} has ended")
+        if sudo:
+            _end_sudo(proc, argv, timeout, log)
+        else:
+            _stop(proc)
         _close_pipes(proc)
         raise
     except BaseException:
-        _stop(proc)
+        # An interrupt of this process. No unbounded wait here; sudo still
+        # gets no SIGKILL.
+        if sudo:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        else:
+            _stop(proc)
         _close_pipes(proc)
         raise
     if check and proc.returncode:

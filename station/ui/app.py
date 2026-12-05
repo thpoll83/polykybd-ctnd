@@ -37,7 +37,7 @@ _LOADED_HEAD = _head_at_load()
 from flask import Flask, Response, render_template, jsonify, request  # noqa: E402
 from flask_socketio import SocketIO  # noqa: E402
 
-from station import rig_lock  # noqa: E402
+from station import ci_sync, rig_lock  # noqa: E402
 from station import timeouts as T  # noqa: E402
 from station.config import (  # noqa: E402
     FIRMWARE_DIR, UI_HOST, UI_PORT, UI_CORS_ORIGINS, GITHUB_REPO, GITHUB_TOKEN,
@@ -1140,16 +1140,75 @@ def on_run_diagnostics(_data=None):
     threading.Thread(target=_run_diagnostics, daemon=True).start()
 
 
+def _session_pids(sid: int, proc_dir: str = "/proc") -> list[int]:
+    """The pids of the session ``sid`` (field 6 of /proc/<pid>/stat)."""
+    found = []
+    try:
+        entries = [e for e in os.listdir(proc_dir) if e.isdigit()]
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            with open(os.path.join(proc_dir, entry, "stat")) as f:
+                # The command name (field 2) can contain spaces and brackets.
+                fields = f.read().rsplit(")", 1)[1].split()
+            if int(fields[3]) == sid and fields[0] != "Z":
+                found.append(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    return sorted(found)
+
+
+def _end_session(proc, poll_s: float = 0.2) -> None:
+    """Stop a script that reached its time limit, with every process of its
+    session, and return when all of them have ended.
+
+    The script holds the rig lock (self-update.sh, fd 9) and its children
+    inherit it. A pip that still ran after this function returned would change
+    the venv with nothing left to record the result. So: SIGTERM to all,
+    SIGKILL after TERMINATE_GRACE_S to those that remain, then wait. A process
+    of another user (a root child of sudo) cannot be signalled from here; the
+    wait is then for its own end, with one log line that names it."""
+    sid = proc.pid
+    said = False
+    deadline = time.monotonic() + T.TERMINATE_GRACE_S
+    sig = signal.SIGTERM
+    while True:
+        if proc.poll() is None:
+            pids = sorted(set(_session_pids(sid)) | {proc.pid})
+        else:
+            pids = _session_pids(sid)
+        if not pids:
+            return
+        refused = []
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                refused.append(pid)
+        if sig == signal.SIGKILL and refused and not said:
+            said = True
+            emit_log(f"[ui] the script's process(es) {', '.join(map(str, refused))} cannot be "
+                     "stopped from the UI. The rig stays locked until they have ended. "
+                     f"To end them by hand: sudo kill {' '.join(map(str, refused))}")
+        time.sleep(poll_s)
+        if time.monotonic() >= deadline:
+            sig = signal.SIGKILL
+
+
 def _stream_script(argv: list[str], timeout: float) -> int | None:
     """Run a script, send each output line to the log panel, and return its
     exit code. Returns None when the script did not end within ``timeout``
-    seconds: it is then killed, with the processes it started.
+    seconds: it is then stopped, with the processes it started, and this
+    function returns when they have ended.
 
-    The script gets its own session, so the kill reaches its children (a hung
-    ``git fetch`` or ``systemctl``) and not only the bash process. A child that
-    runs as root through sudo cannot be killed from here. It can keep the
-    output pipe open, so the lines are read on a second thread and this
-    function does not wait for the end of the pipe."""
+    The script gets its own session, and the stop goes to every process of
+    that session (_end_session()). The process group of the script is not
+    enough: ``timeout`` puts the command it runs (git, pip) into a group of
+    its own. A child can keep the output pipe open, so the lines are read on a
+    second thread and this function does not wait for the end of the pipe."""
     # Audit: the two callers pass ["bash", <script>, <flag>]. The script is
     # REGISTER_SCRIPT or UPDATE_SCRIPT (paths inside this checkout) and the flag
     # is a literal in this file. No Socket.IO payload reaches argv. No shell.
@@ -1171,15 +1230,7 @@ def _stream_script(argv: list[str], timeout: float) -> int | None:
     try:
         rc = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass   # already ended, or only a root child is left
-        try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        _end_session(proc)
         return None
     # The last lines. A child can still hold the pipe, so this wait is bounded.
     reader.join(timeout=T.STREAM_DRAIN_TIMEOUT_S)
@@ -1316,8 +1367,13 @@ def _rig_in_use() -> str:
         return f"status '{_status['value']}'"
     if _ci_job_on_rig():
         return "a CI job is running on the rig"
+    return _checkout_incomplete()
+
+
+def _checkout_incomplete() -> str:
+    """Why the files of the checkout cannot be used, or ""."""
     if CHECKOUT_BROKEN.exists():
-        return f"a CI sync left the checkout incomplete, {CHECKOUT_BROKEN.name}"
+        return f"a sync left the checkout incomplete, {CHECKOUT_BROKEN.name}"
     return ""
 
 
@@ -1329,9 +1385,12 @@ def _dependencies_missing() -> str:
     When the checked-out requirements.txt is another one, an install failed or
     has not run yet, and a restart could start a service that cannot import
     its modules. The next sync or timer run installs and records it."""
-    want = _git("rev-parse", "--verify", "--quiet", "HEAD:requirements.txt")
+    want = ci_sync.req_blob(REPO_ROOT)
+    if want is None:
+        # Not "no file": the next check asks git again.
+        return "git could not read requirements.txt of the checkout"
     if not want:
-        return ""    # no requirements.txt in the commit, or git gave no answer
+        return ""    # the commit has no requirements.txt
     try:
         have = REQ_INSTALLED.read_text().strip()
     except OSError:
@@ -1355,8 +1414,10 @@ def _restart_station(busy_log=None) -> str:
     the log panel).
 
     Returns "busy" (nothing done, the rig is in use), "failed" (the restart
-    command did not work, or ran into its time limit), or "restarted" (the
-    command returned; systemd normally ends this process before that)."""
+    command did not work), "timeout" (the command ran into its time limit;
+    both locks stay held until systemd has no job for the unit, and a later
+    call may try again), or "restarted" (the command returned; systemd
+    normally ends this process before that)."""
     log = emit_log
     busy_log = busy_log or emit_log
     why = _rig_in_use() or _dependencies_missing()
@@ -1378,6 +1439,13 @@ def _restart_station(busy_log=None) -> str:
             busy_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
                 f"not restarting {CTND_SERVICE} now.")
             return "busy"
+        # Again, now with the rig lock: a CI sync that held it until a moment
+        # ago can have checked out another commit, failed its pip install, or
+        # marked the checkout incomplete after the check above.
+        why = _checkout_incomplete() or _dependencies_missing()
+        if why:
+            busy_log(f"[ui] no restart now ({why}) — not restarting {CTND_SERVICE}.")
+            return "busy"
         log(f"[ui] restarting {CTND_SERVICE} to load the new code — the UI will reconnect.")
         try:
             res = T.run_bounded(["sudo", "-n", "systemctl", "restart", CTND_SERVICE],
@@ -1395,7 +1463,7 @@ def _restart_station(busy_log=None) -> str:
             threading.Thread(target=_release_after_restart_job, args=(rig_fd,),
                              daemon=True).start()
             keep_locks = True
-            return "failed"
+            return "timeout"
         except Exception as exc:
             log(f"[ui] restart failed: {exc}")
             res = None
@@ -1436,7 +1504,6 @@ def _release_after_restart_job(rig_fd, poll_s: float = T.LINGER_POLL_S) -> None:
     process before that. Afterwards the code watch may try the restart again."""
     while _restart_job_pending():
         time.sleep(poll_s)
-    _code_watch["failed"] = None
     emit_log(f"[ui] systemd has no restart job for {CTND_SERVICE} any more — the rig is free. "
              f"To load the new code:  sudo systemctl restart {CTND_SERVICE}")
     rig_lock.release(rig_fd)
@@ -1507,7 +1574,9 @@ def _code_changed() -> tuple[str, str] | None:
 
 def _code_watch_once() -> str:
     """One check. Returns what it did: "same", "not-service", "busy",
-    "failed" or "restarted"."""
+    "failed", "timeout" or "restarted". Only "failed" is remembered for the
+    commit; after "timeout" the next check tries again when the locks are
+    free."""
     change = _code_changed()
     if change is None:
         return "same"
@@ -1687,6 +1756,14 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
         emit_log(f"[ui] the rig is held by another process"
                  f"{f' (pid {who})' if who else ''} — {what} ignored. If no CI job runs: "
                  f"sudo fuser -v {rig_lock.LOCK_PATH}")
+        return False
+    # Again, now with the rig lock: a CI sync can have written the file and
+    # released the lock between the check above and this point.
+    if CHECKOUT_BROKEN.exists():
+        rig_lock.release(rig_fd)
+        _RIG_LOCK.release()
+        emit_log(f"[ui] a sync left the checkout incomplete ({CHECKOUT_BROKEN}) — "
+                 f"{what} ignored. The next CI job repairs it.")
         return False
     set_status(busy_status)
 

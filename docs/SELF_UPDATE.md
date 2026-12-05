@@ -55,14 +55,29 @@ and relative links were adjusted to suit a standalone file.
     its fetch fails, and removes the file after a checkout that succeeded.
   - A `.git/index.lock` left by a git process that was stopped at its time
     limit is removed before a checkout, but only when no git process works in
-    the checkout.
+    the checkout. A git process that cannot be inspected (another user's)
+    counts as working there, and a lock that was replaced during the check
+    stays.
   - Dependencies: `var/requirements-installed` holds the `requirements.txt`
     blob id of the last `pip install` that succeeded. pip runs whenever the
-    checked-out file differs from it (also with no record at all), and the
-    record is written only after pip succeeded. A failed pip exits 1, and the
-    next sync installs again. `self-update.sh` uses the same file: it installs
-    on a tick where the checkout is already up to date, and it does not
-    restart the service after a failed install.
+    checked-out file differs from it (also with no record at all). The record
+    is removed before pip starts and written only after pip succeeded. A
+    failed pip exits 1, and the next sync installs again. `self-update.sh` uses
+    the same file: it installs on a tick where the checkout is already up to
+    date, and it does not restart the service after a failed install.
+    - When git cannot say which `requirements.txt` the commit has (its time
+      limit, another error), that is not read as "the commit has none": the
+      sync exits 1, `self-update.sh` exits 1 without a restart, and the UI
+      does not restart. The next run asks git again.
+    - A `requirements.txt` with a local change is not installed (pip would
+      read the file, and the record would name the committed one): the sync
+      and `self-update.sh` exit 1. This is possible only when there was no
+      checkout, for example after a failed fetch.
+  - `self-update.sh` reads `var/checkout-broken` after it took the rig lock
+    and exits 0 while the file exists: it does not install from these files
+    and does not restart. When its own fast-forward reaches the time limit, it
+    puts the files of the old commit back (`git reset --hard`) before it
+    releases the lock. When that fails too, it writes `var/checkout-broken`.
   - The UI refuses a new rig action during the whole CI job (it sees the
     `Runner.Worker` process), and this script defers. So neither can change the
     code or start a run between the sync and the test.
@@ -81,6 +96,10 @@ and relative links were adjusted to suit a standalone file.
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.
 
+  The last two are read again after the rig lock is taken, because a CI sync
+  that held the lock until then can have changed them. A rig action from the
+  UI reads `var/checkout-broken` again at the same point.
+
   It holds both locks while systemd stops it, so no run can start during the
   restart. While the rig is in use it tries again at the next check, so the
   restart happens after the CI job or the UI run has ended. A commit that
@@ -88,7 +107,9 @@ and relative links were adjusted to suit a standalone file.
   `polykybd-ctnd.service` (a development server started by hand; the test is
   `/proc/self/cgroup`) never restarts the service. A restart that fails (for
   example a missing sudoers grant) is logged once with the command to run by
-  hand, and is not tried again for the same commit. The start commit is read
+  hand, and is not tried again for the same commit. A restart that reached its
+  time limit is tried again at a later check, when systemd has no job for the
+  service any more. The start commit is read
   when the module loads, before the station modules are imported, so a sync
   during the start is also seen.
 - **Time limits.** Every `git`, `pip`, `systemctl`, `uhubctl` and `picotool`
@@ -97,11 +118,22 @@ and relative links were adjusted to suit a standalone file.
   values they use, and `tests/timeouts_test.py` compares the copies. A call that
   reaches its limit is logged and counts as failed.
   - **A limit never releases the rig lock while the command may still run.**
-    A `sudo` command runs as root and the station user's signal can be
-    refused. `run_bounded()` sends SIGTERM, then SIGKILL. If the command still
-    runs, it logs one line with the command and its pid and waits until the
-    command has ended; only then the caller gets the failure. So the rig stays
-    locked, and the log says why and how to end the command.
+    After the limit, `run_bounded()` sends a `sudo` command SIGTERM only, never
+    SIGKILL. sudo passes SIGTERM on to its command and exits when the command
+    has exited, so the wait for the sudo process is the wait for the root
+    command. SIGKILL cannot be passed on: it would end sudo while the command
+    still runs. If the command does not end within 5 s, one log line names the
+    command and the pid to use with `sudo kill`, and the call waits, with no
+    limit, until the command has ended. Only then the caller gets the failure.
+    So the rig stays locked, and the log says why. sudo is started in its own
+    session, because it does not pass on a signal that comes from the process
+    group of its command. A command that does not run through sudo gets
+    SIGTERM, then SIGKILL.
+  - The UI's fallback update runs `self-update.sh` with one limit for the
+    whole script. At that limit the UI stops every process of the script's
+    session (SIGTERM, then SIGKILL) and waits until all have ended. The
+    process group is not enough: `timeout` puts git and pip into a group of
+    their own, and they hold the rig lock of the script.
   - `systemctl restart` gets 120 s, because systemd itself waits up to 90 s for
     the old process. After that limit the restart job can still be queued in
     systemd. This script and the UI keep the rig lock until
@@ -109,8 +141,10 @@ and relative links were adjusted to suit a standalone file.
   - The limit for the runner service is inside the root-owned wrapper
     (`scripts/runner-ctl.sh`), so it applies only after
     `sudo bash ./scripts/setup.sh --units-only` has installed the new copy.
-    `register-runner.sh --no-reinstall` stops with an error when the runner
-    did not stop, before it removes the credentials.
+    `register-runner.sh --no-reinstall` removes the credentials only when
+    `systemctl is-active` reports the runner as not active (exit 3). When the
+    stop reached its limit, the runner is still active, or the query failed or
+    gave no answer, it stops with an error and the registration is unchanged.
 - **Known gaps.**
   - On a rig that has no `var/requirements-installed` yet, the service does
     not restart itself until one sync or one timer run has installed the
