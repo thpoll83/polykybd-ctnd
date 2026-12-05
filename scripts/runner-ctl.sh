@@ -59,7 +59,11 @@ esac
 # Discover the unit rather than accepting one. Same query register-runner.sh's
 # find_runner_unit() uses, so both agree on which unit is "the" runner. A rig
 # only ever has one registered.
-unit="$(systemctl list-units --all --no-legend --plain --type=service \
+# The query has a time limit too (SYSTEMCTL_QUERY_TIMEOUT_S in
+# station/timeouts.py). Without an answer no unit is found and the script ends
+# with the message below.
+readonly SYSTEMCTL_QUERY_TIMEOUT_S=10
+unit="$(timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl list-units --all --no-legend --plain --type=service \
             'actions.runner.*' 2>/dev/null | awk 'NR==1{print $1}' || true)"
 
 if [[ -z "$unit" ]]; then

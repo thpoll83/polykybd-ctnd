@@ -62,11 +62,8 @@ class CodeWatchTest(unittest.TestCase):
         self.git_rc.assert_not_called()
         self.assertEqual(self.logs, [])
 
-    def test_unknown_start_or_head_does_nothing(self):
+    def test_unknown_head_does_nothing(self):
         self.head = None
-        self.assertEqual(app._code_watch_once(), "same")
-        self.head = NEW
-        app._code_watch["started"] = None
         self.assertEqual(app._code_watch_once(), "same")
         self.restart.assert_not_called()
 
@@ -119,25 +116,76 @@ class CodeWatchTest(unittest.TestCase):
         self.assertEqual(self.text.count("does not restart itself"), 1)
 
     def test_no_restart_while_the_updater_runs(self):
-        app._update_state["state"] = "updating"
-        self.assertEqual(app._code_watch_once(), "busy")
+        with mock.patch.object(app, "_update_in_progress", return_value=True):
+            self.assertEqual(app._code_watch_once(), "busy")
         self.restart.assert_not_called()
+
+    def test_an_updating_state_without_a_running_updater_does_not_block(self):
+        # The oneshot updater deferred and ended; the state was left behind.
+        app._update_state.update(state="updating", since=0.0)
+        with mock.patch.object(app, "_update_unit_running", return_value=False):
+            self.assertEqual(app._code_watch_once(), "restarted")
+
+    # ── no start commit (git gave none when the process started) ─────────────
+
+    def test_without_a_start_commit_an_unmoved_head_becomes_the_baseline(self):
+        app._code_watch["started"] = None
+        with mock.patch.object(app, "_head_moved_since_start", return_value=False):
+            self.assertEqual(app._code_watch_once(), "same")
+            self.assertEqual(app._code_watch["started"], NEW)
+            self.restart.assert_not_called()
+            # From now on a change is seen.
+            self.head = "c" * 40
+            self.assertEqual(app._code_watch_once(), "restarted")
+
+    def test_without_a_start_commit_a_moved_head_restarts(self):
+        app._code_watch["started"] = None
+        with mock.patch.object(app, "_head_moved_since_start", return_value=True):
+            self.assertEqual(app._code_watch_once(), "restarted")
+        self.assertIn("the checkout changed (unknown → bbbbbbb)", self.text)
+        self.git_rc.assert_not_called()
+
+    def test_head_moved_since_start_reads_the_reflog_time(self):
+        with tempfile.NamedTemporaryFile() as f:
+            reflog = Path(f.name)
+            now = reflog.stat().st_mtime
+            with mock.patch.object(app, "_PROCESS_START", now + 100):
+                self.assertFalse(app._head_moved_since_start(reflog))
+            with mock.patch.object(app, "_PROCESS_START", now - 100):
+                self.assertTrue(app._head_moved_since_start(reflog))
+        self.assertTrue(app._head_moved_since_start(Path("/nonexistent/logs/HEAD")))
 
 
 @unittest.skipIf(app is None, "Flask not installed")
 class StartCodeWatchTest(unittest.TestCase):
-    def test_import_does_not_start_the_watch(self):
-        self.assertIsNone(app._code_watch["started"])
+    def test_the_start_commit_is_read_before_the_station_modules_load(self):
+        """A sync between the module load and the start of the watch must leave
+        a difference to the start commit. So the commit is read at the top of
+        the module, before the station imports, and the watch uses it."""
+        src = Path(app.__file__).read_text()
+        self.assertLess(src.index("_LOADED_HEAD = _head_at_load()"),
+                        src.index("from station import"))
+        self.assertLess(src.index("_LOADED_HEAD = _head_at_load()"),
+                        src.index("from flask import"))
+        self.assertIn('_code_watch = {"started": _LOADED_HEAD,', src)
+        if (app.REPO_ROOT / ".git").exists():
+            self.assertRegex(app._LOADED_HEAD, r"^[0-9a-f]{40}$")
 
-    def test_start_records_the_commit_and_starts_the_thread(self):
+    def test_start_does_not_take_a_later_commit_as_baseline(self):
         thread = mock.Mock()
-        with mock.patch.object(app, "_code_watch", {"started": None}), \
-             mock.patch.object(app, "_git", return_value=OLD), \
+        with mock.patch.object(app, "_code_watch", {"started": OLD}), \
+             mock.patch.object(app, "_git", return_value=NEW) as git, \
              mock.patch.object(app.threading, "Thread", return_value=thread) as cls:
             self.assertTrue(app._start_code_watch())
             self.assertEqual(app._code_watch["started"], OLD)
+        git.assert_not_called()
         self.assertIs(cls.call_args.kwargs["target"], app._code_watch_loop)
         thread.start.assert_called_once()
+
+    def test_head_at_load_gives_none_when_git_fails(self):
+        with mock.patch.object(app.subprocess, "run",
+                               side_effect=app.subprocess.TimeoutExpired("git", 20)):
+            self.assertIsNone(app._head_at_load())
 
     def test_no_watch_outside_a_git_checkout(self):
         with tempfile.TemporaryDirectory() as d, \

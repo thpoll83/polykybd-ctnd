@@ -46,11 +46,17 @@ log() { printf '[self-update] %s\n' "$*"; }
 
 # Time limits in seconds. The same values as station/timeouts.py, which has
 # the reason for each; tests/timeouts_test.py compares the two files.
+GIT_LOCAL_TIMEOUT_S=20
 GIT_FETCH_TIMEOUT_S=60
 GIT_CHECKOUT_TIMEOUT_S=60
 PIP_INSTALL_TIMEOUT_S=900
 SERVICE_RESTART_TIMEOUT_S=120
+SYSTEMCTL_QUERY_TIMEOUT_S=10
+LINGER_POLL_S=5
 UPDATE_FETCH_ATTEMPTS=4
+
+# A local git call (rev-parse, rev-list, log) with its time limit.
+git_local() { timeout "$GIT_LOCAL_TIMEOUT_S" git "$@"; }
 
 # Where the processes are listed. Only the tests set another directory.
 PROC_DIR=${CTND_PROC_DIR:-/proc}
@@ -59,7 +65,8 @@ PROC_DIR=${CTND_PROC_DIR:-/proc}
 # Returns the command's exit code, or 124 when the time is over. This is for
 # the sudo call: the command then runs as root, a kill from this user can be
 # refused, and `timeout sudo …` would wait for it without end. Here the script
-# continues and leaves the command running when it cannot be killed.
+# continues and leaves the command running when it cannot be killed. The kill
+# is SIGTERM, which sudo passes on to the command. RUN_BOUNDED_PID is the pid.
 run_bounded() {
     local limit=$1 pid start
     shift
@@ -67,6 +74,7 @@ run_bounded() {
     # left running after its time is over would otherwise keep the lock.
     "$@" 9>&- &
     pid=$!
+    RUN_BOUNDED_PID=$pid
     start=$SECONDS
     while [[ -e /proc/$pid ]]; do
         if (( SECONDS - start >= limit )); then
@@ -76,6 +84,17 @@ run_bounded() {
         sleep 0.2
     done
     wait "$pid"
+}
+
+# True while a restart that reached its time limit can still happen: the sudo
+# command ($1 = its pid) still runs, or systemd has a job for the service, or
+# systemd does not answer. False where there is no systemctl.
+restart_still_possible() {
+    local job
+    [[ -e /proc/$1 ]] && return 0
+    command -v systemctl >/dev/null 2>&1 || return 1
+    job=$(timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl show -p Job --value "$SERVICE" 2>/dev/null) || return 0
+    [[ -n "$job" && "$job" != "0" ]]
 }
 
 # True while the self-hosted runner executes a job (it starts one
@@ -90,7 +109,7 @@ ci_job_running() {
 BRANCH=main
 PORT=5000
 if [[ -x "$PY" ]]; then
-    _cfg=$(cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR" "$PY" -c \
+    _cfg=$(cd "$REPO_DIR" && PYTHONPATH="$REPO_DIR" timeout "$GIT_LOCAL_TIMEOUT_S" "$PY" -c \
         'from station.config import UPDATE_BRANCH, UI_PORT; print(UPDATE_BRANCH or "main"); print(UI_PORT or 5000)' \
         2>/dev/null) || _cfg=""
     if [[ -n "$_cfg" ]]; then
@@ -124,8 +143,53 @@ if ! $fetched; then
     exit 0
 fi
 
-LOCAL=$(git rev-parse HEAD)
-REMOTE=$(git rev-parse FETCH_HEAD)
+LOCAL=$(git_local rev-parse HEAD)
+# The remote-tracking ref this fetch updated. FETCH_HEAD is one file for the
+# whole checkout: a fetch of another branch by another process (the CI sync
+# fetches main) can replace it before the next line reads it. FETCH_HEAD is
+# only the fallback for a clone whose fetch refspec does not have the branch.
+REMOTE=$(git_local rev-parse --verify --quiet "refs/remotes/origin/$BRANCH") \
+    || REMOTE=$(git_local rev-parse FETCH_HEAD)
+
+# The requirements.txt blob id of the last pip install that succeeded. pip
+# runs whenever the checked-out file differs from it, so an install that failed
+# is done again on a later run. station/ci_sync.py uses the same file
+# (REQ_INSTALLED) and station/ui/app.py reads it.
+REQ_INSTALLED="$REPO_DIR/var/requirements-installed"
+
+# True when the checked-out requirements.txt is not the installed one.
+requirements_differ() {
+    local want have=""
+    [[ -x "$REPO_DIR/venv/bin/pip" ]] || return 1
+    want=$(git_local rev-parse --verify --quiet "HEAD:requirements.txt") || return 1
+    [[ -r "$REQ_INSTALLED" ]] && have=$(head -1 "$REQ_INSTALLED")
+    [[ "$want" != "$have" ]]
+}
+
+# Install requirements.txt into the venv and record it. Returns pip's result.
+install_requirements() {
+    local rc=0 want
+    want=$(git_local rev-parse --verify --quiet "HEAD:requirements.txt") || return 1
+    timeout "$PIP_INSTALL_TIMEOUT_S" "$REPO_DIR/venv/bin/pip" install -q -r "$REPO_DIR/requirements.txt" \
+        2>&1 | sed 's/^/[self-update]   /' || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        mkdir -p "$REPO_DIR/var" 2>/dev/null && printf '%s\n' "$want" > "$REQ_INSTALLED" 2>/dev/null \
+            || log "WARNING: cannot write $REQ_INSTALLED — the next run installs again"
+    elif [[ $rc -eq 124 ]]; then
+        log "pip install did not end within ${PIP_INSTALL_TIMEOUT_S} s"
+    else
+        log "pip install failed (exit $rc)"
+    fi
+    return "$rc"
+}
+
+# Install, or end the script without a restart: the service must not start on
+# code whose dependencies are not installed. The next run installs again.
+install_or_exit() {
+    install_requirements && return 0
+    log "the dependencies do NOT match requirements.txt — not restarting $SERVICE; the next run installs again"
+    exit 1
+}
 
 # The rig lock of station/rig_lock.py (fcntl.flock, so flock(1) sees it). A CI
 # job (`python -m station.test_runner`, `station.perf_runner`) holds it for the
@@ -177,20 +241,38 @@ defer_if_busy() {
     return 0
 }
 
+# Nothing to pull, but the installed dependencies are not those of the
+# checkout (an install failed, in this script or in the CI sync): install,
+# then restart like after an update.
+retry_pending_install() {
+    requirements_differ || return 0
+    $CHECK_ONLY && return 0
+    log "requirements.txt is not the one that was last installed — installing"
+    defer_if_busy
+    install_or_exit
+    PENDING_INSTALLED=true
+}
+PENDING_INSTALLED=false
+
+BEHIND=0
 if [[ "$LOCAL" == "$REMOTE" ]]; then
-    log "up to date with origin/$BRANCH ($(git rev-parse --short HEAD))"
-    exit 0
+    log "up to date with origin/$BRANCH ($(git_local rev-parse --short HEAD))"
+    retry_pending_install
+    $PENDING_INSTALLED || exit 0
+else
+    BEHIND=$(git_local rev-list --count "HEAD..$REMOTE" 2>/dev/null || echo "?")
+    if [[ "$BEHIND" == "0" ]]; then
+        # LOCAL != REMOTE but nothing to pull ⇒ the checkout is ahead of (or has
+        # diverged from) origin/$BRANCH. Don't fast-forward/restart in that case.
+        log "local checkout is at or ahead of origin/$BRANCH; nothing to apply"
+        retry_pending_install
+        $PENDING_INSTALLED || exit 0
+    fi
 fi
 
-BEHIND=$(git rev-list --count "HEAD..$REMOTE" 2>/dev/null || echo "?")
-if [[ "$BEHIND" == "0" ]]; then
-    # LOCAL != REMOTE but nothing to pull ⇒ the checkout is ahead of (or has
-    # diverged from) origin/$BRANCH. Don't fast-forward/restart in that case.
-    log "local checkout is at or ahead of origin/$BRANCH; nothing to apply"
-    exit 0
-fi
+if [[ "$BEHIND" != "0" ]]; then
 log "behind origin/$BRANCH by $BEHIND commit(s):"
-git --no-pager log --oneline --no-decorate "HEAD..$REMOTE" 2>/dev/null | sed 's/^/[self-update]   /' || true
+git_local --no-pager log --oneline --no-decorate "HEAD..$REMOTE" 2>/dev/null | sed 's/^/[self-update]   /' || true
 
 if $CHECK_ONLY; then
     exit 10   # behind — distinct from 0 (up to date) for callers/scripts
@@ -200,8 +282,6 @@ fi
 defer_if_busy
 
 # ── Apply ─────────────────────────────────────────────────────────────────────
-REQ_BEFORE=$(git rev-parse "HEAD:requirements.txt" 2>/dev/null || echo none)
-
 # pipefail is set, so the pipeline has git's (or timeout's) exit code.
 rc=0
 timeout "$GIT_CHECKOUT_TIMEOUT_S" git merge --ff-only "$REMOTE" 2>&1 | sed 's/^/[self-update]   /' || rc=$?
@@ -214,15 +294,13 @@ elif [[ $rc -ne 0 ]]; then
     log "resolve manually on the Pi (git -C $REPO_DIR status). Not touching the service."
     exit 75   # EX_TEMPFAIL — surfaces in journald without crash-looping the unit
 fi
-log "fast-forwarded to $(git rev-parse --short HEAD)"
+log "fast-forwarded to $(git_local rev-parse --short HEAD)"
 
-REQ_AFTER=$(git rev-parse "HEAD:requirements.txt" 2>/dev/null || echo none)
-if [[ "$REQ_BEFORE" != "$REQ_AFTER" && -x "$REPO_DIR/venv/bin/pip" ]]; then
-    log "requirements.txt changed — reinstalling Python dependencies"
-    timeout "$PIP_INSTALL_TIMEOUT_S" "$REPO_DIR/venv/bin/pip" install -q -r "$REPO_DIR/requirements.txt" \
-        2>&1 | sed 's/^/[self-update]   /' \
-        || log "pip install reported a problem or did not end within ${PIP_INSTALL_TIMEOUT_S} s (continuing to restart)"
+if requirements_differ; then
+    log "requirements.txt is not the one that was last installed — installing Python dependencies"
+    install_or_exit
 fi
+fi   # BEHIND != 0
 
 if $NO_RESTART; then
     log "updated; --no-restart given, leaving $SERVICE running the old code"
@@ -233,10 +311,20 @@ log "restarting $SERVICE"
 rc=0
 run_bounded "$SERVICE_RESTART_TIMEOUT_S" sudo -n systemctl restart "$SERVICE" 2>/dev/null || rc=$?
 if [[ $rc -eq 0 ]]; then
-    log "done — $SERVICE restarted on $(git rev-parse --short HEAD)"
+    log "done — $SERVICE restarted on $(git_local rev-parse --short HEAD)"
 elif [[ $rc -eq 124 ]]; then
     log "systemctl restart $SERVICE gave no answer within ${SERVICE_RESTART_TIMEOUT_S} s."
     log "code is updated; check the service on the Pi (systemctl status $SERVICE)."
+    # The restart can still happen: systemd keeps the queued job also when
+    # systemctl has ended. This script holds the rig lock until it exits, so it
+    # stays here until systemd has no job for the service and the command has
+    # ended. A run that started earlier could be stopped by the late restart.
+    said=false
+    while restart_still_possible "$RUN_BOUNDED_PID"; do
+        $said || log "the rig lock stays held until systemd has no restart job for $SERVICE"
+        said=true
+        sleep "$LINGER_POLL_S"
+    done
     exit 1
 else
     log "could not restart $SERVICE (need NOPASSWD sudo for 'systemctl restart $SERVICE')."

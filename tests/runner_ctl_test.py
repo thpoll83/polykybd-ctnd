@@ -77,6 +77,30 @@ class RunnerCtlTest(unittest.TestCase):
                     f"{action} actions.runner.thpoll83-qmk_firmware.RP4-HIL.service",
                 )
 
+    def test_each_call_of_systemctl_has_a_time_limit(self):
+        text = SCRIPT.read_text()
+        calls = [ln for ln in text.splitlines()
+                 if "systemctl" in ln and not ln.lstrip().startswith("#") and "echo" not in ln]
+        self.assertEqual(len(calls), 2)
+        for ln in calls:
+            self.assertRegex(ln, r'timeout "\$\w+_TIMEOUT_S" systemctl')
+
+    def test_a_unit_query_that_hangs_ends_with_an_error(self):
+        """`systemctl list-units` gives no answer: no unit, exit 1, nothing run."""
+        tmp = Path(self.tmp.name)
+        (tmp / "systemctl").write_text(
+            '#!/usr/bin/env bash\n[[ "$1" == "list-units" ]] && exec sleep 30\n'
+            'printf "%s\\n" "$*" >> "$FAKE_LOG"\n')
+        copy = tmp / "runner-ctl.sh"
+        copy.write_text(SCRIPT.read_text().replace(
+            "readonly SYSTEMCTL_QUERY_TIMEOUT_S=10", "readonly SYSTEMCTL_QUERY_TIMEOUT_S=1"))
+        self.log.unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(copy), "restart"], env=self.env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no installed actions.runner unit found", r.stderr)
+        self.assertEqual(self.executed(), "")
+
     # ── refused ───────────────────────────────────────────────────────────────
 
     def test_no_argument_is_refused(self):

@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -36,6 +37,16 @@ FAKE_SUDO = """#!/usr/bin/env bash
 [[ "$1" == "-n" ]] && shift
 printf '%s\\n' "$*" >> "$FAKE_LOG"
 exit "${FAKE_SUDO_RC:-0}"
+"""
+
+# Answers `systemctl show -p Job --value <unit>`: the job id in the file
+# $FAKE_JOB_FILE (no file: no job). Each call removes one line of the file, so
+# a job "ends" after as many queries as the file has lines.
+FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+f="${FAKE_JOB_FILE:-}"
+[[ -n "$f" && -s "$f" ]] || exit 0
+head -1 "$f"
+sed -i 1d "$f"
 """
 
 # Holds the rig lock like `python -m station.test_runner` until stdin closes.
@@ -58,7 +69,8 @@ class SelfUpdateTest(unittest.TestCase):
         tmp = Path(self._tmp.name)
         self.bin = tmp / "bin"
         self.bin.mkdir()
-        for name, body in (("curl", FAKE_CURL), ("sudo", FAKE_SUDO)):
+        for name, body in (("curl", FAKE_CURL), ("sudo", FAKE_SUDO),
+                           ("systemctl", FAKE_SYSTEMCTL)):
             f = self.bin / name
             f.write_text(body)
             f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -194,9 +206,9 @@ class SelfUpdateTest(unittest.TestCase):
         only = Path(self._tmp.name) / "only"
         only.mkdir()
         for tool in ("bash", "git", "dirname", "sed", "grep", "head", "sleep", "mkdir",
-                     "timeout"):
+                     "timeout", "rm"):
             (only / tool).symlink_to(shutil.which(tool))
-        for fake in ("curl", "sudo"):
+        for fake in ("curl", "sudo", "systemctl"):
             (only / fake).symlink_to(self.bin / fake)
         new = self.commit("second")
         self.hold_lock()
@@ -346,6 +358,176 @@ exec "{real}" "$@"
         fd = rig_lock.try_acquire(self.lock)
         self.assertIsNotNone(fd)
         rig_lock.release(fd)
+
+    def test_the_lock_stays_held_while_systemd_still_has_the_restart_job(self):
+        """The restart reached its limit, and systemd reports a job for two
+        more queries. The script must hold the rig lock during that time."""
+        sudo = self.bin / "sudo"
+        sudo.write_text(FAKE_SUDO.replace('exit "', 'exec sleep 20\nexit "'))
+        self.shorten("SERVICE_RESTART_TIMEOUT_S", 1)
+        self.shorten("LINGER_POLL_S", 1)
+        jobs = Path(self._tmp.name) / "jobs"
+        jobs.write_text("4711\n4711\n")
+        self.commit("second")
+        proc = subprocess.Popen(
+            ["bash", str(self.repo / "scripts" / "self-update.sh")],
+            env={**self.env, "FAKE_JOB_FILE": str(jobs)},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(proc.stdout.close)
+        held_during_job = None
+        deadline = time.monotonic() + 30
+        while proc.poll() is None and time.monotonic() < deadline:
+            if jobs.read_text().count("\n") == 1:      # one query answered
+                fd = rig_lock.try_acquire(self.lock)
+                held_during_job = fd is None
+                rig_lock.release(fd)
+                break
+            time.sleep(0.05)
+        out = proc.communicate(timeout=30)[0]
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIs(held_during_job, True, out)
+        self.assertIn("the rig lock stays held until systemd has no restart job", out)
+        self.assertEqual(jobs.read_text(), "")
+        fd = rig_lock.try_acquire(self.lock)
+        self.assertIsNotNone(fd)
+        rig_lock.release(fd)
+
+    def test_local_git_calls_have_a_time_limit(self):
+        """Every git call of the script is a fetch or merge under `timeout`, or
+        goes through git_local."""
+        code = [ln.split("#")[0] for ln in SCRIPT.read_text().splitlines()
+                if not ln.lstrip().startswith("#")]
+        bare = [ln for ln in code
+                if re.search(r"(^|[\s(|;&])git\s+(-\S+\s+)*[a-z]", ln)
+                and "timeout " not in ln and "log " not in ln and "git_local()" not in ln]
+        self.assertEqual(bare, [])
+        self.assertIn('git_local() { timeout "$GIT_LOCAL_TIMEOUT_S" git "$@"; }',
+                      SCRIPT.read_text())
+
+    def test_a_local_git_call_that_hangs_ends_the_script(self):
+        self.commit("second")    # before the fake git: the test calls git too
+        real = shutil.which("git")
+        fake = self.bin / "git"
+        fake.write_text(f"""#!/usr/bin/env bash
+[[ "$1" == "rev-parse" ]] && exec sleep 60
+exec "{real}" "$@"
+""")
+        fake.chmod(0o755)
+        self.shorten("GIT_LOCAL_TIMEOUT_S", 1)
+        start = time.monotonic()
+        r = self.run_update()
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), 0)
+
+    # ── the fetched commit ────────────────────────────────────────────────────
+
+    def test_another_fetch_cannot_change_the_commit_that_is_applied(self):
+        """A second fetch (the CI sync fetches main) replaces FETCH_HEAD right
+        after the script's own fetch. The script tracks `side`."""
+        self.git(self.upstream, "checkout", "-q", "-b", "side")
+        (self.upstream / "side.txt").write_text("side")
+        self.git(self.upstream, "add", "side.txt")
+        self.git(self.upstream, "commit", "-q", "-m", "side")
+        self.git(self.upstream, "push", "-q", "origin", "side")
+        side = self.git(self.upstream, "rev-parse", "HEAD")
+        self.git(self.upstream, "checkout", "-q", "main")
+        main_new = self.commit("main moves on")
+        self.git(self.repo, "fetch", "-q", "origin", "side")
+        self.git(self.repo, "checkout", "-q", "-b", "side", "origin/side~1")
+        real = shutil.which("git")
+        fake = self.bin / "git"
+        fake.write_text(f"""#!/usr/bin/env bash
+"{real}" "$@"
+rc=$?
+if [[ "$1" == "fetch" ]]; then "{real}" fetch --quiet origin main; fi
+exit $rc
+""")
+        fake.chmod(0o755)
+        script = self.repo / "scripts" / "self-update.sh"
+        script.write_text(script.read_text().replace("\nBRANCH=main\n", "\nBRANCH=side\n", 1))
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(), side)
+        self.assertNotEqual(self.head(), main_new)
+
+    # ── a dependency install that did not complete ────────────────────────────
+
+    def fake_pip(self, body):
+        pip = self.repo / "venv" / "bin" / "pip"
+        pip.parent.mkdir(parents=True, exist_ok=True)
+        pip.write_text("#!/usr/bin/env bash\n" + body)
+        pip.chmod(0o755)
+
+    def commit_requirements(self, text):
+        (self.upstream / "requirements.txt").write_text(text)
+        self.git(self.upstream, "add", "requirements.txt")
+        return self.commit(text)
+
+    def installed(self):
+        f = self.repo / "var" / "requirements-installed"
+        return f.read_text().strip() if f.exists() else ""
+
+    def blob(self):
+        return self.git(self.repo, "rev-parse", "HEAD:requirements.txt")
+
+    def test_failed_pip_does_not_restart_and_is_tried_again(self):
+        self.fake_pip("exit 3\n")
+        new = self.commit_requirements("flask\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("pip install failed (exit 3)", r.stdout)
+        self.assertIn("not restarting", r.stdout)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(self.installed(), "")
+        self.assertEqual(self.restarts(), 0)
+        # Up to date now. --check does not install; a normal run does.
+        r = self.run_update("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("is not the one that was last installed", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.fake_pip("exit 0\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.installed(), self.blob())
+        self.assertEqual(self.restarts(), 1)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), 1)
+
+    def test_pip_that_does_not_end_does_not_restart(self):
+        self.fake_pip("exec sleep 30\n")
+        self.shorten("PIP_INSTALL_TIMEOUT_S", 1)
+        self.commit_requirements("flask\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("pip install did not end within 1 s", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertEqual(self.installed(), "")
+
+    def test_pending_install_defers_while_the_rig_lock_is_held(self):
+        self.fake_pip(f'touch "{self.repo}/pip-ran"\n')
+        self.commit_requirements("flask\n")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        self.hold_lock()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rig lock held", r.stdout)
+        self.assertFalse((self.repo / "pip-ran").exists())
+
+    def test_successful_pip_records_the_blob_and_restarts(self):
+        self.fake_pip("exit 0\n")
+        self.commit_requirements("flask\n")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.installed(), self.blob())
+        self.assertEqual(self.restarts(), 1)
+
+    def test_the_state_file_is_the_one_of_the_ci_sync(self):
+        from station import ci_sync
+        self.assertIn(f'REQ_INSTALLED="$REPO_DIR/{ci_sync.REQ_INSTALLED}"', SCRIPT.read_text())
 
     def test_the_restart_command_does_not_inherit_the_lock(self):
         """The fake sudo outlives the script. Without the lock descriptor it

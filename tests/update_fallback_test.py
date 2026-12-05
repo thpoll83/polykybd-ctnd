@@ -10,6 +10,7 @@ Skipped where Flask is not installed (the app module needs it).
 """
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -31,7 +32,7 @@ class _Env:
     """Patches around one call: the script result, the rig state, the restart."""
 
     def __init__(self, test, *, script_rc=0, lock=7, heads=("aaa", "bbb"),
-                 status="idle", ci_job=False, restart=None):
+                 status="idle", ci_job=False, restart=None, deps=""):
         self.logs = []
         self.restart = mock.Mock(
             side_effect=restart if isinstance(restart, BaseException) else None,
@@ -51,6 +52,8 @@ class _Env:
             (app.rig_lock, "holder", mock.Mock(return_value="123 test_runner")),
             (app.rig_lock, "release", self.release),
             (app, "_ci_job_on_rig", mock.Mock(return_value=ci_job)),
+            (app, "_dependencies_missing", mock.Mock(return_value=deps)),
+            (app, "CHECKOUT_BROKEN", Path("/nonexistent/checkout-broken")),
             (app, "_status", {"value": status}),
             (app, "_RIG_LOCK", threading.Lock()),
         ):
@@ -182,12 +185,191 @@ class RestartStationTest(unittest.TestCase):
         env.release.assert_called_once_with(7)
         self.assertFalse(app._RIG_LOCK.locked())
 
-    def test_a_restart_without_answer_is_logged_and_releases_the_locks(self):
+    def test_no_restart_on_code_whose_dependencies_are_not_installed(self):
+        env = _Env(self, deps="the dependencies of the checked-out requirements.txt "
+                              "are not installed")
+        self.assertEqual(app._restart_station(), "busy")
+        env.restart.assert_not_called()
+        env.try_acquire.assert_not_called()
+        self.assertIn("are not installed", env.text)
+
+    def test_no_restart_on_an_incomplete_checkout(self):
+        env = _Env(self)
+        with tempfile.NamedTemporaryFile() as marker, \
+             mock.patch.object(app, "CHECKOUT_BROKEN", Path(marker.name)):
+            self.assertEqual(app._restart_station(), "busy")
+        env.restart.assert_not_called()
+        self.assertIn("left the checkout incomplete", env.text)
+
+    def test_a_restart_at_its_time_limit_keeps_the_locks_while_systemd_has_the_job(self):
+        """systemctl gave no answer in time. The job can still restart the
+        service, so both locks stay held until systemd reports no job."""
         env = _Env(self, restart=subprocess.TimeoutExpired("systemctl", 120))
-        self.assertEqual(app._restart_station(), "failed")
-        self.assertIn(f"no answer within {app.T.SERVICE_RESTART_TIMEOUT_S} s", env.text)
+        pending = [True, True, False]
+        state = []
+
+        def job_pending():
+            state.append((app._RIG_LOCK.locked(), env.release.called))
+            return pending.pop(0)
+
+        started = []
+
+        class _Thread:
+            def __init__(self, target, args, daemon):
+                self.run = lambda: target(*args, poll_s=0)
+            def start(self):
+                started.append(self)
+
+        with mock.patch.object(app, "_restart_job_pending", job_pending), \
+             mock.patch.object(app.threading, "Thread", _Thread), \
+             mock.patch.object(app, "_code_watch", {"failed": "abc"}):
+            self.assertEqual(app._restart_station(), "failed")
+            self.assertIn(f"no answer within {app.T.SERVICE_RESTART_TIMEOUT_S} s", env.text)
+            # Returned, and nothing is released yet.
+            self.assertTrue(app._RIG_LOCK.locked())
+            env.release.assert_not_called()
+            self.assertEqual(len(started), 1)
+            started[0].run()
+            self.assertIsNone(app._code_watch["failed"])    # the watch may try again
+        self.assertEqual(state, [(True, False)] * 3)
         env.release.assert_called_once_with(7)
         self.assertFalse(app._RIG_LOCK.locked())
+
+    def test_restart_job_pending_reads_the_job_property(self):
+        def run(stdout="", rc=0, exc=None):
+            m = mock.Mock(side_effect=exc) if exc else mock.Mock(
+                return_value=subprocess.CompletedProcess([], rc, stdout, ""))
+            with mock.patch.object(app.subprocess, "run", m):
+                return app._restart_job_pending()
+        self.assertFalse(run(""))
+        self.assertFalse(run("0\n"))
+        self.assertTrue(run("4711\n"))
+        self.assertTrue(run("", rc=1))                                   # no answer: not known
+        self.assertTrue(run(exc=subprocess.TimeoutExpired("systemctl", 10)))
+        self.assertFalse(run(exc=FileNotFoundError("systemctl")))        # no systemd here
+
+
+@unittest.skipIf(app is None, "Flask not installed")
+class DependenciesTest(unittest.TestCase):
+    def _check(self, blob, recorded):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "requirements-installed"
+            if recorded is not None:
+                state.write_text(recorded + "\n")
+            with mock.patch.object(app, "REQ_INSTALLED", state), \
+                 mock.patch.object(app, "_git", return_value=blob):
+                return app._dependencies_missing()
+
+    def test_recorded_blob_equals_the_checked_out_one(self):
+        self.assertEqual(self._check("abc123", "abc123"), "")
+
+    def test_another_or_no_record_blocks(self):
+        self.assertIn("are not installed", self._check("abc123", "old999"))
+        self.assertIn("are not installed", self._check("abc123", None))
+
+    def test_no_requirements_file_in_the_commit(self):
+        self.assertEqual(self._check(None, None), "")
+
+    def test_the_state_file_is_the_one_ci_sync_writes(self):
+        from station import ci_sync
+        self.assertEqual(app.REQ_INSTALLED, app.REPO_ROOT / ci_sync.REQ_INSTALLED)
+        self.assertEqual(app.CHECKOUT_BROKEN, app.REPO_ROOT / ci_sync.CHECKOUT_BROKEN)
+
+
+@unittest.skipIf(app is None, "Flask not installed")
+class RunExclusiveTest(unittest.TestCase):
+    def test_a_run_is_refused_on_an_incomplete_checkout(self):
+        logs = []
+        body = mock.Mock()
+        with tempfile.NamedTemporaryFile() as marker, \
+             mock.patch.object(app, "CHECKOUT_BROKEN", Path(marker.name)), \
+             mock.patch.object(app, "_ci_job_on_rig", return_value=False), \
+             mock.patch.object(app, "emit_log", logs.append), \
+             mock.patch.object(app, "_RIG_LOCK", threading.Lock()):
+            self.assertFalse(app._run_exclusive("run_tests", "testing", body))
+            self.assertFalse(app._RIG_LOCK.locked())
+        body.assert_not_called()
+        self.assertIn("left the checkout incomplete", logs[0])
+
+
+@unittest.skipIf(app is None, "Flask not installed")
+class UpdateStateTest(unittest.TestCase):
+    """The 'updating' state must end when no updater runs any more."""
+
+    def setUp(self):
+        self.emitted = []
+        for name, new in (("_update_state", {"state": "updating", "behind": 2,
+                                             "since": time.monotonic()}),
+                          ("_update_status", lambda: {"state": "behind", "behind": 2,
+                                                      "branch": "main"})):
+            p = mock.patch.object(app, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(app.socketio, "emit", lambda ev, data: self.emitted.append((ev, data)))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_within_the_grace_time_the_poll_keeps_updating(self):
+        with mock.patch.object(app, "_update_unit_running", return_value=False):
+            app._update_poll_once()
+        self.assertEqual(app._update_state["state"], "updating")
+
+    def test_after_the_grace_time_a_running_updater_keeps_updating(self):
+        app._update_state["since"] = time.monotonic() - app.UPDATING_GRACE_S - 1
+        with mock.patch.object(app, "_update_unit_running", return_value=True):
+            self.assertTrue(app._update_in_progress())
+            app._update_poll_once()
+        self.assertEqual(app._update_state["state"], "updating")
+
+    def test_an_updater_that_ended_without_a_restart_clears_updating(self):
+        """The oneshot deferred (rig busy) and ended."""
+        app._update_state["since"] = time.monotonic() - app.UPDATING_GRACE_S - 1
+        with mock.patch.object(app, "_update_unit_running", return_value=False):
+            self.assertFalse(app._update_in_progress())
+            app._update_poll_once()
+        self.assertEqual(app._update_state["state"], "behind")
+        self.assertNotIn("since", app._update_state)
+        self.assertEqual(self.emitted[-1][1]["state"], "behind")
+
+    def test_refresh_clears_updating_at_once(self):
+        app._update_refresh()
+        self.assertEqual(app._update_state["state"], "behind")
+        self.assertFalse(app._update_in_progress())
+
+    def test_the_fallback_ends_with_a_refresh(self):
+        """Update button: the unit cannot be started, the fallback runs and the
+        rig is busy. The state must not stay 'updating'."""
+        app._update_state.update(state="unknown")
+        app._update_state.pop("since")
+        refused = subprocess.CompletedProcess([], 1, "", "Unit not found")
+
+        class _Now:
+            def __init__(self, target, daemon):
+                self.target = target
+            def start(self):
+                self.target()
+
+        with mock.patch.object(app.T, "run_bounded", return_value=refused), \
+             mock.patch.object(app, "_git", return_value="abc one"), \
+             mock.patch.object(app, "emit_log", lambda m: None), \
+             mock.patch.object(app, "_update_in_process") as fallback, \
+             mock.patch.object(app.threading, "Thread", _Now):
+            app.on_update_now()
+        fallback.assert_called_once()
+        self.assertEqual(app._update_state["state"], "behind")
+        self.assertFalse(app._update_in_progress())
+
+    def test_unit_running_states(self):
+        def run(out):
+            with mock.patch.object(app.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, out, "")):
+                return app._update_unit_running()
+        self.assertTrue(run("activating\n"))
+        self.assertFalse(run("inactive\n"))
+        self.assertFalse(run("failed\n"))
+        with mock.patch.object(app.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("systemctl", 10)):
+            self.assertFalse(app._update_unit_running())
 
 
 @unittest.skipIf(app is None, "Flask not installed")
@@ -203,23 +385,45 @@ class StreamScriptTest(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertEqual(logs, ["one", "two"])
 
-    def test_a_script_that_does_not_end_is_killed(self):
-        rc, logs = self._run("import time; print('start', flush=True); time.sleep(60)", 1)
+    @staticmethod
+    def _alive(pid):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def _gone(self, pid, within=5.0):
+        end = time.monotonic() + within
+        while self._alive(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        return not self._alive(pid)
+
+    def test_a_script_that_does_not_end_is_killed_with_its_children(self):
+        code = ("import os, subprocess, sys, time; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "print(os.getpid(), c.pid, flush=True); time.sleep(60)")
+        rc, logs = self._run(code, 1)
         self.assertIsNone(rc)
-        self.assertEqual(logs, ["start"])
+        script_pid, child_pid = (int(x) for x in logs[0].split())
+        self.assertTrue(self._gone(script_pid), "the script still runs")
+        self.assertTrue(self._gone(child_pid), "the script's child still runs")
 
     def test_a_child_that_keeps_the_pipe_open_does_not_block(self):
         # The script ends at once; its child holds stdout for 8 s, the way a
-        # root child that cannot be killed would.
+        # root child that cannot be killed would. The real join runs, with a
+        # shorter limit, and must return at that limit.
         code = ("import subprocess, sys; "
                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); "
                 "print('done', flush=True)")
         start = time.monotonic()
-        with mock.patch.object(app.threading.Thread, "join",
-                               lambda self, timeout=None: None):
-            rc, _ = self._run(code, 30)
+        with mock.patch.object(app.T, "STREAM_DRAIN_TIMEOUT_S", 0.5):
+            rc, logs = self._run(code, 30)
+        waited = time.monotonic() - start
         self.assertEqual(rc, 0)
-        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(logs, ["done"])
+        self.assertGreaterEqual(waited, 0.5)     # it did wait for the reader
+        self.assertLess(waited, 5)               # and not for the end of the pipe
 
 
 if __name__ == "__main__":

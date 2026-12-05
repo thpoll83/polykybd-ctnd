@@ -14,8 +14,12 @@ the rig lock (``station/rig_lock.py``) while it changes files:
   The job fails; re-run it when the rig is free.
 
 A failed fetch does not fail the job: the run continues on the installed code,
-with a WARNING line. A checkout that ran into its time limit does fail the job
-(exit 1), because the files can then be a mix of two commits.
+with a WARNING line. A failed checkout is done a second time. When that fails
+too, the job fails (exit 1) and ``var/checkout-broken`` marks the checkout,
+because the files can then be a mix of two commits. ``var/requirements-installed``
+holds the requirements.txt blob of the last pip install that succeeded. pip
+runs whenever the checked-out file differs from it; a failed install fails the
+job, and the next sync installs again.
 
 This module does not restart the UI service. The UI compares its start commit
 with the checkout and restarts itself when the rig is free (``station/ui/app.py``,
@@ -24,7 +28,8 @@ with the checkout and restarts itself when the rig is free (``station/ui/app.py`
 Everything is imported at the top: the checkout replaces this file while it runs.
 """
 import argparse
-import hashlib
+import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -40,6 +45,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EXIT_OK = 0
 EXIT_FAILED = 1
 
+# State files under the checkout (var/ is not tracked). scripts/self-update.sh
+# and station/ui/app.py use the same requirements-installed path;
+# station/ui/app.py reads checkout-broken.
+REQ_INSTALLED = "var/requirements-installed"
+CHECKOUT_BROKEN = "var/checkout-broken"
+
 
 def _git(repo: Path, *args: str, timeout: float):
     """(exit code, stdout). Exit code None means the call ran into its time
@@ -54,30 +65,99 @@ def _git(repo: Path, *args: str, timeout: float):
     return res.returncode, (res.stdout.strip() or res.stderr.strip())
 
 
-def _req_hash(repo: Path) -> str:
+def _req_blob(repo: Path) -> str:
+    """The blob id of requirements.txt in the commit that is checked out, or
+    "". The tracked blob, not the file: a local edit of the file does not
+    change what the venv was installed from."""
+    rc, out = _git(repo, "rev-parse", "--verify", "--quiet", "HEAD:requirements.txt",
+                   timeout=GIT_LOCAL_TIMEOUT_S)
+    return out if rc == 0 else ""
+
+
+def installed_requirements(repo: Path) -> str:
+    """The requirements.txt blob id of the last pip install that succeeded
+    (``var/requirements-installed``), or "" when none is recorded."""
     try:
-        return hashlib.sha1((repo / "requirements.txt").read_bytes()).hexdigest()
+        return (repo / REQ_INSTALLED).read_text().strip()
     except OSError:
         return ""
 
 
-def _pip_install(repo: Path, log) -> None:
+def _pip_install(repo: Path, blob: str, log) -> bool:
+    """Install requirements.txt into the venv. True when pip succeeded; only
+    then ``var/requirements-installed`` gets the blob id. So an install that
+    failed, or was cut off, is done again by the next sync (and by
+    scripts/self-update.sh, which uses the same file), also when
+    requirements.txt does not change again."""
     pip = repo / "venv" / "bin" / "pip"
-    log("[ci-sync] requirements.txt changed: reinstalling station dependencies")
     try:
+        # Audit: a literal argv with no shell. Both paths are built from the
+        # location of this checkout; no input from the network or the CI job
+        # reaches them.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         res = subprocess.run([str(pip), "install", "-q", "-r",
                               str(repo / "requirements.txt")],
                              timeout=PIP_INSTALL_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        log(f"WARNING: pip install did not end within {PIP_INSTALL_TIMEOUT_S} s; "
-            "continuing with the installed dependencies")
-        return
+        log(f"ERROR: pip install did not end within {PIP_INSTALL_TIMEOUT_S} s")
+        return False
     except OSError as exc:
-        log(f"WARNING: could not run pip ({exc}); continuing with the installed dependencies")
-        return
+        log(f"ERROR: could not run pip ({exc})")
+        return False
     if res.returncode != 0:
-        log(f"WARNING: pip install failed (exit {res.returncode}); "
-            "continuing with the installed dependencies")
+        log(f"ERROR: pip install failed (exit {res.returncode})")
+        return False
+    state = repo / REQ_INSTALLED
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(blob + "\n")
+    except OSError as exc:
+        log(f"WARNING: cannot write {state} ({exc}); the next sync installs again")
+    return True
+
+
+def _git_running(repo: Path, proc: str = "/proc") -> bool:
+    """True when a git process works in this checkout (its working directory
+    is inside it, or its command line names it). True also when the process
+    list cannot be read."""
+    root = str(repo.resolve())
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return True
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                argv = f.read().decode("utf-8", "replace").split("\0")
+            if not os.path.basename(argv[0]).startswith("git"):
+                continue
+            if any(root in a for a in argv[1:]):
+                return True
+            cwd = os.path.realpath(os.readlink(os.path.join(proc, pid, "cwd")))
+            if cwd == root or cwd.startswith(root + os.sep):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _remove_stale_index_lock(repo: Path, log) -> None:
+    """Remove ``.git/index.lock`` when no git process works in the checkout.
+
+    A git that was killed at its time limit cannot remove its lock, and every
+    later checkout then fails. Called only while this process holds the rig
+    lock. A lock that a running git owns is left alone."""
+    lock = repo / ".git" / "index.lock"
+    if not lock.exists():
+        return
+    if _git_running(repo):
+        log(f"WARNING: {lock} exists and a git process works in the checkout; not removing it")
+        return
+    try:
+        lock.unlink()
+        log(f"[ci-sync] removed {lock}, left by a git process that has ended")
+    except OSError as exc:
+        log(f"WARNING: cannot remove {lock} ({exc})")
 
 
 def sync(repo: Path = REPO_ROOT, branch: str = "main", log=print,
@@ -112,28 +192,59 @@ def sync(repo: Path = REPO_ROOT, branch: str = "main", log=print,
         rig_lock.release(fd)
 
 
+def _checkout(repo: Path, branch: str, log) -> bool:
+    """Force the checkout to origin/<branch>. True when the files are that
+    commit. A failed or cut-off checkout can leave files of two commits, so it
+    is done a second time. When that fails too, ``var/checkout-broken`` is
+    written before the rig lock is released: the UI then refuses runs and does
+    not restart on these files, and this job fails. The next sync that
+    succeeds removes the file."""
+    marker = repo / CHECKOUT_BROKEN
+    # A lock left by a checkout that an earlier sync had to kill.
+    _remove_stale_index_lock(repo, log)
+    for attempt in (1, 2):
+        rc, out = _git(repo, "checkout", "-q", "-f", "-B", branch, f"origin/{branch}",
+                       timeout=GIT_CHECKOUT_TIMEOUT_S)
+        if rc == 0:
+            if attempt == 2:
+                log("[ci-sync] the second checkout succeeded; the files are consistent")
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+            return True
+        log(f"WARNING: git checkout of origin/{branch} failed "
+            f"({out or f'exit {rc}'}), attempt {attempt} of 2")
+        _remove_stale_index_lock(repo, log)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"git checkout of origin/{branch} failed; "
+                          "the files can be a mix of two commits\n")
+    except OSError as exc:
+        log(f"ERROR: cannot write {marker} ({exc})")
+    log(f"ERROR: could not check out origin/{branch}. The checkout can hold files of two "
+        f"commits. {CHECKOUT_BROKEN} marks it: the station UI refuses runs and does not "
+        "restart until a sync succeeds. This job stops here.")
+    return False
+
+
 def _sync_locked(repo: Path, branch: str, log) -> int:
     rc, before = _git(repo, "rev-parse", "--short", "HEAD", timeout=GIT_LOCAL_TIMEOUT_S)
     if rc != 0:
         before = "none"
-    req_before = _req_hash(repo)
+    broken = (repo / CHECKOUT_BROKEN).exists()
 
     rc, out = _git(repo, "fetch", "--quiet", "origin", branch, timeout=GIT_FETCH_TIMEOUT_S)
     if rc != 0:
-        log(f"WARNING: could not fetch origin/{branch} ({out or f'exit {rc}'}); "
-            "running the installed station as it is")
-        return EXIT_OK
+        if not broken:
+            log(f"WARNING: could not fetch origin/{branch} ({out or f'exit {rc}'}); "
+                "running the installed station as it is")
+            return _pip_if_needed(repo, log)
+        log(f"WARNING: could not fetch origin/{branch} ({out or f'exit {rc}'}); an earlier "
+            f"checkout failed ({CHECKOUT_BROKEN}), so the last fetched commit is checked out")
 
-    rc, out = _git(repo, "checkout", "-q", "-f", "-B", branch, f"origin/{branch}",
-                   timeout=GIT_CHECKOUT_TIMEOUT_S)
-    if rc is None:
-        log(f"ERROR: git checkout of origin/{branch} did not end ({out}). The checkout "
-            "can hold files of two commits; the next sync repairs it. This job stops here.")
+    if not _checkout(repo, branch, log):
         return EXIT_FAILED
-    if rc != 0:
-        log(f"WARNING: could not check out origin/{branch} ({out or f'exit {rc}'}); "
-            "running the installed station as it is")
-        return EXIT_OK
 
     rc, after = _git(repo, "rev-parse", "--short", "HEAD", timeout=GIT_LOCAL_TIMEOUT_S)
     if rc != 0:
@@ -142,10 +253,23 @@ def _sync_locked(repo: Path, branch: str, log) -> int:
     if before != after:
         log("[ci-sync] the station UI restarts itself when the rig is free, "
             "if the sync changed its code")
+    return _pip_if_needed(repo, log)
 
-    if _req_hash(repo) != req_before:
-        _pip_install(repo, log)
-    return EXIT_OK
+
+def _pip_if_needed(repo: Path, log) -> int:
+    """Install the requirements when the checked-out requirements.txt is not
+    the one of the last install that succeeded."""
+    blob = _req_blob(repo)
+    if not blob or blob == installed_requirements(repo):
+        return EXIT_OK
+    log("[ci-sync] requirements.txt is not the one that was last installed: "
+        "installing the station dependencies")
+    if _pip_install(repo, blob, log):
+        return EXIT_OK
+    log("ERROR: the station dependencies do NOT match requirements.txt. This job stops "
+        "here, the station UI does not restart on this code, and the next sync installs "
+        "again.")
+    return EXIT_FAILED
 
 
 def main(argv=None) -> int:
@@ -157,8 +281,8 @@ def main(argv=None) -> int:
                          "Keep it below the job's own time limit, so the job ends with "
                          "the message of this step and not with a cancelled job.")
     args = ap.parse_args(argv)
-    if args.lock_wait < 0:
-        ap.error("--lock-wait must not be negative")
+    if not math.isfinite(args.lock_wait) or args.lock_wait < 0:
+        ap.error("--lock-wait must be a finite number of seconds, 0 or more")
 
     def log(msg):
         print(msg, flush=True)

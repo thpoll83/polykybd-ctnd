@@ -116,7 +116,7 @@ class FlashController:
         try:
             run_bounded(
                 ["sudo", "picotool", "load", firmware_path, "--update", *target],
-                PICOTOOL_LOAD_TIMEOUT_S, check=True, **_PIPES,
+                PICOTOOL_LOAD_TIMEOUT_S, check=True, log=log, **_PIPES,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(

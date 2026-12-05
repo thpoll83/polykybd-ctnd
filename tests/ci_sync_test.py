@@ -201,18 +201,83 @@ class CiSyncTest(unittest.TestCase):
         self.assertEqual(self.head(), old)
         self.assertIn("could not fetch origin/main (no answer within 60 s)", self.text)
 
-    def test_checkout_without_answer_fails_the_job(self):
-        self.commit("second")
-        with self._with_git_result("checkout", (None, "no answer within 60 s")):
-            self.assertEqual(self.sync(), 1)
-        self.assertIn("git checkout of origin/main did not end", self.text)
-        self.assert_lock_free()
+    def _failing_checkouts(self, results):
+        """ci_sync._git whose checkout calls give `results` in turn, then the
+        real git. Returns (patcher, list of the checkout calls)."""
+        real = ci_sync._git
+        left = list(results)
+        calls = []
 
-    def test_refused_checkout_continues(self):
-        self.commit("second")
-        with self._with_git_result("checkout", (1, "error: refused")):
+        def fake(repo, *args, **kw):
+            if args[0] == "checkout":
+                calls.append(args)
+                if left:
+                    return left.pop(0)
+            return real(repo, *args, **kw)
+        return mock.patch.object(ci_sync, "_git", fake), calls
+
+    def test_a_failed_checkout_is_done_a_second_time(self):
+        for first in ((None, "no answer within 60 s"), (1, "error: refused")):
+            with self.subTest(first=first):
+                new = self.commit(f"next {first[0]}")
+                patcher, calls = self._failing_checkouts([first])
+                with patcher:
+                    self.assertEqual(self.sync(), 0)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(self.head(), new)
+                self.assertIn("the second checkout succeeded", self.text)
+                self.assertFalse((self.repo / "var" / "checkout-broken").exists())
+
+    def test_a_checkout_that_fails_twice_fails_the_job_and_marks_the_checkout(self):
+        for results in ([(None, "no answer within 60 s")] * 2, [(1, "error: refused")] * 2):
+            with self.subTest(results=results):
+                self.commit(f"next {results[0][0]}")
+                marker = self.repo / "var" / "checkout-broken"
+                seen = []
+                real_release = rig_lock.release
+
+                def release(fd):
+                    seen.append(marker.exists())    # written before the lock is free
+                    real_release(fd)
+
+                patcher, calls = self._failing_checkouts(results)
+                with patcher, mock.patch.object(ci_sync.rig_lock, "release", release):
+                    self.assertEqual(self.sync(), 1)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(seen, [True])
+                self.assertIn("could not check out origin/main", self.text)
+                self.assert_lock_free()
+                # The next sync repairs the checkout and removes the marker.
+                self.assertEqual(self.sync(), 0)
+                self.assertFalse(marker.exists())
+
+    def test_a_cut_off_checkout_leaves_no_index_lock_for_the_second(self):
+        new = self.commit("second")
+        lock = self.repo / ".git" / "index.lock"
+        real = ci_sync._git
+        first = []
+
+        def fake(repo, *args, **kw):
+            if args[0] == "checkout" and not first:
+                first.append(1)
+                lock.write_text("")          # what a killed git leaves
+                return None, "no answer within 60 s"
+            return real(repo, *args, **kw)
+
+        with mock.patch.object(ci_sync, "_git", fake), \
+             mock.patch.object(ci_sync, "_git_running", return_value=False):
             self.assertEqual(self.sync(), 0)
-        self.assertIn("WARNING: could not check out origin/main (error: refused)", self.text)
+        self.assertEqual(self.head(), new)
+
+    def test_a_marked_checkout_is_repaired_also_when_the_fetch_fails(self):
+        (self.repo / "var").mkdir()
+        marker = self.repo / "var" / "checkout-broken"
+        marker.write_text("")
+        (self.repo / "file.txt").write_text("half written")
+        self.git(self.repo, "remote", "set-url", "origin", str(self.origin) + ".missing")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual((self.repo / "file.txt").read_text(), "first")
+        self.assertFalse(marker.exists())
 
     def test_git_calls_have_their_limits(self):
         limits = {}
@@ -243,32 +308,117 @@ class CiSyncTest(unittest.TestCase):
         pip.write_text("#!/usr/bin/env bash\n" + body)
         pip.chmod(0o755)
 
-    def test_changed_requirements_run_pip(self):
+    def _blob(self):
+        return self.git(self.repo, "rev-parse", "HEAD:requirements.txt")
+
+    def test_changed_requirements_run_pip_and_record_the_blob(self):
         marker = self.repo / "pip.log"
         self._fake_pip(f'printf "%s\\n" "$*" > "{marker}"\n')
         self.commit("flask\n", name="requirements.txt")
         self.assertEqual(self.sync(), 0)
         self.assertEqual(marker.read_text().strip(),
                          f"install -q -r {self.repo / 'requirements.txt'}")
+        self.assertEqual(ci_sync.installed_requirements(self.repo), self._blob())
 
-    def test_unchanged_requirements_do_not_run_pip(self):
-        marker = self.repo / "pip.log"
-        self._fake_pip(f'touch "{marker}"\n')
-        self.commit("second")
-        self.assertEqual(self.sync(), 0)
-        self.assertFalse(marker.exists())
-
-    def test_failed_or_slow_pip_continues(self):
-        self._fake_pip("exit 3\n")
+    def test_installed_requirements_do_not_run_pip_again(self):
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'echo x >> "{ran}"\n')
         self.commit("flask\n", name="requirements.txt")
         self.assertEqual(self.sync(), 0)
-        self.assertIn("WARNING: pip install failed (exit 3)", self.text)
+        self.commit("second")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(ran.read_text(), "x\n")
 
-        self.commit("flask\npyyaml\n", name="requirements.txt")
+    def test_no_requirements_file_runs_no_pip(self):
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'touch "{ran}"\n')
+        self.commit("second")
+        self.assertEqual(self.sync(), 0)
+        self.assertFalse(ran.exists())
+
+    def test_requirements_without_a_record_are_installed(self):
+        """The file is already checked out (a cut-off checkout wrote it, or the
+        rig is older than the record): nothing changes in this sync, pip runs."""
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'touch "{ran}"\n')
+        self.commit("flask\n", name="requirements.txt")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        self.assertEqual(self.sync(), 0)
+        self.assertTrue(ran.exists())
+        self.assertEqual(ci_sync.installed_requirements(self.repo), self._blob())
+
+    def test_failed_pip_fails_the_job_and_is_tried_again(self):
+        self._fake_pip("exit 3\n")
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 1)
+        self.assertIn("ERROR: pip install failed (exit 3)", self.text)
+        self.assertIn("do NOT match requirements.txt", self.text)
+        self.assertEqual(ci_sync.installed_requirements(self.repo), "")
+        self.assert_lock_free()
+        # Nothing new on origin: the next sync still installs, and fails again.
+        self.assertEqual(self.sync(), 1)
+        # Also when the fetch fails.
+        self.git(self.repo, "remote", "set-url", "origin", str(self.origin) + ".missing")
+        self.assertEqual(self.sync(), 1)
+        self.git(self.repo, "remote", "set-url", "origin", str(self.origin))
+        # pip works again: installed and recorded, no install after that.
+        ran = self.repo / "pip.log"
+        self._fake_pip(f'echo x >> "{ran}"\n')
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(ci_sync.installed_requirements(self.repo), self._blob())
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(ran.read_text(), "x\n")
+
+    def test_slow_or_missing_pip_fails_the_job(self):
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 1)                 # no venv/bin/pip
+        self.assertIn("ERROR: could not run pip", self.text)
         self._fake_pip("exec sleep 30\n")
         with mock.patch.object(ci_sync, "PIP_INSTALL_TIMEOUT_S", 0.5):
-            self.assertEqual(self.sync(), 0)
+            self.assertEqual(self.sync(), 1)
         self.assertIn("pip install did not end within 0.5 s", self.text)
+        self.assertEqual(ci_sync.installed_requirements(self.repo), "")
+
+    # ── a git index lock that a killed git left ───────────────────────────────
+
+    def test_stale_index_lock_is_removed_when_no_git_runs(self):
+        new = self.commit("second")
+        (self.repo / ".git" / "index.lock").write_text("")
+        with mock.patch.object(ci_sync, "_git_running", return_value=False):
+            self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.head(), new)
+        self.assertIn("removed", self.text)
+
+    def test_index_lock_of_a_running_git_is_left_alone(self):
+        self.commit("second")
+        lock = self.repo / ".git" / "index.lock"
+        lock.write_text("")
+        with mock.patch.object(ci_sync, "_git_running", return_value=True):
+            self.assertEqual(self.sync(), 1)
+        self.assertTrue(lock.exists())
+        self.assertIn("a git process works in the checkout", self.text)
+
+    def test_git_running_finds_a_git_process_of_this_checkout_only(self):
+        proc = Path(self._tmp.name) / "proc"
+        other = Path(self._tmp.name) / "other"
+        other.mkdir()
+
+        def add(pid, argv, cwd):
+            d = proc / str(pid)
+            d.mkdir(parents=True)
+            (d / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
+            (d / "cwd").symlink_to(cwd)
+
+        add(10, ["python3", "-m", "station.ci_sync"], self.repo)
+        add(11, ["/usr/bin/git", "fetch"], other)
+        self.assertFalse(ci_sync._git_running(self.repo, str(proc)))
+        add(12, ["git", "status"], self.repo)
+        self.assertTrue(ci_sync._git_running(self.repo, str(proc)))
+        shutil.rmtree(proc / "12")
+        add(13, ["/usr/lib/git-core/git", "-C", str(self.repo), "checkout", "x"], other)
+        self.assertTrue(ci_sync._git_running(self.repo, str(proc)))
+        self.assertTrue(ci_sync._git_running(self.repo, str(proc / "missing")))
 
     # ── the command line ──────────────────────────────────────────────────────
 
@@ -283,8 +433,10 @@ class CiSyncTest(unittest.TestCase):
                                   cwd=self.repo, env=self.env, capture_output=True,
                                   text=True, timeout=60)
 
-        r = run("--lock-wait", "-1")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        for bad in ("-1", "inf", "nan"):
+            r = run("--lock-wait", bad)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("finite number", r.stderr)
         stop = self.hold_lock()
         r = run("--lock-wait", "1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)

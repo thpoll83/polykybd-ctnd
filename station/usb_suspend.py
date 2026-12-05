@@ -195,8 +195,11 @@ class UsbSuspend:
         device awake, and the test would measure nothing."""
         self._saved = (_read(os.path.join(self._power, "control")),
                        _read(os.path.join(self._power, "autosuspend_delay_ms")))
-        # Record each interface only once its unbind succeeded: resume() rebinds
-        # exactly these, and a bind of one still bound fails with EBUSY.
+        # Record each interface before its unbind is tried: resume() rebinds
+        # these. An unbind that fails (for example at its time limit) can still
+        # have happened. resume() reads the driver first and binds only an
+        # interface that has none, so a recorded interface that stayed bound
+        # is left alone (a bind of a bound interface fails with EBUSY).
         self._unbound = []
         for intf, drv in interface_drivers(self.device, self._root).items():
             if drv not in UNBINDABLE:
@@ -205,6 +208,7 @@ class UsbSuspend:
             # partner too, so read the driver again before each unbind.
             if self._driver_of(intf) != drv:
                 continue
+            self._unbound.append((intf, drv))
             if drv == USBHID:
                 self._ctl("unbind", intf)
             else:
@@ -214,8 +218,11 @@ class UsbSuspend:
                     # A wrapper installed before cdc_acm and snd-usb-audio were
                     # added refuses them. The driver stays bound, the device stays
                     # awake, and suspend() raises HeldAwake (a SKIP, not a FAIL).
+                    # After a refusal at the time limit the driver can be gone:
+                    # then the interface stays recorded.
+                    if self._driver_of(intf) == drv:
+                        self._unbound.pop()
                     continue
-            self._unbound.append((intf, drv))
         self._ctl("delay", self.device, "0")
         self._ctl("control", self.device, "auto")
         start = self._clock()

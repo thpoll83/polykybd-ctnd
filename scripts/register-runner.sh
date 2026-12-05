@@ -318,7 +318,16 @@ RUNNER_UNIT="$(find_runner_unit)"
 if $NO_REINSTALL; then
     if [[ -n "$RUNNER_UNIT" ]]; then
         echo "Stopping $RUNNER_UNIT …"
-        runner_ctl stop "$RUNNER_UNIT" 2>/dev/null || true
+        stop_rc=0
+        runner_ctl stop "$RUNNER_UNIT" 2>/dev/null || stop_rc=$?
+        # Other errors are ignored as before (the unit can be stopped already).
+        # 124 is the time limit of the wrapper: the stop can still be running,
+        # so the credentials are not removed under a runner that may be alive.
+        if [[ $stop_rc -eq 124 ]] || timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl is-active --quiet "$RUNNER_UNIT"; then
+            echo "Error: $RUNNER_UNIT did not stop (exit $stop_rc). The registration is unchanged." >&2
+            echo "Check 'systemctl status $RUNNER_UNIT' and run this again." >&2
+            exit 1
+        fi
     else
         echo "Error: no installed actions.runner unit found." >&2
         echo "Run once over SSH without --no-reinstall to install the service first." >&2

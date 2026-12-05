@@ -7,7 +7,9 @@ reached when the call hangs. The shell scripts cannot import this module:
 ``scripts/self-update.sh`` and ``scripts/register-runner.sh`` repeat the values
 they use, and ``tests/timeouts_test.py`` compares the copies.
 """
+import logging
 import subprocess
+import time
 
 # ── git ───────────────────────────────────────────────────────────────────────
 # rev-parse, rev-list, log, diff: local, normally under 0.1 s. A busy SD card
@@ -77,32 +79,91 @@ LOCK_POLL_S = 2
 CODE_WATCH_INTERVAL_S = 30
 
 
-def run_bounded(argv, timeout, check=False, **kwargs):
-    """``subprocess.run(argv, timeout=timeout)`` for a ``sudo`` command: it
-    also returns when the child cannot be killed.
+# After a time limit: how long a command gets to end after SIGTERM before
+# SIGKILL. sudo passes SIGTERM on to the command it started; SIGKILL would end
+# only sudo.
+TERMINATE_GRACE_S = 5
+# The reader thread of a script the UI started: time for its last lines.
+STREAM_DRAIN_TIMEOUT_S = 5
+# Pause between two checks for a command, or a systemd job, that is still
+# there after its time limit.
+LINGER_POLL_S = 5
 
-    ``subprocess.run`` kills the child on a timeout and then waits for it. A
-    child started through ``sudo`` runs as root, so the kill can be refused
-    with PermissionError, and then that wait does not end. Here the child is
-    left running in that case. Raises subprocess.TimeoutExpired on a timeout
-    and, with ``check``, subprocess.CalledProcessError on a non-zero exit,
-    like ``subprocess.run``."""
+_log = logging.getLogger("polykybd-ctnd")
+
+
+def _default_log(msg: str) -> None:
+    """To the journal (logging) and to the job log (stdout)."""
+    _log.error(msg)
+    print(msg, flush=True)
+
+
+def _stop(proc) -> bool:
+    """Ask a command that reached its time limit to end: SIGTERM, then
+    SIGKILL. True when it has ended."""
+    for send in (proc.terminate, proc.kill):
+        try:
+            send()
+        except OSError:
+            pass   # PermissionError: a root process; or it has ended already
+        try:
+            proc.wait(timeout=TERMINATE_GRACE_S)
+            return True
+        except subprocess.TimeoutExpired:
+            continue
+    return proc.poll() is not None
+
+
+def run_bounded(argv, timeout, check=False, log=None, **kwargs):
+    """``subprocess.run(argv, timeout=timeout)`` for a ``sudo`` command.
+
+    The rule: a time limit never lets the caller continue while the command
+    may still run. The callers hold the rig lock, and a root ``picotool load``
+    that still writes while the next run starts is worse than a run that
+    waits. So after the limit the command gets SIGTERM, then SIGKILL. A child
+    of ``sudo`` runs as root and this user's signal can be refused; then this
+    function logs one line with the command and its pid and waits until the
+    command has really ended. Only then it raises subprocess.TimeoutExpired.
+    The limit therefore turns a silent hang into a logged one, and the
+    operation counts as failed when the command is gone.
+
+    With ``check``, a non-zero exit raises subprocess.CalledProcessError, like
+    ``subprocess.run``. A command that runs into the limit counts as failed
+    also when it ends with exit 0 afterwards."""
+    log = log or _default_log
+    # Audit: every caller passes a literal argv list with no shell. The
+    # variable parts are module constants, config.yaml values of the rig owner
+    # (hub location, port number), a firmware path that _selected_firmware()
+    # confined to FIRMWARE_DIR, and bus/address integers parsed from lsusb.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
     proc = subprocess.Popen(argv, **kwargs)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-            proc.communicate(timeout=2)
-        except (OSError, subprocess.TimeoutExpired):
-            pass   # not ours to kill, or it ignores the kill: leave it
+        if not _stop(proc):
+            log(f"[rig] '{' '.join(map(str, argv))}' (pid {proc.pid}) reached its time limit "
+                f"of {timeout:g} s and could not be stopped. The rig stays locked until it "
+                f"has ended. To end it by hand: sudo kill {proc.pid}")
+            while proc.poll() is None:
+                time.sleep(LINGER_POLL_S)
+            log(f"[rig] pid {proc.pid} has ended")
+        _close_pipes(proc)
         raise
     except BaseException:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _stop(proc)
+        _close_pipes(proc)
         raise
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, argv, output=out, stderr=err)
+    # Audit: CompletedProcess is a result object. It starts no process.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _close_pipes(proc) -> None:
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        try:
+            if pipe is not None:
+                pipe.close()
+        except OSError:
+            pass

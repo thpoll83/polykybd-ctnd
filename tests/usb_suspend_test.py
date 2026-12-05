@@ -296,6 +296,40 @@ class UsbSuspendTest(unittest.TestCase):
         self.assertEqual(len(bound_interfaces(fs.DEV, root=self.root)), 3)
         self.assertEqual((fs.control(), fs.delay()), ("on", "2000"))
 
+    def test_an_unbind_that_fails_after_it_happened_is_bound_again(self):
+        """The wrapper reached its time limit: sudo_ctl raises, but the unbind
+        was done. resume() must bind the interface again."""
+        fs = FakeSysfs(self.root)
+        sleep, clock = self._clock()
+        real = fs.ctl
+
+        def ctl(op, target, value=None):
+            real(op, target, value)
+            if op == "unbind":
+                raise RuntimeError(f"polykybd-usb-suspend unbind {target} gave no answer "
+                                   "within 15 s")
+
+        before = fs.bound()
+        s = UsbSuspend(fs.DEV, root=self.root, ctl=ctl, sleep=sleep, clock=clock)
+        with self.assertRaises(RuntimeError):
+            s.suspend()
+        self.assertNotEqual(fs.bound(), before)
+        s._ctl = real
+        s.resume()
+        self.assertEqual(fs.bound(), before)
+
+    def test_an_unbind_that_failed_and_did_not_happen_gets_no_bind(self):
+        fs = FakeSysfs(self.root)
+        sleep, clock = self._clock()
+        fs.fail_unbind = sorted(fs.bound())[0]
+        before = fs.bound()
+        s = UsbSuspend(fs.DEV, root=self.root, ctl=fs.ctl, sleep=sleep, clock=clock)
+        with self.assertRaises(RuntimeError):
+            s.suspend()
+        s.resume()
+        self.assertEqual(fs.bound(), before)
+        self.assertNotIn("bind", [w[0] for w in fs.writes])
+
     def test_resume_twice_writes_nothing_the_second_time(self):
         fs = FakeSysfs(self.root)
         sleep, clock = self._clock()
