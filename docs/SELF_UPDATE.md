@@ -16,6 +16,22 @@ and relative links were adjusted to suit a standalone file.
   bash parses the entire file before running — a pull that rewrites the script
   mid-run can't desync the interpreter. `--check` reports behind/ahead without
   applying (exit 10 = behind); `--no-restart` pulls without bouncing the service.
+- **A CI job also defers the update.** A HIL or perf job is a separate process
+  that `GET /status` does not report. It holds the rig lock (`var/rig.lock`, an
+  `fcntl.flock` taken in `station/rig_lock.py`) for the whole run. The script
+  asks for the same lock with `flock -n`. When the lock is held it skips this
+  tick. When it gets the lock it keeps it until it exits, so a CI job that
+  starts during the apply waits until the script has ended. With
+  `--no-restart` (the UI's fallback path) the script ends, and releases the
+  lock, before the UI restarts the service.
+  When `flock` is not installed, or the lock file cannot be opened, the script
+  logs a `WARNING` line and continues without the lock.
+- **Known gaps.**
+  - The CI force-sync in the firmware workflow (`git checkout -q -f -B main
+    origin/main`) changes the checkout without taking the rig lock. It can run
+    while this script applies an update.
+  - After a CI force-sync the checkout is up to date, so this script does
+    nothing. The UI service keeps running the old code until its next restart.
 - **`polykybd-update.service`** (oneshot) runs the script in its **own cgroup**,
   so the `restart polykybd-ctnd` it issues at the end does not kill the updater.
   **`polykybd-update.timer`** fires it `OnBootSec=2min` then every 5 min.

@@ -14,6 +14,9 @@
 #    is mid flash/test via GET /status. If busy, it logs and exits 0 WITHOUT
 #    pulling — so the apply stays atomic (pull + restart together) and simply
 #    retries on the next timer tick once the rig is idle. Never aborts a HIL run.
+#    A CI job is a separate process that /status does not report, so the script
+#    also defers while the rig lock (var/rig.lock, station/rig_lock.py) is held,
+#    and holds that lock itself while it applies.
 #  - config.yaml is gitignored, so the fast-forward never clobbers local config.
 #  - The whole body is wrapped in a `{ ... }` group with an explicit exit so bash
 #    parses the entire file before executing: a fast-forward that rewrites *this*
@@ -73,6 +76,52 @@ fi
 LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse FETCH_HEAD)
 
+# The rig lock of station/rig_lock.py (fcntl.flock, so flock(1) sees it). A CI
+# job (`python -m station.test_runner`, `station.perf_runner`) holds it for the
+# whole run. The CI job is a separate process, so /status does not report it.
+# station/rig_lock.py builds the path from the physical location of the
+# checkout (Path.resolve()), so use the physical path here too, not the
+# logical $REPO_DIR, which can contain a symlink.
+REPO_PHYS=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+LOCK_FILE="$REPO_PHYS/var/rig.lock"
+
+# Exit 0 when the rig is in use. On return the script holds the rig lock on
+# fd 9 until it exits, so a CI job that starts now waits until this script has
+# ended (with --no-restart that is before the caller restarts the service).
+defer_if_busy() {
+    local status state rc
+    status=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/status" 2>/dev/null || true)
+    # crude JSON scrape — avoids a python dependency on this hot path. `|| true`:
+    # with no answer from the UI grep matches nothing, and under `pipefail` plus
+    # `set -e` that would end the script here with exit 1.
+    state=$(printf '%s' "$status" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/') || true
+    if [[ -n "$state" && "$state" != "idle" && "$state" != "error" ]]; then
+        log "station busy (status='$state') — deferring update until idle (will retry next cycle)"
+        exit 0
+    fi
+    # The three failures below do not defer: the script continues without the
+    # rig lock and says so. Deferring would stop every update on a rig where
+    # the lock can never be taken.
+    if ! command -v flock >/dev/null 2>&1; then
+        log "WARNING: flock is not installed — the rig lock is NOT checked; continuing without it"
+        return 0
+    fi
+    # Append mode creates the file and keeps the holder text the station wrote.
+    if ! mkdir -p "$REPO_PHYS/var" 2>/dev/null || ! { exec 9>>"$LOCK_FILE"; } 2>/dev/null; then
+        log "WARNING: cannot open $LOCK_FILE — the rig lock is NOT checked; continuing without it"
+        return 0
+    fi
+    rc=0
+    flock -n -E 9 9 || rc=$?
+    if [[ $rc -eq 9 ]]; then
+        log "rig lock held ($(head -c 120 "$LOCK_FILE" 2>/dev/null | head -1)) — deferring until it is free (will retry next cycle)"
+        exit 0
+    elif [[ $rc -ne 0 ]]; then
+        log "WARNING: flock on $LOCK_FILE failed (exit $rc) — the rig lock is NOT held; continuing without it"
+    fi
+    return 0
+}
+
 if [[ "$LOCAL" == "$REMOTE" ]]; then
     log "up to date with origin/$BRANCH ($(git rev-parse --short HEAD))"
     exit 0
@@ -93,13 +142,7 @@ if $CHECK_ONLY; then
 fi
 
 # ── Defer until idle: don't reboot the rig mid flash/test ─────────────────────
-status=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/status" 2>/dev/null || true)
-# crude JSON scrape — avoids a python dependency on this hot path
-state=$(printf '%s' "$status" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-if [[ -n "$state" && "$state" != "idle" && "$state" != "error" ]]; then
-    log "station busy (status='$state') — deferring update until idle (will retry next cycle)"
-    exit 0
-fi
+defer_if_busy
 
 # ── Apply ─────────────────────────────────────────────────────────────────────
 REQ_BEFORE=$(git rev-parse "HEAD:requirements.txt" 2>/dev/null || echo none)
