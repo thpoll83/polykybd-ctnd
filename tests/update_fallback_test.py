@@ -255,7 +255,12 @@ class RestartStationTest(unittest.TestCase):
         for handler in (app.on_usb_power, app.on_bootsel, app.on_reset_board,
                         app.on_set_handedness):
             with self.subTest(handler=handler.__name__):
-                self.assertIn("_start_manual_action(_do)", inspect.getsource(handler))
+                self.assertIn("_submit_control(", inspect.getsource(handler))
+        # _submit_control() runs the control, now or from the queue, as a
+        # counted manual action.
+        src = inspect.getsource(app._submit_control) + inspect.getsource(app._drain_control_queue)
+        self.assertIn("_start_manual_action(body)", src)
+        self.assertIn("_start_manual_action(_work)", src)
 
     def test_dependencies_are_checked_again_with_the_rig_lock(self):
         """A CI sync checked out another commit and its pip failed, between

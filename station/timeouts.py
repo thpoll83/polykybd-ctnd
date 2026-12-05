@@ -70,7 +70,8 @@ UPDATE_LOCAL_CALLS = 16
 # The calls in self-update.sh that have GIT_CHECKOUT_TIMEOUT_S: the
 # fast-forward, and the reset after a fast-forward that was cut off.
 UPDATE_CHECKOUT_CALLS = 2
-# `curl --max-time` of the /status request in self-update.sh.
+# `curl --max-time` of the /status request in self-update.sh. The second
+# request, directly before the restart, is not on the --no-restart path.
 UPDATE_STATUS_REQUEST_S = 3
 # The pauses of self-update.sh between two fetch attempts: 2 s after the
 # first, 4 s after the second, and so on (2 + 4 + 6 = 12 s for 4 attempts).
@@ -317,8 +318,20 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
 
     With ``check``, a non-zero exit raises subprocess.CalledProcessError, like
     ``subprocess.run``. A command that runs into the limit counts as failed
-    also when it ends with exit 0 afterwards."""
-    log = log or _default_log
+    also when it ends with exit 0 afterwards.
+
+    ``log`` cannot end the wait either. An exception that it raises (the
+    station UI's log raises one when the user stopped the run) is kept and
+    raised when the command has ended."""
+    raised = []
+    user_log = log or _default_log
+
+    def log(msg):
+        try:
+            user_log(msg)
+        except BaseException as exc:    # noqa: B902 - kept, raised after the command
+            raised.append(exc)
+
     sudo = _is_sudo(argv)
     if sudo:
         kwargs.setdefault("start_new_session", True)
@@ -353,6 +366,8 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
             except subprocess.TimeoutExpired:
                 _end_sudo(proc, argv, f"reached its time limit of {timeout:g} s", log, held)
                 _close_pipes(proc)
+                if raised:
+                    raise raised[0]
                 if not held.count:
                     raise
             except BaseException:
@@ -362,6 +377,8 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
                 _end_sudo(proc, argv, "was interrupted", log, held)
                 _close_pipes(proc)
                 raise
+        if raised:
+            raise raised[0]
         if held.count:
             raise KeyboardInterrupt
     if check and proc.returncode:

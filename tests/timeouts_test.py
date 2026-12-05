@@ -119,8 +119,13 @@ class ShellCopiesTest(unittest.TestCase):
         self.assertEqual(body.count('timeout "$GIT_CHECKOUT_TIMEOUT_S"'), t.UPDATE_CHECKOUT_CALLS)
         self.assertEqual(body.count('timeout "$GIT_FETCH_TIMEOUT_S"'), 1)
         self.assertEqual(body.count('timeout "$PIP_INSTALL_TIMEOUT_S"'), 1)
+        # Two requests; the second, before the restart, is not on the
+        # --no-restart path that this limit is for.
         self.assertEqual(re.findall(r"curl .*--max-time (\d+)", body),
-                         [str(t.UPDATE_STATUS_REQUEST_S)])
+                         [str(t.UPDATE_STATUS_REQUEST_S)] * 2)
+        restart = body.index("if $NO_RESTART; then")
+        self.assertEqual(body[restart:].count("manual_control_at_work"), 1)
+        self.assertNotIn("curl", body[restart:])
         # The pause after attempt n is 2 n seconds, and none after the last.
         self.assertIn("(( attempt < UPDATE_FETCH_ATTEMPTS )) && sleep $(( attempt * 2 ))", body)
         self.assertEqual(t.UPDATE_FETCH_PAUSES_S, 12)
@@ -172,16 +177,19 @@ class RunBoundedTest(unittest.TestCase):
     # it, and exits when the command has exited. Writes a file when it ends in
     # the normal way, which a SIGKILL would prevent.
     FAKE_SUDO = """#!/usr/bin/env bash
+# The trap first: a SIGTERM that comes before it would end this script.
+trap 'kill -TERM "$child" 2>/dev/null' TERM
 "$@" &
 child=$!
-trap 'kill -TERM "$child" 2>/dev/null' TERM
 while kill -0 "$child" 2>/dev/null; do wait "$child"; done
 echo ended > "$FAKE_SUDO_DONE"
 """
     # The root command: ignores SIGTERM, records it, runs 3 s in all.
     STUBBORN = ("import signal, sys, time\n"
-                "open(sys.argv[1] + '.pid', 'w').write(str(__import__('os').getpid()))\n"
                 "signal.signal(signal.SIGTERM, lambda *a: open(sys.argv[1] + '.term', 'w').close())\n"
+                # The pid file after the handler: it says that the command is ready.
+                "open(sys.argv[1] + '.tmp', 'w').write(str(__import__('os').getpid()))\n"
+                "__import__('os').replace(sys.argv[1] + '.tmp', sys.argv[1] + '.pid')\n"
                 "end = time.time() + 3\n"
                 "while time.time() < end: time.sleep(0.05)\n"
                 "open(sys.argv[1] + '.end', 'w').write(str(time.time()))\n")
@@ -323,12 +331,28 @@ echo ended > "$FAKE_SUDO_DONE"
             base = tmp / "cmd"
             logs = []
 
-            def interrupts():
-                end = time.time() + 10
-                while not Path(str(base) + ".pid").exists() and time.time() < end:
+            READY_S = 10       # local to this test: time for a file to appear
+            problems = []
+
+            def wait_for(path, what):
+                end = time.time() + READY_S
+                while not path.exists():
+                    if time.time() >= end:
+                        problems.append(f"{what} did not appear within {READY_S} s")
+                        return False
                     time.sleep(0.02)
-                time.sleep(0.2)
+                return True
+
+            def interrupts():
+                # The wrapper sets its trap before it starts the command, and
+                # the command writes its pid file after it set its handler.
+                if not wait_for(Path(str(base) + ".pid"), "the command's pid file"):
+                    return
                 os.kill(os.getpid(), signal.SIGINT)
+                # The first one was handled when the command got SIGTERM. Only
+                # then the second: two signals at once can be delivered as one.
+                if not wait_for(Path(str(base) + ".term"), "the SIGTERM at the command"):
+                    return
                 os.kill(os.getpid(), signal.SIGINT)
 
             before = signal.getsignal(signal.SIGINT)
@@ -341,18 +365,18 @@ echo ended > "$FAKE_SUDO_DONE"
                         60, log=logs.append)
                 returned = time.time()
                 sender.join()
+            self.assertEqual(problems, [])
             self.assertIs(signal.getsignal(signal.SIGINT), before)
             self.assertTrue(Path(str(base) + ".term").exists())       # SIGTERM was passed on
             ended = float(Path(str(base) + ".end").read_text())
             self.assertGreaterEqual(returned, ended)                  # waited for the end
             self.assertEqual((tmp / "sudo.done").read_text().strip(), "ended")   # no SIGKILL
             cmd_pid = Path(str(base) + ".pid").read_text()
-            self.assertGreaterEqual(len(logs), 1)
+            self.assertEqual(len(logs), 2)
             self.assertIn("interrupt: SIGTERM sent to sudo pid", logs[0])
             self.assertIn(f"sudo kill {cmd_pid}", logs[0])
             self.assertIn("The rig stays locked", logs[0])
-            for line in logs[1:]:
-                self.assertIn("interrupt ignored:", line)
+            self.assertIn("interrupt ignored:", logs[1])       # the second delivery
 
     def test_an_interrupted_command_that_reaches_its_limit_gets_the_stuck_line(self):
         """After the Ctrl-C the command ignores SIGTERM up to its time limit.

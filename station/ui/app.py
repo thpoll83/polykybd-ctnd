@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+import collections
 import json
 import logging
 import os
@@ -82,6 +83,60 @@ _run_state      = {"left": False, "right": False}   # False = released (HIGH)
 
 def emit_log(msg: str) -> None:
     socketio.emit("log", {"msg": msg})
+    _stop_point()
+
+
+# ── Stop run ──────────────────────────────────────────────────────────────────
+# The actions that _run_exclusive() starts (Flash, Run Tests, Measure Perf,
+# Measure phase) run in this process, on one worker thread each. "Stop run"
+# sets a flag. The worker thread sees it at its next log line (_stop_point(),
+# called by emit_log) and gets _RunStopped there. The action's own ``finally``
+# blocks then run (GPIO cleanup, HID close), and the worker of _run_exclusive()
+# releases the locks.
+#
+# So an action stops at a log line, not in the middle of a call. A command
+# that runs at that moment is waited for: a firmware load through sudo ends by
+# itself or at its time limit (station/timeouts.py), and run_bounded() keeps
+# an exception of the log until the command has ended.
+
+class _RunStopped(BaseException):
+    """The user stopped the run. Not an Exception: the ``except Exception``
+    clauses of the runners (one failed test, one failed step) must not take
+    it for a failure and go on."""
+
+
+# what: the name of the action that runs, or None. thread: its worker thread.
+# stop: the user asked for a stop. delivered: the worker got _RunStopped (it is
+# raised once, so the cleanup that follows can log).
+# cleanup: the action's work has ended and its cleanup runs (_stop_disarm()).
+_run_ctl = {"what": None, "thread": None, "stop": False, "delivered": False,
+            "cleanup": False}
+_run_ctl_lock = threading.Lock()
+
+
+def _stop_point() -> None:
+    """Raise _RunStopped in the worker thread of the action when a stop was
+    requested. Other threads (the firmware console reader, socket handlers)
+    log through emit_log too and are not touched."""
+    if not _run_ctl["stop"] or _run_ctl["delivered"]:
+        return
+    if _run_ctl["thread"] != threading.get_ident():
+        return
+    with _run_ctl_lock:
+        if not _run_ctl["stop"] or _run_ctl["delivered"]:
+            return
+        _run_ctl["delivered"] = True
+    raise _RunStopped()
+
+
+def _stop_disarm() -> None:
+    """Called by an action when its work has ended and only its cleanup is
+    left: a stop that comes now must not cut the cleanup."""
+    with _run_ctl_lock:
+        if _run_ctl["thread"] == threading.get_ident() and not _run_ctl["delivered"]:
+            _run_ctl["stop"] = False
+            _run_ctl["thread"] = None
+            _run_ctl["cleanup"] = True
 
 
 def set_status(s: str) -> None:
@@ -711,9 +766,11 @@ def status():
     other than 'idle'/'error' means busy). ``manual_action`` is true while a
     manual control (USB power, BOOTSEL, reset, handedness) works on the
     hardware: these set no status and take no lock, and the updater defers
-    for them too."""
+    for them too. It is also true while a click on such a control waits in
+    the queue (``queued_controls``, in the order they will run)."""
     return jsonify({"status": _status["value"],
-                    "manual_action": bool(_manual_action_running())})
+                    "manual_action": bool(_manual_action_running()),
+                    "queued_controls": _queued_controls()})
 
 
 CI_FINISHED_SHOWN = 5   # finished runs kept in the Runner tab to look back at
@@ -1403,7 +1460,149 @@ def _start_manual_action(body) -> None:
 
 def _manual_action_running() -> str:
     with _manual_actions_lock:
-        return "a manual control action is running" if _manual_actions["count"] else ""
+        if _manual_actions["count"]:
+            return "a manual control action is running"
+    with _control_queue_lock:
+        if _control_queue or _control_queue_state["draining"]:
+            return "a manual control waits in the queue"
+    return ""
+
+
+# ── Manual controls during a run: the queue ───────────────────────────────────
+# A click on USB power, BOOTSEL, reset or handedness while a run uses the rig
+# is not executed at once (it would change the hardware under the run) and not
+# refused: it is stored and executed when the rig is free again. "A run uses
+# the rig" means that this process holds _RIG_LOCK (an action started through
+# _run_exclusive(), or a restart), or that another process holds var/rig.lock
+# (a CI job, the CI sync, the updater).
+#
+# One entry per control (key), so no size limit is needed: a second click on
+# the same control replaces the entry and keeps its place. The entries run in
+# the order of their first click. The queue is in memory only: a click that
+# still waits when the process ends is lost (logged in _on_sigterm).
+_control_queue: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
+_control_queue_lock = threading.Lock()
+_control_queue_state = {"draining": False}
+
+
+def _queued_controls() -> list[str]:
+    with _control_queue_lock:
+        return [label for label, _body in _control_queue.values()]
+
+
+def _rig_used_by_a_run() -> str:
+    """Who uses the rig, or "" when a manual control can run now.
+
+    The rig lock is tried without waiting and released at once. That try is
+    made with _RIG_LOCK held: two descriptors of one process conflict in
+    flock(), so without it the try could make an action of this UI, started
+    at the same moment, see a foreign holder. When the lock file cannot be
+    opened, nothing is known and the control runs, as it did before."""
+    if not _RIG_LOCK.acquire(blocking=False):
+        return "an action of this UI"
+    try:
+        try:
+            fd = rig_lock.try_acquire()
+        except OSError:
+            return ""
+        if fd is None:
+            return rig_lock.holder() or "another process"
+        rig_lock.release(fd)
+        return ""
+    finally:
+        _RIG_LOCK.release()
+
+
+def _emit_control_queue() -> None:
+    socketio.emit("control_queue", {"queued": _queued_controls()})
+
+
+def _submit_control(key: str, label: str, body) -> str:
+    """Run a manual control now, or queue it while a run uses the rig.
+    Returns "started", "queued" or "replaced"."""
+    with _control_queue_lock:
+        waiting = bool(_control_queue) or _control_queue_state["draining"]
+        if key in _control_queue:
+            _control_queue[key] = (label, body)        # same place, last request
+            result = "replaced"
+        else:
+            who = "" if waiting else _rig_used_by_a_run()
+            if not waiting and not who:
+                result = "started"
+            else:
+                _control_queue[key] = (label, body)
+                result = "queued"
+    if result == "started":
+        _start_manual_action(body)
+        return result
+    if result == "replaced":
+        emit_log(f"[ui] queued: {label} replaces the earlier click on this control.")
+    else:
+        emit_log(f"[ui] queued: {label} runs after the current run"
+                 + (f" (the rig is used by {who})." if who else " (after the controls queued before it)."))
+    _emit_control_queue()
+    # Other entries were waiting and the rig can be free already.
+    _drain_control_queue()
+    return result
+
+
+def _drain_control_queue() -> bool:
+    """Run the queued controls, in order, when no run uses the rig. Called at
+    the end of an action of this UI and by _control_queue_loop() (for a
+    foreign holder of the rig lock). True when a worker was started."""
+    with _control_queue_lock:
+        if _control_queue_state["draining"] or not _control_queue:
+            return False
+        if _rig_used_by_a_run():
+            return False
+        _control_queue_state["draining"] = True
+
+    def _work():
+        try:
+            while True:
+                # A run can have started after the last control.
+                if _rig_used_by_a_run():
+                    break
+                with _control_queue_lock:
+                    if not _control_queue:
+                        break
+                    _key, (label, body) = _control_queue.popitem(last=False)
+                emit_log(f"[ui] running the queued control: {label}")
+                try:
+                    body()
+                except Exception as exc:
+                    emit_log(f"[ui] the queued control {label} failed: {exc}")
+        finally:
+            with _control_queue_lock:
+                _control_queue_state["draining"] = False
+            try:
+                _emit_control_queue()
+            except Exception:
+                _log.debug("control_queue emit failed", exc_info=True)
+
+    try:
+        _start_manual_action(_work)
+    except BaseException:
+        with _control_queue_lock:
+            _control_queue_state["draining"] = False
+        raise
+    return True
+
+
+def _control_queue_loop():
+    """The check for a foreign holder: nothing in this process says when a CI
+    job has released the rig lock. The same interval as the code watch."""
+    while True:
+        time.sleep(T.CODE_WATCH_INTERVAL_S)
+        try:
+            _drain_control_queue()
+        except Exception:
+            _log.warning("control queue check failed", exc_info=True)
+
+
+def _start_control_queue_loop() -> None:
+    """Called once when the app is started as a program, not on import."""
+    threading.Thread(target=_control_queue_loop, daemon=True).start()
 
 
 def _checkout_incomplete() -> str:
@@ -1814,14 +2013,80 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
     set_status(busy_status)
 
     def _wrapped():
+        with _run_ctl_lock:
+            _run_ctl.update(what=what, thread=threading.get_ident(),
+                            stop=False, delivered=False, cleanup=False)
+        stopped = False
         try:
             body()
+        except _RunStopped:
+            stopped = True
         finally:
+            with _run_ctl_lock:
+                _run_ctl.update(what=None, thread=None, stop=False, delivered=False,
+                                cleanup=False)
+            if stopped:
+                try:
+                    emit_log(f"[ui] {what}: stopped by the user. {_after_stop_note(what)}")
+                    set_status("idle")
+                except Exception:
+                    _log.warning("could not report the stop", exc_info=True)
             rig_lock.release(rig_fd)
             _RIG_LOCK.release()
+            # The controls that were clicked during this action.
+            try:
+                _drain_control_queue()
+            except Exception:
+                _log.warning("control queue check failed", exc_info=True)
 
     threading.Thread(target=_wrapped, daemon=True).start()
     return True
+
+
+def _after_stop_note(what: str) -> str:
+    """What the user must know about the hardware after a stopped action."""
+    if what.startswith("flash-"):
+        return ("The half can be in BOOTSEL mode or without complete firmware: "
+                "flash it again before the next run.")
+    if what in ("run_tests", "run_perf"):
+        return ("The run stopped inside a step, so the keyboard can be in the state of "
+                "that step (BOOTSEL mode, a half without firmware, a test setting): "
+                "flash both halves, or reset them, before the next run.")
+    return "The keyboard can be in the state of the step that was cut: reset both halves."
+
+
+@socketio.on("stop_run")
+def on_stop_run(_data=None) -> str:
+    """The "Stop run" button. Stops an action that this UI started. Returns
+    what it did: "stopping", "already", "foreign" or "nothing"."""
+    with _run_ctl_lock:
+        what = _run_ctl["what"]
+        already = _run_ctl["stop"]
+        if what and _run_ctl.get("cleanup"):
+            what = None
+            finishing = True
+        else:
+            finishing = False
+        if what and not already:
+            _run_ctl["stop"] = True
+    if finishing:
+        emit_log("[ui] stop: the action has ended and releases the hardware; nothing to stop.")
+        return "nothing"
+    if what and already:
+        emit_log(f"[ui] stop: already requested for {what}; it stops at its next step.")
+        return "already"
+    if what:
+        emit_log(f"[ui] stop requested: {what} stops at its next log line. A command that "
+                 "runs now is waited for (a firmware load ends by itself or at its time "
+                 f"limit of {T.PICOTOOL_LOAD_TIMEOUT_S} s); the rig stays locked until then.")
+        return "stopping"
+    who = _rig_used_by_a_run()
+    if who:
+        emit_log(f"[ui] stop: no action of this UI runs. The rig is used by {who}, which "
+                 "the UI cannot stop. For a CI job: cancel the run on GitHub.")
+        return "foreign"
+    emit_log("[ui] stop: nothing runs.")
+    return "nothing"
 
 
 @socketio.on("flash")
@@ -1847,6 +2112,7 @@ def on_flash(data):
         else:
             set_status("idle")
         finally:
+            _stop_disarm()
             fc.cleanup()
 
     _run_exclusive(f"flash-{side}", f"flashing-{side}", _do)
@@ -1871,7 +2137,7 @@ def on_usb_power(data):
         finally:
             fc.cleanup()
 
-    _start_manual_action(_do)
+    _submit_control(f"usb_power:{side}", f"USB power {side} {'on' if on else 'off'}", _do)
 
 
 @socketio.on("bootsel")
@@ -1893,7 +2159,8 @@ def on_bootsel(data):
         finally:
             fc.cleanup()
 
-    _start_manual_action(_do)
+    _submit_control(f"bootsel:{side}",
+                    f"BOOTSEL {side} {'asserted' if asserted else 'released'}", _do)
 
 
 @socketio.on("reset_board")
@@ -1915,7 +2182,8 @@ def on_reset_board(data):
         finally:
             fc.cleanup()
 
-    _start_manual_action(_do)
+    _submit_control(f"reset_board:{side}",
+                    f"reset {side} {'asserted' if asserted else 'released'}", _do)
 
 
 @socketio.on("set_handedness")
@@ -1934,7 +2202,8 @@ def on_set_handedness(data):
         except Exception as exc:
             emit_log(f"[ui] set-handedness error: {exc}")
 
-    _start_manual_action(_do)
+    _submit_control("set_handedness",
+                    f"handedness: USB half = {'left' if master_is_left else 'right'}", _do)
 
 
 @socketio.on("run_tests")
@@ -1968,6 +2237,7 @@ def on_run_tests(data):
             emit_log(f"[ui] test error: {exc}")
             set_status("error")
         finally:
+            _stop_disarm()
             runner.cleanup()
 
     # Busy status marks the whole flash+test run — the self-update timer reads
@@ -2157,6 +2427,7 @@ def on_run_perf(data):
             emit_log(f"[ui] perf error: {exc}")
             set_status("error")
         finally:
+            _stop_disarm()
             runner.cleanup()
 
     # Same busy marker as a test run, so the self-update timer defers a
@@ -2165,6 +2436,14 @@ def on_run_perf(data):
 
 
 def _on_sigterm(signum, frame):
+    try:
+        # The queue is in memory only. No lock here: this is a signal handler.
+        lost = [label for label, _body in list(_control_queue.values())]
+        if lost:
+            _log.warning("the station stops; queued controls that did not run: %s",
+                         ", ".join(lost))
+    except Exception:
+        pass
     try:
         from station.flash import FlashController
         fc = FlashController()
@@ -2185,4 +2464,5 @@ signal.signal(signal.SIGTERM, _on_sigterm)
 
 if __name__ == "__main__":
     _start_code_watch()
+    _start_control_queue_loop()
     socketio.run(app, host=UI_HOST, port=UI_PORT, allow_unsafe_werkzeug=True)

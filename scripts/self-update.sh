@@ -294,19 +294,47 @@ RIG_LOCK_HELD=false
 retry_pending_install() {
     requirements_differ || return 0
     $CHECK_ONLY && return 0
-    log "requirements.txt is not the one that was last installed — installing"
     defer_if_busy
     defer_if_checkout_broken
+    # Again, now with the rig lock: a CI sync or another run of this script
+    # can have installed them while this run waited for the answers above.
+    if ! requirements_differ; then
+        log "the dependencies were installed in the meantime — nothing to do"
+        return 0
+    fi
+    log "requirements.txt is not the one that was last installed — installing"
     install_or_exit
     PENDING_INSTALLED=true
 }
 PENDING_INSTALLED=false
 
+# An earlier run updated the code or the dependencies and did not restart,
+# because a manual control of the UI was at work (see the restart below). This
+# file keeps that fact for the next run.
+RESTART_PENDING="$REPO_DIR/var/restart-pending"
+
+# True when the restart of an earlier run is still to do. Takes the rig lock.
+restart_is_pending() {
+    $CHECK_ONLY && return 1
+    [[ -e "$RESTART_PENDING" ]] || return 1
+    log "an earlier run did not restart $SERVICE (a manual control was at work) — restarting now"
+    defer_if_busy
+    defer_if_checkout_broken
+    return 0
+}
+
+# True while a manual control of the UI is at work or waits in its queue.
+manual_control_at_work() {
+    local status
+    status=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/status" 2>/dev/null || true)
+    printf '%s' "$status" | grep -q '"manual_action"[[:space:]]*:[[:space:]]*true'
+}
+
 BEHIND=0
 if [[ "$LOCAL" == "$REMOTE" ]]; then
     log "up to date with origin/$BRANCH ($(git_local rev-parse --short HEAD))"
     retry_pending_install
-    $PENDING_INSTALLED || exit 0
+    $PENDING_INSTALLED || restart_is_pending || exit 0
 else
     BEHIND=$(git_local rev-list --count "HEAD..$REMOTE" 2>/dev/null || echo "?")
     if [[ "$BEHIND" == "0" ]]; then
@@ -314,7 +342,7 @@ else
         # diverged from) origin/$BRANCH. Don't fast-forward/restart in that case.
         log "local checkout is at or ahead of origin/$BRANCH; nothing to apply"
         retry_pending_install
-        $PENDING_INSTALLED || exit 0
+        $PENDING_INSTALLED || restart_is_pending || exit 0
     fi
 fi
 
@@ -392,10 +420,21 @@ if $NO_RESTART; then
     exit 0
 fi
 
+# Ask again directly before the restart: the fetch, the fast-forward and pip
+# can take minutes, and a manual control can have started since the first
+# request. The restart is then left to the next run (RESTART_PENDING).
+if manual_control_at_work; then
+    mkdir -p "$REPO_DIR/var" 2>/dev/null && : > "$RESTART_PENDING" 2>/dev/null \
+        || log "cannot write $RESTART_PENDING"
+    log "a manual control of the station UI is at work — not restarting $SERVICE now; the next run restarts it"
+    exit 0
+fi
+
 log "restarting $SERVICE"
 rc=0
 run_bounded "$SERVICE_RESTART_TIMEOUT_S" sudo -n systemctl restart "$SERVICE" 2>/dev/null || rc=$?
 if [[ $rc -eq 0 ]]; then
+    rm -f "$RESTART_PENDING" 2>/dev/null || true
     log "done — $SERVICE restarted on $(git_local rev-parse --short HEAD)"
 elif [[ $rc -eq 124 ]]; then
     log "systemctl restart $SERVICE gave no answer within ${SERVICE_RESTART_TIMEOUT_S} s."

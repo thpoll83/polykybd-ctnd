@@ -71,7 +71,9 @@ and relative links were adjusted to suit a standalone file.
     is removed before pip starts and written only after pip succeeded. A
     failed pip exits 1, and the next sync installs again. `self-update.sh` uses
     the same file: it installs on a tick where the checkout is already up to
-    date, and it does not restart the service after a failed install.
+    date, and it does not restart the service after a failed install. On
+    that tick it reads the record again after it took the rig lock, because
+    another run can have installed in the meantime.
     - When git cannot say which `requirements.txt` the commit has (its time
       limit, another error), that is not read as "the commit has none": the
       sync exits 1, `self-update.sh` exits 1 without a restart, and the UI
@@ -105,7 +107,13 @@ and relative links were adjusted to suit a standalone file.
   - no manual control of the UI (USB power, BOOTSEL, reset, handedness) is at
     work; these take no lock, so the service counts them for this check
     (`GET /status` reports the same as `manual_action`, and `self-update.sh`
-    skips its tick while it is true),
+    skips its tick while it is true). The same holds while a click on such a
+    control waits in the queue
+    ([`HIL_SUITE_NOTES.md`](HIL_SUITE_NOTES.md) → *The rig lock*). The script
+    asks `/status` a second time directly before its restart. When a control
+    is at work then, it does not restart, writes `var/restart-pending`, and
+    the next run restarts (also when the checkout is up to date by then). A
+    control that starts after that second request can still be cut off,
   - it gets the rig lock without waiting,
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.

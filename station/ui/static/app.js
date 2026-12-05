@@ -7,10 +7,14 @@ const statusEl  = document.getElementById('status-text');
 const clockEl   = document.getElementById('clock');
 const actionBtns = [
   'btn-flash-left', 'btn-flash-right', 'btn-run', 'btn-reregister', 'btn-restart',
+  'btn-perf',         'btn-measure-phase',
+].map(id => document.getElementById(id));
+/* The manual controls. During a flash or a test run they stay enabled: the
+   station queues the click and runs it after the run (app.py, _submit_control). */
+const controlBtns = [
   'btn-usb-left',     'btn-bootsel-left',  'btn-reset-left',
   'btn-usb-right',    'btn-bootsel-right', 'btn-reset-right',
   'btn-hand-left',    'btn-hand-right',
-  'btn-perf',         'btn-measure-phase',
 ].map(id => document.getElementById(id));
 
 /* ── Clock ── */
@@ -27,6 +31,11 @@ socket.on('status', ({ value }) => {
   statusEl.textContent = value;
   const busy = value !== 'idle' && value !== 'error';
   actionBtns.forEach(b => b.disabled = busy);
+  /* An action of this UI: Flash (flashing-left, flashing-right), Run Tests and
+     Measure Perf (testing), Measure phase (measuring). */
+  const ownRun = value.startsWith('flashing') || value === 'testing' || value === 'measuring';
+  controlBtns.forEach(b => b.disabled = busy && !ownRun);
+  document.getElementById('btn-stop-run').disabled = !ownRun;
   if (!busy) resultsEnded();
 });
 
@@ -166,6 +175,13 @@ function flashSide(side) {
 /* The Extended toggle adds the slow tier (animation, idle engage + Eden
    screensaver, split-link soak, reboot power cycle) — roughly a minute more, for
    a release or a change big enough to want it. Off by default, like CI. */
+/* Stop the action this UI started. The station stops it at its next step and
+   waits for a command that runs (app.py, on_stop_run). */
+function stopRun() {
+  openLog();
+  socket.emit('stop_run', {});
+}
+
 function runTests() {
   const left  = document.getElementById('left-fw').value;
   const right = document.getElementById('right-fw').value;

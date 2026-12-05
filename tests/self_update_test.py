@@ -728,6 +728,82 @@ exit $rc
         self.assertTrue(ran.exists())
         self.assertEqual(self.restarts(), 1)
 
+    def _status_answers(self, *answers):
+        """A curl that gives one answer per request, and the last one again."""
+        count = Path(self._tmp.name) / "status-requests"
+        lines = "\n".join(f"    {n}) printf '%s' '{a}' ;;" for n, a in enumerate(answers))
+        (self.bin / "curl").write_text(
+            f'#!/usr/bin/env bash\nn=$(cat "{count}" 2>/dev/null || echo 0)\n'
+            f'echo $((n + 1)) > "{count}"\ncase $n in\n{lines}\n'
+            f"    *) printf '%s' '{answers[-1]}' ;;\nesac\n")
+        return count
+
+    BUSY = '{"manual_action":true,"status":"idle"}'
+    FREE = '{"manual_action":false,"status":"idle"}'
+
+    def test_a_control_that_starts_during_the_update_delays_the_restart(self):
+        """The first /status request is free, the one directly before the
+        restart is not. The code is updated, the restart waits for the next
+        run, and that run restarts although the checkout is up to date."""
+        new = self.commit("second")
+        count = self._status_answers(self.FREE, self.BUSY)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(count.read_text().strip(), "2")
+        self.assertIn("not restarting polykybd-ctnd.service now; the next run restarts it",
+                      r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue((self.repo / "var" / "restart-pending").exists())
+        # The control still works at the next run: nothing.
+        self._status_answers(self.BUSY)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue((self.repo / "var" / "restart-pending").exists())
+        # --check does not restart.
+        self._status_answers(self.FREE)
+        r = self.run_update("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), 0)
+        # Free: the restart is done and the file is removed.
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("an earlier run did not restart", r.stdout)
+        self.assertEqual(self.restarts(), 1)
+        self.assertFalse((self.repo / "var" / "restart-pending").exists())
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), 1)
+
+    def test_a_pending_restart_waits_while_the_rig_lock_is_held(self):
+        (self.repo / "var").mkdir(exist_ok=True)
+        (self.repo / "var" / "restart-pending").write_text("")
+        self.hold_lock()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("rig lock held", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue((self.repo / "var" / "restart-pending").exists())
+
+    def test_the_pending_install_is_checked_again_with_the_rig_lock(self):
+        """Another updater installs the dependencies while this run asks for
+        /status (before it has the rig lock). No second install, no restart."""
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'touch "{ran}"\n')
+        self.commit_requirements("flask\n")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        record = self.repo / "var" / "requirements-installed"
+        (self.bin / "curl").write_text(
+            f'#!/usr/bin/env bash\nmkdir -p "{record.parent}"\n'
+            f'printf "%s\\n" "{self.blob()}" > "{record}"\n'
+            + FAKE_CURL.split("\n", 1)[1])
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the dependencies were installed in the meantime", r.stdout)
+        self.assertFalse(ran.exists())
+        self.assertEqual(self.restarts(), 0)
+
     def test_the_marker_is_the_one_of_the_ci_sync(self):
         from station import ci_sync
         self.assertIn(f'CHECKOUT_BROKEN="$REPO_DIR/{ci_sync.CHECKOUT_BROKEN}"', SCRIPT.read_text())
