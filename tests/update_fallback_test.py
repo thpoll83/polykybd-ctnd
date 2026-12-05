@@ -202,6 +202,48 @@ class RestartStationTest(unittest.TestCase):
         env.restart.assert_not_called()
         self.assertIn("left the checkout incomplete", env.text)
 
+    def test_no_restart_while_a_manual_control_works(self):
+        """USB power, BOOTSEL, reset and handedness take no lock. The restart
+        waits until their worker thread has ended."""
+        env = _Env(self)
+        started, go = threading.Event(), threading.Event()
+
+        def body():
+            started.set()
+            go.wait(5)
+
+        with mock.patch.object(app, "_manual_actions", {"count": 0}):
+            app._start_manual_action(body)
+            self.assertTrue(started.wait(5))
+            self.assertEqual(app._restart_station(), "busy")
+            env.restart.assert_not_called()
+            env.try_acquire.assert_not_called()
+            self.assertIn("a manual control action is running", env.text)
+            go.set()
+            for _ in range(250):
+                if not app._manual_action_running():
+                    break
+                time.sleep(0.02)
+            self.assertEqual(app._manual_action_running(), "")
+            self.assertEqual(app._restart_station(), "restarted")
+
+    def test_a_manual_control_that_raises_is_not_counted_for_ever(self):
+        with mock.patch.object(app, "_manual_actions", {"count": 0}), \
+             mock.patch.object(app.threading, "excepthook", lambda a: None):
+            app._start_manual_action(mock.Mock(side_effect=RuntimeError("boom")))
+            for _ in range(250):
+                if not app._manual_action_running():
+                    break
+                time.sleep(0.02)
+            self.assertEqual(app._manual_action_running(), "")
+
+    def test_the_manual_controls_are_counted(self):
+        import inspect
+        for handler in (app.on_usb_power, app.on_bootsel, app.on_reset_board,
+                        app.on_set_handedness):
+            with self.subTest(handler=handler.__name__):
+                self.assertIn("_start_manual_action(_do)", inspect.getsource(handler))
+
     def test_dependencies_are_checked_again_with_the_rig_lock(self):
         """A CI sync checked out another commit and its pip failed, between
         the first check and the rig lock. No restart; both locks are free."""

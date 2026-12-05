@@ -1367,7 +1367,39 @@ def _rig_in_use() -> str:
         return f"status '{_status['value']}'"
     if _ci_job_on_rig():
         return "a CI job is running on the rig"
-    return _checkout_incomplete()
+    return _manual_action_running() or _checkout_incomplete()
+
+
+# The manual controls (USB power, BOOTSEL, reset, handedness) take no lock and
+# set no status. This count is only for the restart: the service does not
+# restart itself while one of them works on the hardware.
+_manual_actions = {"count": 0}
+_manual_actions_lock = threading.Lock()
+
+
+def _start_manual_action(body) -> None:
+    """Run a manual control on a worker thread and count it while it runs."""
+    with _manual_actions_lock:
+        _manual_actions["count"] += 1
+
+    def _wrapped():
+        try:
+            body()
+        finally:
+            with _manual_actions_lock:
+                _manual_actions["count"] -= 1
+
+    try:
+        threading.Thread(target=_wrapped, daemon=True).start()
+    except BaseException:
+        with _manual_actions_lock:
+            _manual_actions["count"] -= 1
+        raise
+
+
+def _manual_action_running() -> str:
+    with _manual_actions_lock:
+        return "a manual control action is running" if _manual_actions["count"] else ""
 
 
 def _checkout_incomplete() -> str:
@@ -1444,7 +1476,7 @@ def _restart_station(busy_log=None) -> str:
         # Again, now with the rig lock: a CI sync that held it until a moment
         # ago can have checked out another commit, failed its pip install, or
         # marked the checkout incomplete after the check above.
-        why = _checkout_incomplete() or _dependencies_missing()
+        why = _manual_action_running() or _checkout_incomplete() or _dependencies_missing()
         if why:
             busy_log(f"[ui] no restart now ({why}) — not restarting {CTND_SERVICE}.")
             return "busy"
@@ -1835,7 +1867,7 @@ def on_usb_power(data):
         finally:
             fc.cleanup()
 
-    threading.Thread(target=_do, daemon=True).start()
+    _start_manual_action(_do)
 
 
 @socketio.on("bootsel")
@@ -1857,7 +1889,7 @@ def on_bootsel(data):
         finally:
             fc.cleanup()
 
-    threading.Thread(target=_do, daemon=True).start()
+    _start_manual_action(_do)
 
 
 @socketio.on("reset_board")
@@ -1879,7 +1911,7 @@ def on_reset_board(data):
         finally:
             fc.cleanup()
 
-    threading.Thread(target=_do, daemon=True).start()
+    _start_manual_action(_do)
 
 
 @socketio.on("set_handedness")
@@ -1898,7 +1930,7 @@ def on_set_handedness(data):
         except Exception as exc:
             emit_log(f"[ui] set-handedness error: {exc}")
 
-    threading.Thread(target=_do, daemon=True).start()
+    _start_manual_action(_do)
 
 
 @socketio.on("run_tests")

@@ -9,7 +9,9 @@ they use, and ``tests/timeouts_test.py`` compares the copies.
 """
 import logging
 import os
+import signal
 import subprocess
+import threading
 import time
 
 # ── git ───────────────────────────────────────────────────────────────────────
@@ -154,7 +156,45 @@ def _child_pids(pid: int, proc_dir: str = "/proc") -> list:
     return sorted(found)
 
 
-def _end_sudo(proc, argv, why, log) -> None:
+class _SigintHeld:
+    """While this context is open, SIGINT (Ctrl-C) raises no KeyboardInterrupt:
+    the handler only counts it (``count``). The previous handler is put back
+    at the end.
+
+    For the time in which a sudo command is ended and waited for. A
+    KeyboardInterrupt can otherwise arrive between any two statements, leave
+    the function before the command has ended, and let the caller release the
+    rig lock. Python runs signal handlers only in the main thread, and only
+    the main thread may set one: in another thread this context does nothing,
+    and no KeyboardInterrupt can arrive there."""
+
+    def __init__(self):
+        self.count = 0
+        self._previous = None
+        self._set = False
+
+    def _handler(self, signum, frame):
+        self.count += 1
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            try:
+                previous = signal.getsignal(signal.SIGINT)
+                if previous is not None:     # None: not set from Python
+                    signal.signal(signal.SIGINT, self._handler)
+                    self._previous = previous
+                    self._set = True
+            except (ValueError, OSError):
+                pass
+        return self
+
+    def __exit__(self, *exc):
+        if self._set:
+            signal.signal(signal.SIGINT, self._previous)
+        return False
+
+
+def _end_sudo(proc, argv, why, log, held=None) -> None:
     """A sudo command reached its time limit, or this process was interrupted
     (``why`` says which): return when the command has really ended.
 
@@ -167,10 +207,14 @@ def _end_sudo(proc, argv, why, log) -> None:
     process is the command itself and the signal can be refused; the wait is
     then for that process. Either way the wait has no time limit.
 
-    A KeyboardInterrupt during the wait (a second Ctrl-C) does not end the
-    wait: the caller would release the rig lock, or the process would exit and
-    free it, while the command still runs. It is logged and the wait goes on.
-    The way out is to end the command (the log line has the pid)."""
+    A second Ctrl-C does not end the wait: the caller would release the rig
+    lock, or the process would exit and free it, while the command still runs.
+    run_bounded() calls this function inside _SigintHeld (``held``), so the
+    signal raises nothing here and is only counted; the wait loop logs it.
+    The ``except KeyboardInterrupt`` clauses below are the second line, for a
+    caller without that context. The way out is to end the command (the log
+    line has the pid)."""
+    logged = 0
     try:
         proc.terminate()
     except OSError:
@@ -195,6 +239,10 @@ def _end_sudo(proc, argv, why, log) -> None:
                     f"until it has ended. To end it by hand: sudo kill {target}")
                 said = True
             while proc.poll() is None:
+                if held is not None and held.count > logged:
+                    logged = held.count
+                    log(f"[rig] interrupt ignored: sudo pid {proc.pid} still runs and the "
+                        f"rig stays locked. To end it by hand: sudo kill {target}")
                 time.sleep(LINGER_POLL_S)
             break
         except KeyboardInterrupt:
@@ -241,21 +289,25 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        if sudo:
-            _end_sudo(proc, argv, f"reached its time limit of {timeout:g} s", log)
-        else:
-            _stop(proc)
-        _close_pipes(proc)
+        # _SigintHeld first: from here to the end of the block a Ctrl-C raises
+        # nothing, so the block cannot be left before the command has ended.
+        with _SigintHeld() as held:
+            if sudo:
+                _end_sudo(proc, argv, f"reached its time limit of {timeout:g} s", log, held)
+            else:
+                _stop(proc)
+            _close_pipes(proc)
         raise
     except BaseException:
         # An interrupt of this process (KeyboardInterrupt, SystemExit). The
         # same rule: the exception goes on only when the command has ended,
         # because the caller's cleanup releases the rig lock.
-        if sudo:
-            _end_sudo(proc, argv, "was interrupted", log)
-        else:
-            _stop(proc)
-        _close_pipes(proc)
+        with _SigintHeld() as held:
+            if sudo:
+                _end_sudo(proc, argv, "was interrupted", log, held)
+            else:
+                _stop(proc)
+            _close_pipes(proc)
         raise
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, argv, output=out, stderr=err)

@@ -102,6 +102,8 @@ and relative links were adjusted to suit a standalone file.
   - no CI job runs on the rig (no `Runner.Worker` process, and GitHub does not
     report the runner busy),
   - no run from this UI holds the UI's own lock,
+  - no manual control of the UI (USB power, BOOTSEL, reset, handedness) is at
+    work; these take no lock, so the service counts them for this check,
   - it gets the rig lock without waiting,
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.
@@ -139,8 +141,10 @@ and relative links were adjusted to suit a standalone file.
     command and the pid to use with `sudo kill`, and the call waits, with no
     limit, until the command has ended. Only then the caller gets the failure.
     An interrupt of the calling process during a sudo command follows the same
-    steps before the exception goes on. A second interrupt during that wait is
-    logged and does not end the wait.
+    steps before the exception goes on. While the command is ended and waited
+    for, SIGINT has a handler that only counts the signal (main thread only;
+    no other thread gets a KeyboardInterrupt), so a second Ctrl-C is logged
+    and does not end the wait.
     So the rig stays locked, and the log says why. sudo is started in its own
     session, because it does not pass on a signal that comes from the process
     group of its command. A command that does not run through sudo gets

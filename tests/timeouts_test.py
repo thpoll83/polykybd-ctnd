@@ -305,6 +305,72 @@ echo ended > "$FAKE_SUDO_DONE"
         self.assertIn("sudo kill 4243", logs[1])
         self.assertIn("has ended", logs[2])
 
+    def test_a_real_sigint_during_terminate_does_not_end_the_wait(self):
+        """A real SIGINT arrives while terminate() runs, and one more during
+        the wait. Neither raises: the call returns when sudo has ended and
+        raises the first interrupt. The SIGINT handler is the old one again."""
+        import signal
+        events = []
+        first = KeyboardInterrupt("first")
+        polls = iter([None, None, 0])
+        proc = mock.Mock(pid=4242, stdin=None, stdout=None, stderr=None)
+        proc.communicate.side_effect = first
+        proc.terminate.side_effect = lambda: os.kill(os.getpid(), signal.SIGINT)
+        proc.wait.side_effect = subprocess.TimeoutExpired("sudo", 1)
+
+        def poll():
+            r = next(polls)
+            events.append(("poll", r))
+            return r
+        proc.poll.side_effect = poll
+
+        def sleep(s):
+            if not any(e[0] == "sleep" for e in events):
+                os.kill(os.getpid(), signal.SIGINT)
+            events.append(("sleep", s))
+
+        before = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(timeouts, "_child_pids", return_value=[4243]), \
+             mock.patch.object(timeouts.time, "sleep", sleep):
+            with self.assertRaises(KeyboardInterrupt) as cm:
+                timeouts.run_bounded(["sudo", "picotool", "load", "fw.uf2"], 300,
+                                     log=lambda m: events.append(("log", m)))
+        self.assertIs(cm.exception, first)
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_not_called()
+        self.assertEqual([e for e in events if e[0] == "poll"][-1], ("poll", 0))
+        logs = [e[1] for e in events if e[0] == "log"]
+        self.assertIn("was interrupted and did not end on SIGTERM", logs[0])
+        self.assertEqual(sum("interrupt ignored" in m for m in logs), 2)
+        self.assertIn("has ended", logs[-1])
+
+    def test_sigint_is_not_held_outside_the_main_thread(self):
+        import signal
+        import threading
+        seen = {}
+
+        def work():
+            with timeouts._SigintHeld() as held:
+                seen["set"] = held._set
+                seen["handler"] = signal.getsignal(signal.SIGINT)
+
+        before = signal.getsignal(signal.SIGINT)
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+        self.assertEqual(seen, {"set": False, "handler": before})
+        with timeouts._SigintHeld() as held:
+            self.assertTrue(held._set)
+            os.kill(os.getpid(), signal.SIGINT)
+            for _ in range(100):
+                if held.count:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(held.count, 1)
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
     def test_sudo_runs_in_its_own_session_and_other_commands_do_not(self):
         """sudo drops a signal that comes from its command's process group."""
         proc = mock.Mock(returncode=0)
