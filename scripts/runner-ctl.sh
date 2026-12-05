@@ -76,4 +76,12 @@ if [[ ! "$unit" =~ ^actions\.runner\.[A-Za-z0-9_.@-]+\.service$ ]]; then
     exit 1
 fi
 
-exec systemctl "$action" "$unit"
+# A time limit, so a systemctl that hangs cannot block the caller without end.
+# It is set here because this script runs as root: the station user cannot kill
+# a root process, so a limit on the caller's side would not stop it. systemd
+# waits up to 90 s (its default stop timeout) for the old process. The same
+# value as SERVICE_RESTART_TIMEOUT_S in station/timeouts.py
+# (tests/timeouts_test.py compares them). Exit code 124 means the limit was reached.
+readonly SERVICE_RESTART_TIMEOUT_S=120
+
+exec timeout "$SERVICE_RESTART_TIMEOUT_S" systemctl "$action" "$unit"

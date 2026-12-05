@@ -30,6 +30,8 @@ import subprocess
 import time
 from typing import Callable
 
+from .timeouts import SUDO_WRAPPER_TIMEOUT_S, run_bounded
+
 SYSFS_USB = "/sys/bus/usb"
 USBHID = "usbhid"
 # The drivers the keyboard's interfaces use, which polykybd-usb-suspend may unbind:
@@ -47,8 +49,11 @@ def sudo_ctl(*args: str) -> None:
     ``-n``: a missing grant fails at once instead of waiting on a password
     prompt nobody will answer. The fix is ``setup.sh --units-only``."""
     try:
-        subprocess.run(["sudo", "-n", USB_SUSPEND_CTL, *args],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+        run_bounded(["sudo", "-n", USB_SUSPEND_CTL, *args], SUDO_WRAPPER_TIMEOUT_S,
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"polykybd-usb-suspend {' '.join(args)} gave no answer within "
+                           f"{SUDO_WRAPPER_TIMEOUT_S} s") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or b"").decode("utf-8", "replace").strip()
         raise RuntimeError(f"polykybd-usb-suspend {' '.join(args)} failed: {detail} "

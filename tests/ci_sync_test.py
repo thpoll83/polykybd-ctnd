@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline tests for the CI sync (station/ci_sync.py).
+
+Each test builds a small git checkout with its own `origin`, as
+tests/self_update_test.py does. The rig lock is the real one, held by a second
+process the way a run started from the UI holds it.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from station import ci_sync, rig_lock
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Holds the rig lock until stdin closes.
+HOLDER = """
+import sys
+from pathlib import Path
+from station import rig_lock
+fd = rig_lock.try_acquire(Path(sys.argv[1]))
+print("locked" if fd is not None else "refused", flush=True)
+sys.stdin.read()
+"""
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class CiSyncTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        }
+        env = mock.patch.dict(os.environ, self.env)
+        env.start()
+        self.addCleanup(env.stop)
+        self.origin = tmp / "origin.git"
+        self.upstream = tmp / "upstream"
+        self.repo = tmp / "repo"
+        self.git(tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
+        self.git(tmp, "init", "-q", "-b", "main", str(self.upstream))
+        self.git(self.upstream, "remote", "add", "origin", str(self.origin))
+        self.commit("first")
+        self.git(tmp, "clone", "-q", str(self.origin), str(self.repo))
+        self.lock = self.repo / "var" / "rig.lock"
+        self.logs = []
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, text, name="file.txt"):
+        (self.upstream / name).write_text(text)
+        self.git(self.upstream, "add", name)
+        self.git(self.upstream, "commit", "-q", "-m", text)
+        self.git(self.upstream, "push", "-q", "origin", "main")
+        return self.git(self.upstream, "rev-parse", "HEAD")
+
+    def head(self):
+        return self.git(self.repo, "rev-parse", "HEAD")
+
+    def sync(self, **kw):
+        kw.setdefault("lock_wait_s", 0.3)
+        kw.setdefault("lock_poll_s", 0.05)
+        return ci_sync.sync(repo=self.repo, log=self.logs.append, **kw)
+
+    @property
+    def text(self):
+        return "\n".join(self.logs)
+
+    def hold_lock(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", HOLDER, str(self.lock)], cwd=ROOT,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+        def stop():
+            if not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(proc.stdout.readline().strip(), "locked")
+        return stop
+
+    def assert_lock_free(self):
+        fd = rig_lock.try_acquire(self.lock)
+        self.assertIsNotNone(fd)
+        rig_lock.release(fd)
+
+    # ── the lock is free ──────────────────────────────────────────────────────
+
+    def test_free_lock_syncs_to_origin_main(self):
+        new = self.commit("second")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.head(), new)
+        self.assertIn("station synced to origin/main:", self.text)
+        self.assertIn("restarts itself when the rig is free", self.text)
+        self.assert_lock_free()
+
+    def test_up_to_date_checkout_stays(self):
+        old = self.head()
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.head(), old)
+        self.assertNotIn("restarts itself", self.text)
+
+    def test_sync_is_forced_over_local_changes_and_another_branch(self):
+        self.git(self.repo, "checkout", "-q", "-b", "other")
+        (self.repo / "file.txt").write_text("local edit")
+        new = self.commit("second")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(self.git(self.repo, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+        self.assertEqual((self.repo / "file.txt").read_text(), "second")
+
+    def test_the_lock_is_held_during_the_checkout(self):
+        self.commit("second")
+        seen = []
+        real = ci_sync._git
+
+        def spy(repo, *args, **kw):
+            if args[0] == "checkout":
+                seen.append(rig_lock.try_acquire(self.lock))
+            return real(repo, *args, **kw)
+
+        with mock.patch.object(ci_sync, "_git", spy):
+            self.assertEqual(self.sync(), 0)
+        self.assertEqual(seen, [None])
+        self.assert_lock_free()
+
+    # ── the lock is held ──────────────────────────────────────────────────────
+
+    def test_held_lock_fails_after_the_wait_and_changes_nothing(self):
+        old = self.head()
+        self.commit("second")
+        self.hold_lock()
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.head(), old)
+        self.assertIn("waiting up to", self.text)
+        self.assertIn("was still held after", self.text)
+        self.assertIn("NOT synced", self.text)
+        self.assertIn("re-run this job", self.text)
+
+    def test_lock_released_during_the_wait_syncs(self):
+        new = self.commit("second")
+        stop = self.hold_lock()
+        threading.Timer(0.3, stop).start()
+        self.assertEqual(self.sync(lock_wait_s=20), 0)
+        self.assertEqual(self.head(), new)
+        self.assertIn("rig free after", self.text)
+
+    def test_unopenable_lock_fails(self):
+        old = self.head()
+        self.commit("second")
+        (self.repo / "var").write_text("")   # var is a file
+        self.assertEqual(self.sync(), 1)
+        self.assertEqual(self.head(), old)
+        self.assertIn("cannot open the rig lock", self.text)
+
+    # ── git problems ──────────────────────────────────────────────────────────
+
+    def test_not_a_checkout_continues(self):
+        plain = Path(self._tmp.name) / "plain"
+        plain.mkdir()
+        self.assertEqual(ci_sync.sync(repo=plain, log=self.logs.append), 0)
+        self.assertIn("is not a git checkout", self.text)
+
+    def test_failed_fetch_continues_on_the_installed_code(self):
+        old = self.head()
+        self.commit("second")
+        self.git(self.repo, "remote", "set-url", "origin", str(self.origin) + ".missing")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.head(), old)
+        self.assertIn("WARNING: could not fetch origin/main", self.text)
+        self.assert_lock_free()
+
+    def _with_git_result(self, verb, result):
+        real = ci_sync._git
+
+        def fake(repo, *args, **kw):
+            return result if args[0] == verb else real(repo, *args, **kw)
+        return mock.patch.object(ci_sync, "_git", fake)
+
+    def test_fetch_without_answer_continues(self):
+        old = self.head()
+        self.commit("second")
+        with self._with_git_result("fetch", (None, "no answer within 60 s")):
+            self.assertEqual(self.sync(), 0)
+        self.assertEqual(self.head(), old)
+        self.assertIn("could not fetch origin/main (no answer within 60 s)", self.text)
+
+    def test_checkout_without_answer_fails_the_job(self):
+        self.commit("second")
+        with self._with_git_result("checkout", (None, "no answer within 60 s")):
+            self.assertEqual(self.sync(), 1)
+        self.assertIn("git checkout of origin/main did not end", self.text)
+        self.assert_lock_free()
+
+    def test_refused_checkout_continues(self):
+        self.commit("second")
+        with self._with_git_result("checkout", (1, "error: refused")):
+            self.assertEqual(self.sync(), 0)
+        self.assertIn("WARNING: could not check out origin/main (error: refused)", self.text)
+
+    def test_git_calls_have_their_limits(self):
+        limits = {}
+        real = subprocess.run
+
+        def spy(argv, **kw):
+            limits[argv[3]] = kw.get("timeout")
+            return real(argv, **kw)
+
+        self.commit("second")
+        with mock.patch.object(ci_sync.subprocess, "run", spy):
+            self.assertEqual(self.sync(), 0)
+        self.assertEqual(limits, {"rev-parse": ci_sync.GIT_LOCAL_TIMEOUT_S,
+                                  "fetch": ci_sync.GIT_FETCH_TIMEOUT_S,
+                                  "checkout": ci_sync.GIT_CHECKOUT_TIMEOUT_S})
+
+    def test_git_helper_reports_a_timeout_as_none(self):
+        with mock.patch.object(ci_sync.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("git", 60)):
+            self.assertEqual(ci_sync._git(self.repo, "fetch", timeout=60),
+                             (None, "no answer within 60 s"))
+
+    # ── requirements.txt ──────────────────────────────────────────────────────
+
+    def _fake_pip(self, body):
+        pip = self.repo / "venv" / "bin" / "pip"
+        pip.parent.mkdir(parents=True, exist_ok=True)
+        pip.write_text("#!/usr/bin/env bash\n" + body)
+        pip.chmod(0o755)
+
+    def test_changed_requirements_run_pip(self):
+        marker = self.repo / "pip.log"
+        self._fake_pip(f'printf "%s\\n" "$*" > "{marker}"\n')
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        self.assertEqual(marker.read_text().strip(),
+                         f"install -q -r {self.repo / 'requirements.txt'}")
+
+    def test_unchanged_requirements_do_not_run_pip(self):
+        marker = self.repo / "pip.log"
+        self._fake_pip(f'touch "{marker}"\n')
+        self.commit("second")
+        self.assertEqual(self.sync(), 0)
+        self.assertFalse(marker.exists())
+
+    def test_failed_or_slow_pip_continues(self):
+        self._fake_pip("exit 3\n")
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 0)
+        self.assertIn("WARNING: pip install failed (exit 3)", self.text)
+
+        self.commit("flask\npyyaml\n", name="requirements.txt")
+        self._fake_pip("exec sleep 30\n")
+        with mock.patch.object(ci_sync, "PIP_INSTALL_TIMEOUT_S", 0.5):
+            self.assertEqual(self.sync(), 0)
+        self.assertIn("pip install did not end within 0.5 s", self.text)
+
+    # ── the command line ──────────────────────────────────────────────────────
+
+    def test_module_runs_from_the_checkout_and_fails_on_a_held_lock(self):
+        """`python -m station.ci_sync` in a copy of the station package, with
+        the wait shortened in that copy."""
+        shutil.copytree(ROOT / "station", self.repo / "station",
+                        ignore=shutil.ignore_patterns("__pycache__", "ui"))
+        t = self.repo / "station" / "timeouts.py"
+        t.write_text(t.read_text().replace("CI_SYNC_LOCK_WAIT_S = 900", "CI_SYNC_LOCK_WAIT_S = 1"))
+        new = self.commit("second")
+
+        def run():
+            return subprocess.run([sys.executable, "-u", "-m", "station.ci_sync"],
+                                  cwd=self.repo, env=self.env, capture_output=True,
+                                  text=True, timeout=60)
+
+        stop = self.hold_lock()
+        r = run()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("was still held after 1 s", r.stdout)
+        self.assertNotEqual(self.head(), new)
+        stop()
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(), new)
+
+
+if __name__ == "__main__":
+    unittest.main()

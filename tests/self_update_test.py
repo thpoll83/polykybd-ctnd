@@ -5,10 +5,13 @@ The script works on the checkout it is in, so each test builds a small git
 checkout with its own `origin` and runs a copy of the script from there. A fake
 `curl` answers the /status request and a fake `sudo` records the restart, both
 first on PATH. The rig lock is the real one (station/rig_lock.py), held by a
-second process the way a CI job holds it.
+second process the way a CI job holds it. The process list the script searches
+for a CI job is an empty directory (CTND_PROC_DIR), because these tests also run
+inside a CI job.
 """
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -60,11 +63,14 @@ class SelfUpdateTest(unittest.TestCase):
             f.write_text(body)
             f.chmod(f.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         self.log = tmp / "sudo.log"
+        self.proc = tmp / "proc"
+        self.proc.mkdir()
         self.env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "FAKE_LOG": str(self.log),
             "FAKE_STATUS": "idle",
+            "CTND_PROC_DIR": str(self.proc),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_SYSTEM": os.devnull,
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -187,7 +193,8 @@ class SelfUpdateTest(unittest.TestCase):
         """PATH holds only the tools the script needs, and no flock."""
         only = Path(self._tmp.name) / "only"
         only.mkdir()
-        for tool in ("bash", "git", "dirname", "sed", "grep", "head", "sleep", "mkdir"):
+        for tool in ("bash", "git", "dirname", "sed", "grep", "head", "sleep", "mkdir",
+                     "timeout"):
             (only / tool).symlink_to(shutil.which(tool))
         for fake in ("curl", "sudo"):
             (only / fake).symlink_to(self.bin / fake)
@@ -266,6 +273,91 @@ class SelfUpdateTest(unittest.TestCase):
         r = self.run_update(FAKE_SUDO_RC="1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(self.head(), new)
+
+    # ── a CI job between two of its steps ─────────────────────────────────────
+
+    def add_process(self, pid, cmdline):
+        d = self.proc / str(pid)
+        d.mkdir()
+        (d / "cmdline").write_bytes(cmdline)
+
+    def test_behind_defers_while_a_ci_job_runs(self):
+        """The runner's job process exists; nothing holds the rig lock."""
+        old = self.head()
+        self.commit("second")
+        self.add_process(41, b"/usr/bin/python3\0-m\0station.ui.app\0")
+        self.add_process(42, b"/home/pi/actions-runner/bin/Runner.Worker\0spawnclient\0")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("a CI job is running on the rig", r.stdout)
+        self.assertEqual(self.head(), old)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_other_processes_do_not_defer(self):
+        new = self.commit("second")
+        self.add_process(41, b"/usr/bin/python3\0-m\0station.ui.app\0")
+        self.add_process(42, b"/home/pi/actions-runner/bin/Runner.Listener\0run\0")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(self.restarts(), 1)
+
+    # ── calls that hang ───────────────────────────────────────────────────────
+
+    def shorten(self, name, seconds):
+        """Set one time limit in the copy of the script."""
+        script = self.repo / "scripts" / "self-update.sh"
+        text = script.read_text()
+        self.assertEqual(text.count(f"\n{name}="), 1)
+        script.write_text(re.sub(rf"\n{name}=\d+", f"\n{name}={seconds}", text))
+
+    def test_a_fetch_that_hangs_is_stopped_and_tried_again(self):
+        """The first `git fetch` sleeps; the second attempt is the real git."""
+        real = shutil.which("git")
+        state = Path(self._tmp.name) / "fetch-hung"
+        fake = self.bin / "git"
+        fake.write_text(f"""#!/usr/bin/env bash
+if [[ "$1" == "fetch" && ! -e "{state}" ]]; then
+    touch "{state}"
+    exec sleep 60
+fi
+exec "{real}" "$@"
+""")
+        fake.chmod(0o755)
+        self.shorten("GIT_FETCH_TIMEOUT_S", 1)
+        new = self.commit("second")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("git fetch gave no answer within 1 s (attempt 1)", r.stdout)
+        self.assertEqual(self.head(), new)
+        self.assertEqual(self.restarts(), 1)
+
+    def test_a_restart_that_hangs_ends_the_script_and_frees_the_lock(self):
+        sudo = self.bin / "sudo"
+        sudo.write_text(FAKE_SUDO.replace('exit "', 'exec sleep 20\nexit "'))
+        self.shorten("SERVICE_RESTART_TIMEOUT_S", 1)
+        new = self.commit("second")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("gave no answer within 1 s", r.stdout)
+        self.assertEqual(self.head(), new)
+        # The script has ended, so the lock is free, also when the restart
+        # command could not be killed and still runs.
+        fd = rig_lock.try_acquire(self.lock)
+        self.assertIsNotNone(fd)
+        rig_lock.release(fd)
+
+    def test_the_restart_command_does_not_inherit_the_lock(self):
+        """The fake sudo outlives the script. Without the lock descriptor it
+        cannot keep the rig lock held."""
+        sudo = self.bin / "sudo"
+        probe = Path(self._tmp.name) / "fd9"
+        sudo.write_text(FAKE_SUDO.replace(
+            'exit "', f'[[ -e /proc/$$/fd/9 ]] && echo open > "{probe}" || echo closed > "{probe}"\nexit "'))
+        self.commit("second")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(probe.read_text().strip(), "closed")
 
     # ── up to date with origin ────────────────────────────────────────────────
 

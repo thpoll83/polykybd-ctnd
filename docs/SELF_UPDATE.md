@@ -23,15 +23,70 @@ and relative links were adjusted to suit a standalone file.
   tick. When it gets the lock it keeps it until it exits, so a CI job that
   starts during the apply waits until the script has ended. With
   `--no-restart` (the UI's fallback path) the script ends, and releases the
-  lock, before the UI restarts the service.
+  lock, before the UI restarts the service. The UI restarts only when the
+  script moved `HEAD`, and only when the rig is free; otherwise the code watch
+  below restarts it later.
   When `flock` is not installed, or the lock file cannot be opened, the script
   logs a `WARNING` line and continues without the lock.
+- **The script also defers while a CI job runs.** A CI job does not hold the rig
+  lock between two of its steps (the sync, the artifact download, the run). The
+  runner has one `Runner.Worker` process per job, and the script skips this tick
+  while one exists. This is the same test as `_ci_job_on_rig()` in
+  `station/ui/app.py`.
+- **The CI sync takes the rig lock.** The firmware workflow's "Sync station to
+  current ctnd main" step runs `venv/bin/python -u -m station.ci_sync`
+  (`station/ci_sync.py`). It forces the checkout to `origin/main`
+  (`git checkout -q -f -B main origin/main`) and reinstalls the Python
+  dependencies when `requirements.txt` changed, all while it holds the rig lock.
+  - Lock free: it syncs at once.
+  - Lock held (a run started from the UI, or this script): it waits up to
+    `CI_SYNC_LOCK_WAIT_S` (15 min). If the lock is still held, it prints an
+    `ERROR` line with the holder and exits 1, so the job fails and the code is
+    not changed. Re-run the job when the rig is free.
+  - Fetch failed or gave no answer in time: a `WARNING` line, exit 0, and the
+    job runs on the installed code (as before).
+  - `git checkout` gave no answer in time: exit 1. The checkout can then hold
+    files of two commits; the next sync repairs it.
+  - The UI refuses a new rig action during the whole CI job (it sees the
+    `Runner.Worker` process), and this script defers. So neither can change the
+    code or start a run between the sync and the test.
+- **The UI service restarts itself after the checkout changed.** The CI sync
+  and the UI's fallback update can change the checkout without a restart. The
+  service remembers the commit it started on. Every `CODE_WATCH_INTERVAL_S`
+  (30 s) it compares that commit with `HEAD` (`_code_watch_once()` in
+  `station/ui/app.py`). When the two differ in `station/` or `requirements.txt`,
+  it runs `sudo -n systemctl restart polykybd-ctnd.service`, but only when all
+  of these hold:
+  - its status is `idle` or `error`,
+  - no CI job runs on the rig (no `Runner.Worker` process, and GitHub does not
+    report the runner busy),
+  - no run from this UI holds the UI's own lock,
+  - it gets the rig lock without waiting.
+
+  It holds both locks while systemd stops it, so no run can start during the
+  restart. While the rig is in use it tries again at the next check, so the
+  restart happens after the CI job or the UI run has ended. A commit that
+  changes only docs, tests or scripts causes no restart. A process that is not
+  `polykybd-ctnd.service` (a development server started by hand; the test is
+  `/proc/self/cgroup`) never restarts the service. A restart that fails (for
+  example a missing sudoers grant) is logged once with the command to run by
+  hand, and is not tried again for the same commit.
+- **Time limits.** Every `git`, `pip`, `systemctl`, `uhubctl` and `picotool`
+  call of the station and of this script has a time limit. The values and the
+  reason for each are in `station/timeouts.py`. The shell scripts repeat the
+  values they use, and `tests/timeouts_test.py` compares the copies. A call that
+  reaches its limit is logged and counts as failed: this script ends, and the
+  next timer tick starts again. `systemctl restart` gets 120 s, because systemd
+  itself waits up to 90 s for the old process. The limit for the runner service
+  is inside the root-owned wrapper (`scripts/runner-ctl.sh`), so it applies only
+  after `sudo bash ./scripts/setup.sh --units-only` has installed the new copy.
 - **Known gaps.**
-  - The CI force-sync in the firmware workflow (`git checkout -q -f -B main
-    origin/main`) changes the checkout without taking the rig lock. It can run
-    while this script applies an update.
-  - After a CI force-sync the checkout is up to date, so this script does
-    nothing. The UI service keeps running the old code until its next restart.
+  - A UI service that started before this feature was installed has no code
+    watch. The first update that brings the feature must restart the service:
+    the timer path does that; after a CI sync alone, restart it once by hand.
+  - A CI job that starts within the few seconds of a restart is not delayed.
+    The service sets the RUN and BOOTSEL pins to released when it starts. A job
+    needs longer than that for its sync and artifact download before it flashes.
 - **`polykybd-update.service`** (oneshot) runs the script in its **own cgroup**,
   so the `restart polykybd-ctnd` it issues at the end does not kill the updater.
   **`polykybd-update.timer`** fires it `OnBootSec=2min` then every 5 min.

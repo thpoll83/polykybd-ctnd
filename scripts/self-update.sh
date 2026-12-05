@@ -16,7 +16,11 @@
 #    retries on the next timer tick once the rig is idle. Never aborts a HIL run.
 #    A CI job is a separate process that /status does not report, so the script
 #    also defers while the rig lock (var/rig.lock, station/rig_lock.py) is held,
-#    and holds that lock itself while it applies.
+#    and holds that lock itself while it applies. A CI job does not hold the
+#    lock between two of its steps, so the script also defers while the runner
+#    has a job process (Runner.Worker).
+#  - Every git, pip and systemctl call has a time limit (the constants below),
+#    so a call that hangs ends this run and the next timer tick starts again.
 #  - config.yaml is gitignored, so the fast-forward never clobbers local config.
 #  - The whole body is wrapped in a `{ ... }` group with an explicit exit so bash
 #    parses the entire file before executing: a fast-forward that rewrites *this*
@@ -40,6 +44,47 @@ done
 
 log() { printf '[self-update] %s\n' "$*"; }
 
+# Time limits in seconds. The same values as station/timeouts.py, which has
+# the reason for each; tests/timeouts_test.py compares the two files.
+GIT_FETCH_TIMEOUT_S=60
+GIT_CHECKOUT_TIMEOUT_S=60
+PIP_INSTALL_TIMEOUT_S=900
+SERVICE_RESTART_TIMEOUT_S=120
+UPDATE_FETCH_ATTEMPTS=4
+
+# Where the processes are listed. Only the tests set another directory.
+PROC_DIR=${CTND_PROC_DIR:-/proc}
+
+# run_bounded <seconds> <command…>: run the command and wait at most that long.
+# Returns the command's exit code, or 124 when the time is over. This is for
+# the sudo call: the command then runs as root, a kill from this user can be
+# refused, and `timeout sudo …` would wait for it without end. Here the script
+# continues and leaves the command running when it cannot be killed.
+run_bounded() {
+    local limit=$1 pid start
+    shift
+    # 9>&-: the command does not inherit the rig lock (fd 9). A command that is
+    # left running after its time is over would otherwise keep the lock.
+    "$@" 9>&- &
+    pid=$!
+    start=$SECONDS
+    while [[ -e /proc/$pid ]]; do
+        if (( SECONDS - start >= limit )); then
+            kill "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.2
+    done
+    wait "$pid"
+}
+
+# True while the self-hosted runner executes a job (it starts one
+# Runner.Worker process per job). The same test as _ci_job_on_rig() in
+# station/ui/app.py.
+ci_job_running() {
+    grep -qsa 'Runner\.Worker' "$PROC_DIR"/[0-9]*/cmdline
+}
+
 # Read the tracked branch and UI port from config.yaml (single source of truth).
 # Falls back to sane defaults if the venv/yaml/keys are missing.
 BRANCH=main
@@ -60,13 +105,19 @@ cd "$REPO_DIR"
 
 # ── Fetch the tracked branch (retry on transient network errors) ──────────────
 fetched=false
-for attempt in 1 2 3 4; do
-    if git fetch --quiet origin "$BRANCH" 2>/dev/null; then
+for (( attempt = 1; attempt <= UPDATE_FETCH_ATTEMPTS; attempt++ )); do
+    rc=0
+    timeout "$GIT_FETCH_TIMEOUT_S" git fetch --quiet origin "$BRANCH" 2>/dev/null || rc=$?
+    if [[ $rc -eq 0 ]]; then
         fetched=true
         break
     fi
-    log "git fetch failed (attempt $attempt) — retrying"
-    sleep $(( attempt * 2 ))
+    if [[ $rc -eq 124 ]]; then
+        log "git fetch gave no answer within ${GIT_FETCH_TIMEOUT_S} s (attempt $attempt)"
+    else
+        log "git fetch failed (attempt $attempt)"
+    fi
+    (( attempt < UPDATE_FETCH_ATTEMPTS )) && sleep $(( attempt * 2 ))
 done
 if ! $fetched; then
     log "could not fetch origin/$BRANCH after retries — giving up this cycle"
@@ -97,6 +148,10 @@ defer_if_busy() {
     state=$(printf '%s' "$status" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/') || true
     if [[ -n "$state" && "$state" != "idle" && "$state" != "error" ]]; then
         log "station busy (status='$state') — deferring update until idle (will retry next cycle)"
+        exit 0
+    fi
+    if ci_job_running; then
+        log "a CI job is running on the rig — deferring update until it has ended (will retry next cycle)"
         exit 0
     fi
     # The three failures below do not defer: the script continues without the
@@ -147,7 +202,14 @@ defer_if_busy
 # ── Apply ─────────────────────────────────────────────────────────────────────
 REQ_BEFORE=$(git rev-parse "HEAD:requirements.txt" 2>/dev/null || echo none)
 
-if ! git merge --ff-only "$REMOTE" 2>&1 | sed 's/^/[self-update]   /'; then
+# pipefail is set, so the pipeline has git's (or timeout's) exit code.
+rc=0
+timeout "$GIT_CHECKOUT_TIMEOUT_S" git merge --ff-only "$REMOTE" 2>&1 | sed 's/^/[self-update]   /' || rc=$?
+if [[ $rc -eq 124 ]]; then
+    log "fast-forward gave no answer within ${GIT_CHECKOUT_TIMEOUT_S} s and was stopped."
+    log "check the checkout on the Pi (git -C $REPO_DIR status). Not touching the service."
+    exit 75
+elif [[ $rc -ne 0 ]]; then
     log "fast-forward failed — local checkout has diverged from origin/$BRANCH."
     log "resolve manually on the Pi (git -C $REPO_DIR status). Not touching the service."
     exit 75   # EX_TEMPFAIL — surfaces in journald without crash-looping the unit
@@ -157,8 +219,9 @@ log "fast-forwarded to $(git rev-parse --short HEAD)"
 REQ_AFTER=$(git rev-parse "HEAD:requirements.txt" 2>/dev/null || echo none)
 if [[ "$REQ_BEFORE" != "$REQ_AFTER" && -x "$REPO_DIR/venv/bin/pip" ]]; then
     log "requirements.txt changed — reinstalling Python dependencies"
-    "$REPO_DIR/venv/bin/pip" install -q -r "$REPO_DIR/requirements.txt" \
-        2>&1 | sed 's/^/[self-update]   /' || log "pip install reported a problem (continuing to restart)"
+    timeout "$PIP_INSTALL_TIMEOUT_S" "$REPO_DIR/venv/bin/pip" install -q -r "$REPO_DIR/requirements.txt" \
+        2>&1 | sed 's/^/[self-update]   /' \
+        || log "pip install reported a problem or did not end within ${PIP_INSTALL_TIMEOUT_S} s (continuing to restart)"
 fi
 
 if $NO_RESTART; then
@@ -167,8 +230,14 @@ if $NO_RESTART; then
 fi
 
 log "restarting $SERVICE"
-if sudo -n systemctl restart "$SERVICE" 2>/dev/null; then
+rc=0
+run_bounded "$SERVICE_RESTART_TIMEOUT_S" sudo -n systemctl restart "$SERVICE" 2>/dev/null || rc=$?
+if [[ $rc -eq 0 ]]; then
     log "done — $SERVICE restarted on $(git rev-parse --short HEAD)"
+elif [[ $rc -eq 124 ]]; then
+    log "systemctl restart $SERVICE gave no answer within ${SERVICE_RESTART_TIMEOUT_S} s."
+    log "code is updated; check the service on the Pi (systemctl status $SERVICE)."
+    exit 1
 else
     log "could not restart $SERVICE (need NOPASSWD sudo for 'systemctl restart $SERVICE')."
     log "code is updated; it will run after the next manual restart/reboot."
