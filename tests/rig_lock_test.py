@@ -8,6 +8,8 @@ real holders are separate processes) until the test writes a line to its stdin.
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -78,6 +80,38 @@ class RigLockTest(unittest.TestCase):
         rig_lock.release(fd)
         self.assertIn("waiting", lines[0])
         self.assertIn("rig free", lines[1])
+
+    # ── acquire_timeout: the CI sync waits a bounded time ────────────────────
+
+    def test_free_lock_is_taken_at_once(self):
+        logs = []
+        fd = rig_lock.acquire_timeout(5, log=logs.append, path=self.path, poll_s=0.05)
+        self.assertIsNotNone(fd)
+        self.assertEqual(logs, [])
+        rig_lock.release(fd)
+
+    def test_held_lock_gives_none_after_the_time(self):
+        self._hold()
+        logs = []
+        start = time.monotonic()
+        fd = rig_lock.acquire_timeout(0.3, log=logs.append, path=self.path,
+                                      poll_s=0.05, what="ci-sync")
+        waited = time.monotonic() - start
+        self.assertIsNone(fd)
+        self.assertGreaterEqual(waited, 0.3)
+        self.assertLess(waited, 5)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[ci-sync] the rig is in use", logs[0])
+        self.assertIn("waiting up to 0 s", logs[0])
+
+    def test_lock_released_during_the_wait_is_taken(self):
+        holder = self._hold()
+        logs = []
+        threading.Timer(0.3, self._let_go, args=(holder,)).start()
+        fd = rig_lock.acquire_timeout(10, log=logs.append, path=self.path, poll_s=0.05)
+        self.assertIsNotNone(fd)
+        self.assertIn("rig free after", logs[-1])
+        rig_lock.release(fd)
 
 
 if __name__ == "__main__":

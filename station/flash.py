@@ -11,6 +11,12 @@ from .config import (
     RIGHT_BOOTSEL_PIN, RIGHT_RUN_PIN, RIGHT_USB_PORT,
     USB_HUB_LOCATION, GPIO_INVERTED,
 )
+from .timeouts import (
+    PICOTOOL_LOAD_TIMEOUT_S, PICOTOOL_REBOOT_TIMEOUT_S, PROCESS_LIST_TIMEOUT_S,
+    UHUBCTL_TIMEOUT_S, run_bounded,
+)
+
+_PIPES = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
 
 # Signal levels for asserting / releasing active-low pins.
 # Inverted (2N2222 NPN BJT low-side switch, default):
@@ -78,10 +84,14 @@ class FlashController:
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     def _usb_power(self, port: int, on: bool) -> None:
-        subprocess.run(
-            ["sudo", "uhubctl", "-l", USB_HUB_LOCATION, "-p", str(port), "-a", "on" if on else "off"],
-            check=True, capture_output=True,
-        )
+        try:
+            run_bounded(
+                ["sudo", "uhubctl", "-l", USB_HUB_LOCATION, "-p", str(port), "-a", "on" if on else "off"],
+                UHUBCTL_TIMEOUT_S, check=True, **_PIPES,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"uhubctl gave no answer within {UHUBCTL_TIMEOUT_S} s (port {port})") from exc
 
     def _flash_with_picotool(self, firmware_path: str, log, device=None) -> None:
         # picotool talks to the RP2040 bootrom over the PICOBOOT USB interface
@@ -104,17 +114,25 @@ class FlashController:
         log(f"[flash] loading with picotool: {firmware_path}"
             + (f" (bus {device[0]} address {device[1]})" if device else ""))
         try:
-            subprocess.run(
+            run_bounded(
                 ["sudo", "picotool", "load", firmware_path, "--update", *target],
-                check=True, capture_output=True,
+                PICOTOOL_LOAD_TIMEOUT_S, check=True, log=log, **_PIPES,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"picotool load did not end within {PICOTOOL_LOAD_TIMEOUT_S} s") from exc
         except subprocess.CalledProcessError as exc:
             out = (exc.stdout or b"").decode(errors="replace").strip()
             err = (exc.stderr or b"").decode(errors="replace").strip()
             raise RuntimeError(
                 f"picotool exited {exc.returncode}: {err or out or '(no output)'}"
             ) from exc
-        subprocess.run(["sudo", "picotool", "reboot", *target], check=True, capture_output=True)
+        try:
+            run_bounded(["sudo", "picotool", "reboot", *target],
+                        PICOTOOL_REBOOT_TIMEOUT_S, check=True, **_PIPES)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"picotool reboot did not end within {PICOTOOL_REBOOT_TIMEOUT_S} s") from exc
 
     def _scan_bootsel(self) -> set:
         """(bus, address) of every RP-series chip currently in BOOTSEL — the
@@ -126,7 +144,8 @@ class FlashController:
         its baseline from here, and an empty baseline taken while the other half
         sits in BOOTSEL would make that half look new and get this half's image."""
         try:
-            res = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=5)
+            res = subprocess.run(["lsusb"], capture_output=True, text=True,
+                                 timeout=PROCESS_LIST_TIMEOUT_S)
         except Exception as exc:
             raise RuntimeError(f"lsusb failed: {exc}") from exc
         if res.returncode != 0:
@@ -272,10 +291,13 @@ class FlashController:
         if side not in _SIDES:
             raise ValueError(f"Unknown side '{side}'")
         _, _, usb_port = _SIDES[side]
-        result = subprocess.run(
-            ["sudo", "uhubctl", "-l", USB_HUB_LOCATION, "-p", str(usb_port)],
-            capture_output=True, text=True,
-        )
+        try:
+            result = run_bounded(
+                ["sudo", "uhubctl", "-l", USB_HUB_LOCATION, "-p", str(usb_port)],
+                UHUBCTL_TIMEOUT_S, text=True, **_PIPES,
+            )
+        except subprocess.TimeoutExpired:
+            return None
         for line in result.stdout.splitlines():
             if f"Port {usb_port}:" in line:
                 return "power" in line

@@ -13,6 +13,9 @@ The RPi4 is not directly accessible from Claude Code on the web. Development cyc
    immediately, tap the **UPDATE** badge in the touch UI (or `sudo systemctl start
    polykybd-update.service`). The old manual path still works:
    `git -C /opt/polykybd-ctnd pull && sudo systemctl restart polykybd-ctnd`.
+   A CI job also brings `main` to the rig (its sync step, see below). The station
+   UI then restarts itself when the rig is free, if the sync changed `station/` or
+   `requirements.txt` ([`SELF_UPDATE.md`](SELF_UPDATE.md)).
 
 > **⚠️ HIL CI runs the *installed* `/opt/polykybd-ctnd`, NOT a fresh checkout** —
 > `qmk-test.yml`'s "Locate station directory" step just finds the install and runs

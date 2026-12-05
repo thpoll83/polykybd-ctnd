@@ -50,6 +50,7 @@
           <input type="checkbox" id="extended-tests"> Extended
         </label>
         <button class="btn btn-teal"  id="btn-perf"        onclick="runPerf()" title="Flash the selected PROFILING firmware pair and measure main-loop timing, overlay cost and HID latency">Measure Perf</button>
+        <button class="btn btn-red"   id="btn-stop-run"    onclick="stopRun()" disabled title="Stop the flash, test run or measurement that this UI started. It stops at its next step; a firmware load that runs is waited for. A CI job cannot be stopped here: cancel it on GitHub.">Stop run</button>
       </div>
       <div id="results"><p class="placeholder">No test run yet. Results appear here, one row per test.</p></div>
     </section>

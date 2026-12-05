@@ -6,6 +6,8 @@ The UI (station/ui/app.py) and the CI jobs (``python -m station.test_runner``,
 HID, GPIO and camera. Both take an flock on ``var/rig.lock`` for the whole
 operation. The UI asks without waiting and refuses when the lock is taken; a
 CI job waits for it, so a UI action that is already running finishes first.
+The CI sync (station/ci_sync.py) changes the code the other holders run, so it
+takes the same lock, and waits for it only a bounded time (acquire_timeout).
 The kernel drops the lock when the holding process exits, also on a crash.
 """
 import fcntl
@@ -71,6 +73,28 @@ def acquire_waiting(log=print, path: Path = LOCK_PATH) -> int:
     _mark_holder(fd)
     log(f"[runner] rig free after {time.monotonic() - start:.0f} s")
     return fd
+
+
+def acquire_timeout(timeout_s: float, log=print, path: Path = LOCK_PATH,
+                    poll_s: float = 2.0, what: str = "runner") -> int | None:
+    """Wait at most ``timeout_s`` for the lock. Returns the descriptor, or
+    None when the lock is still held after that time. Logs once while it
+    waits. flock has no timeout of its own, so this asks again every
+    ``poll_s`` seconds."""
+    fd = try_acquire(path)
+    if fd is not None:
+        return fd
+    who = holder(path)
+    log(f"[{what}] the rig is in use" + (f" ({who})" if who else "")
+        + f"; waiting up to {timeout_s:.0f} s for it to finish…")
+    start = time.monotonic()
+    while time.monotonic() - start < timeout_s:
+        time.sleep(min(poll_s, max(0.0, timeout_s - (time.monotonic() - start))))
+        fd = try_acquire(path)
+        if fd is not None:
+            log(f"[{what}] rig free after {time.monotonic() - start:.0f} s")
+            return fd
+    return None
 
 
 def release(fd: int | None) -> None:

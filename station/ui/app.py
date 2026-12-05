@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+import collections
 import json
 import logging
 import os
@@ -13,11 +14,33 @@ import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, Response, render_template, jsonify, request
-from flask_socketio import SocketIO
 
-from station import rig_lock
-from station.config import (
+
+def _head_at_load():
+    """The commit of the checkout, read before this process imports the station
+    modules. A sync that changes the checkout after this point leaves a
+    difference to this commit, so the code watch (_code_watch_once) sees it.
+    Read later, the commit could be newer than the code that was loaded."""
+    root = Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists():
+        return None
+    try:
+        out = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
+
+
+_PROCESS_START = time.time()
+_LOADED_HEAD = _head_at_load()
+
+from flask import Flask, Response, render_template, jsonify, request  # noqa: E402
+from flask_socketio import SocketIO  # noqa: E402
+
+from station import ci_sync, rig_lock  # noqa: E402
+from station import timeouts as T  # noqa: E402
+from station.config import (  # noqa: E402
     FIRMWARE_DIR, UI_HOST, UI_PORT, UI_CORS_ORIGINS, GITHUB_REPO, GITHUB_TOKEN,
     RUNNER_LABELS, UPDATE_BRANCH,
 )
@@ -42,6 +65,12 @@ REGISTER_SCRIPT = REPO_ROOT / "scripts" / "register-runner.sh"
 UPDATE_SCRIPT   = REPO_ROOT / "scripts" / "self-update.sh"
 UPDATE_SERVICE  = "polykybd-update.service"   # oneshot unit that runs self-update.sh
 CTND_SERVICE    = "polykybd-ctnd.service"     # this very service (restarted to apply)
+# Written by station/ci_sync.py when a checkout failed twice: the files can be a
+# mix of two commits. Removed by the next sync that succeeds.
+CHECKOUT_BROKEN = REPO_ROOT / "var" / "checkout-broken"
+# The requirements.txt blob id of the last pip install that succeeded, written
+# by station/ci_sync.py and scripts/self-update.sh.
+REQ_INSTALLED = REPO_ROOT / "var" / "requirements-installed"
 
 _status         = {"value": "idle"}
 _ci_state       = {"running": False, "url": None}
@@ -54,6 +83,60 @@ _run_state      = {"left": False, "right": False}   # False = released (HIGH)
 
 def emit_log(msg: str) -> None:
     socketio.emit("log", {"msg": msg})
+    _stop_point()
+
+
+# ── Stop run ──────────────────────────────────────────────────────────────────
+# The actions that _run_exclusive() starts (Flash, Run Tests, Measure Perf,
+# Measure phase) run in this process, on one worker thread each. "Stop run"
+# sets a flag. The worker thread sees it at its next log line (_stop_point(),
+# called by emit_log) and gets _RunStopped there. The action's own ``finally``
+# blocks then run (GPIO cleanup, HID close), and the worker of _run_exclusive()
+# releases the locks.
+#
+# So an action stops at a log line, not in the middle of a call. A command
+# that runs at that moment is waited for: a firmware load through sudo ends by
+# itself or at its time limit (station/timeouts.py), and run_bounded() keeps
+# an exception of the log until the command has ended.
+
+class _RunStopped(BaseException):
+    """The user stopped the run. Not an Exception: the ``except Exception``
+    clauses of the runners (one failed test, one failed step) must not take
+    it for a failure and go on."""
+
+
+# what: the name of the action that runs, or None. thread: its worker thread.
+# stop: the user asked for a stop. delivered: the worker got _RunStopped (it is
+# raised once, so the cleanup that follows can log).
+# cleanup: the action's work has ended and its cleanup runs (_stop_disarm()).
+_run_ctl = {"what": None, "thread": None, "stop": False, "delivered": False,
+            "cleanup": False}
+_run_ctl_lock = threading.Lock()
+
+
+def _stop_point() -> None:
+    """Raise _RunStopped in the worker thread of the action when a stop was
+    requested. Other threads (the firmware console reader, socket handlers)
+    log through emit_log too and are not touched."""
+    if not _run_ctl["stop"] or _run_ctl["delivered"]:
+        return
+    if _run_ctl["thread"] != threading.get_ident():
+        return
+    with _run_ctl_lock:
+        if not _run_ctl["stop"] or _run_ctl["delivered"]:
+            return
+        _run_ctl["delivered"] = True
+    raise _RunStopped()
+
+
+def _stop_disarm() -> None:
+    """Called by an action when its work has ended and only its cleanup is
+    left: a stop that comes now must not cut the cleanup."""
+    with _run_ctl_lock:
+        if _run_ctl["thread"] == threading.get_ident() and not _run_ctl["delivered"]:
+            _run_ctl["stop"] = False
+            _run_ctl["thread"] = None
+            _run_ctl["cleanup"] = True
 
 
 def set_status(s: str) -> None:
@@ -213,14 +296,33 @@ if GITHUB_REPO:
 # defers while the rig is busy). This poller just fetches the tracked branch and
 # counts how far behind the checkout is.
 
-def _git(*args, timeout=20):
-    """Run git in the repo root. Returns stdout (stripped) or None on any error."""
+def _git(*args, timeout=T.GIT_LOCAL_TIMEOUT_S):
+    """Run git in the repo root. Returns stdout (stripped) or None on any error,
+    a timeout included."""
     try:
         out = subprocess.run(
             ["git", "-C", str(REPO_ROOT), *args],
             capture_output=True, text=True, timeout=timeout,
         )
         return out.stdout.strip() if out.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        _log.warning("git %s: no answer within %s s", args[0] if args else "", timeout)
+        return None
+    except Exception:
+        return None
+
+
+def _git_rc(*args, timeout=T.GIT_LOCAL_TIMEOUT_S):
+    """Exit code of git in the repo root, or None on a timeout or when git
+    could not start."""
+    try:
+        return subprocess.run(
+            ["git", "-C", str(REPO_ROOT), *args],
+            capture_output=True, text=True, timeout=timeout,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        _log.warning("git %s: no answer within %s s", args[0] if args else "", timeout)
+        return None
     except Exception:
         return None
 
@@ -233,7 +335,7 @@ def _update_status() -> dict:
     other badges' graceful-degradation style.
     """
     # Fetch is best-effort; if it fails we still report against the last-known ref.
-    _git("fetch", "--quiet", "origin", UPDATE_BRANCH)
+    _git("fetch", "--quiet", "origin", UPDATE_BRANCH, timeout=T.GIT_FETCH_TIMEOUT_S)
     behind = _git("rev-list", "--count", f"HEAD..origin/{UPDATE_BRANCH}")
     if behind is None or not behind.isdigit():
         return {"state": "unknown", "behind": None, "branch": UPDATE_BRANCH}
@@ -241,10 +343,50 @@ def _update_status() -> dict:
     return {"state": "current" if n == 0 else "behind", "behind": n, "branch": UPDATE_BRANCH}
 
 
+# How long the 'updating' state is trusted without asking systemd: the time the
+# queued start needs until the unit shows as activating.
+UPDATING_GRACE_S = 30
+
+
+def _update_unit_running() -> bool:
+    """True while polykybd-update.service (the oneshot updater) runs."""
+    try:
+        out = subprocess.run(["systemctl", "is-active", UPDATE_SERVICE],
+                             capture_output=True, text=True,
+                             timeout=T.SYSTEMCTL_QUERY_TIMEOUT_S).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out in ("activating", "active", "reloading", "deactivating")
+
+
+def _update_in_progress() -> bool:
+    """True while an update that the Update button started still runs.
+
+    The button sets the state to 'updating'. The updater ends this process when
+    it restarts the service. It can also end without a restart (it deferred, or
+    the checkout was up to date); then the state must not stay 'updating',
+    because the badge would show it without end and the code watch would never
+    restart."""
+    if _update_state.get("state") != "updating":
+        return False
+    since = _update_state.get("since")
+    if since is not None and time.monotonic() - since < UPDATING_GRACE_S:
+        return True
+    return _update_unit_running()
+
+
+def _update_refresh():
+    """Read the update status and send it, whatever the state was."""
+    _update_state.pop("since", None)
+    _update_state.update(_update_status())
+    socketio.emit("update_status", dict(_update_state))
+
+
 def _update_poll_once():
     # Don't clobber a transient 'updating' state we set when the button is pressed.
-    if _update_state.get("state") == "updating":
+    if _update_in_progress():
         return
+    _update_state.pop("since", None)
     _update_state.update(_update_status())
     socketio.emit("update_status", dict(_update_state))
 
@@ -282,7 +424,8 @@ def _runner_dir(unit=None):
         try:
             wd = subprocess.run(
                 ["systemctl", "show", "-p", "WorkingDirectory", "--value", unit],
-                capture_output=True, text=True, timeout=5).stdout.strip()
+                capture_output=True, text=True,
+                timeout=T.SYSTEMCTL_QUERY_TIMEOUT_S).stdout.strip()
             if wd:
                 candidates.append(Path(wd))
         except Exception:
@@ -316,7 +459,8 @@ def _diag_local_runner(log) -> dict:
             out = subprocess.run(
                 ["systemctl", "list-units", "--all", "--no-legend", "--plain",
                  "--type=service", "actions.runner.*"],
-                capture_output=True, text=True, timeout=10).stdout
+                capture_output=True, text=True,
+                timeout=T.SYSTEMCTL_QUERY_TIMEOUT_S).stdout
             units = [ln.split() for ln in out.splitlines() if ln.strip()]
             if units:
                 for parts in units:
@@ -341,7 +485,8 @@ def _diag_local_runner(log) -> dict:
             ts = subprocess.run(
                 ["systemctl", "show", "-p", "ActiveEnterTimestampMonotonic",
                  "--value", info["unit"]],
-                capture_output=True, text=True, timeout=5).stdout.strip()
+                capture_output=True, text=True,
+                timeout=T.SYSTEMCTL_QUERY_TIMEOUT_S).stdout.strip()
             mono = int(ts) / 1_000_000  # microseconds → seconds since boot
             with open("/proc/uptime") as f:
                 uptime = float(f.read().split()[0])
@@ -362,7 +507,8 @@ def _diag_local_runner(log) -> dict:
 
     try:
         proc = subprocess.run(["pgrep", "-af", "Runner.Listener"],
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True,
+                              timeout=T.PROCESS_LIST_TIMEOUT_S)
         if proc.returncode == 0 and proc.stdout.strip():
             log(f"    [✓] Runner.Listener running (pid {proc.stdout.split()[0]})")
             info["process_running"] = True
@@ -617,8 +763,14 @@ def index():
 def status():
     """Current station status as JSON. Polled by scripts/self-update.sh so the
     updater can defer a pull+restart while the rig is mid flash/test (any value
-    other than 'idle'/'error' means busy)."""
-    return jsonify({"status": _status["value"]})
+    other than 'idle'/'error' means busy). ``manual_action`` is true while a
+    manual control (USB power, BOOTSEL, reset, handedness) works on the
+    hardware: these set no status and take no lock, and the updater defers
+    for them too. It is also true while a click on such a control waits in
+    the queue (``queued_controls``, in the order they will run)."""
+    return jsonify({"status": _status["value"],
+                    "manual_action": bool(_manual_action_running()),
+                    "queued_controls": _queued_controls()})
 
 
 CI_FINISHED_SHOWN = 5   # finished runs kept in the Runner tab to look back at
@@ -1049,6 +1201,103 @@ def on_run_diagnostics(_data=None):
     threading.Thread(target=_run_diagnostics, daemon=True).start()
 
 
+def _session_pids(sid: int, proc_dir: str = "/proc") -> list[int]:
+    """The pids of the session ``sid`` (field 6 of /proc/<pid>/stat)."""
+    found = []
+    try:
+        entries = [e for e in os.listdir(proc_dir) if e.isdigit()]
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            with open(os.path.join(proc_dir, entry, "stat")) as f:
+                # The command name (field 2) can contain spaces and brackets.
+                fields = f.read().rsplit(")", 1)[1].split()
+            if int(fields[3]) == sid and fields[0] != "Z":
+                found.append(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    return sorted(found)
+
+
+def _end_session(proc, poll_s: float = 0.2) -> None:
+    """Stop a script that reached its time limit, with every process of its
+    session, and return when all of them have ended.
+
+    The script holds the rig lock (self-update.sh, fd 9) and its children
+    inherit it. A pip that still ran after this function returned would change
+    the venv with nothing left to record the result. So: SIGTERM to all,
+    SIGKILL after TERMINATE_GRACE_S to those that remain, then wait. A process
+    of another user (a root child of sudo) cannot be signalled from here; the
+    wait is then for its own end, with one log line that names it."""
+    sid = proc.pid
+    said = False
+    deadline = time.monotonic() + T.TERMINATE_GRACE_S
+    sig = signal.SIGTERM
+    while True:
+        if proc.poll() is None:
+            pids = sorted(set(_session_pids(sid)) | {proc.pid})
+        else:
+            pids = _session_pids(sid)
+        if not pids:
+            return
+        refused = []
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                refused.append(pid)
+        if sig == signal.SIGKILL and refused and not said:
+            said = True
+            emit_log(f"[ui] the script's process(es) {', '.join(map(str, refused))} cannot be "
+                     "stopped from the UI. The rig stays locked until they have ended. "
+                     f"To end them by hand: sudo kill {' '.join(map(str, refused))}")
+        time.sleep(poll_s)
+        if time.monotonic() >= deadline:
+            sig = signal.SIGKILL
+
+
+def _stream_script(argv: list[str], timeout: float) -> int | None:
+    """Run a script, send each output line to the log panel, and return its
+    exit code. Returns None when the script did not end within ``timeout``
+    seconds: it is then stopped, with the processes it started, and this
+    function returns when they have ended.
+
+    The script gets its own session, and the stop goes to every process of
+    that session (_end_session()). The process group of the script is not
+    enough: ``timeout`` puts the command it runs (git, pip) into a group of
+    its own. A child can keep the output pipe open, so the lines are read on a
+    second thread and this function does not wait for the end of the pipe."""
+    # Audit: the two callers pass ["bash", <script>, <flag>]. The script is
+    # REGISTER_SCRIPT or UPDATE_SCRIPT (paths inside this checkout) and the flag
+    # is a literal in this file. No Socket.IO payload reaches argv. No shell.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1, start_new_session=True,
+    )
+
+    def _pump():
+        try:
+            for line in proc.stdout:
+                emit_log(line.rstrip())
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _end_session(proc)
+        return None
+    # The last lines. A child can still hold the pipe, so this wait is bounded.
+    reader.join(timeout=T.STREAM_DRAIN_TIMEOUT_S)
+    return rc
+
+
 def _run_runner_script(flag: str, banner: str, ok_msg: str, fail_msg: str):
     """Stream `register-runner.sh <flag>` output to the log panel and reflect the
     result in the status dot + RUNNER badge. Runs on a background thread."""
@@ -1062,19 +1311,16 @@ def _run_runner_script(flag: str, banner: str, ok_msg: str, fail_msg: str):
         emit_log(f"════════ {banner} ════════")
         rc = None
         try:
-            proc = subprocess.Popen(
-                ["bash", script, flag],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1,
-            )
-            for line in proc.stdout:
-                emit_log(line.rstrip())
-            rc = proc.wait()
+            rc = _stream_script(["bash", script, flag], T.RUNNER_SCRIPT_TIMEOUT_S)
         except Exception as exc:
             emit_log(f"[ui] {fail_msg}: {exc}")
             set_status("error")
         else:
-            if rc == 0:
+            if rc is None:
+                emit_log(f"[ui] {fail_msg}: register-runner.sh did not end within "
+                         f"{T.RUNNER_SCRIPT_TIMEOUT_S} s and was stopped")
+                set_status("error")
+            elif rc == 0:
                 emit_log(f"[ui] {ok_msg}")
                 set_status("idle")
             else:
@@ -1144,56 +1390,478 @@ def _update_in_process() -> None:
     emit_log("[ui] falling back to running scripts/self-update.sh directly.")
     head_before = _git("rev-parse", "HEAD")
     try:
-        proc = subprocess.Popen(
-            ["bash", str(UPDATE_SCRIPT), "--no-restart"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
-        for line in proc.stdout:
-            emit_log(line.rstrip())
-        rc = proc.wait()
+        rc = _stream_script(["bash", str(UPDATE_SCRIPT), "--no-restart"],
+                            T.UPDATE_SCRIPT_TIMEOUT_S)
     except Exception as exc:
         emit_log(f"[ui] self-update.sh failed: {exc}")
+        return
+    if rc is None:
+        emit_log(f"[ui] self-update.sh did not end within {T.UPDATE_SCRIPT_TIMEOUT_S} s "
+                 "and was stopped — not restarting the station.")
         return
     if rc != 0:
         emit_log(f"[ui] self-update.sh exited {rc} — not restarting the station.")
         return
 
-    # Exit 0 also means "deferred": the script does not update while a CI job
-    # holds the rig lock, and it releases its own lock when it ends. Take the
-    # lock here, so the restart cannot stop a HIL run. The restart ends this
-    # process, and that releases the lock.
-    try:
-        rig_fd = rig_lock.try_acquire()
-    except OSError as exc:
-        emit_log(f"[ui] cannot open the rig lock ({exc}) — not restarting {CTND_SERVICE}.")
-        return
-    if rig_fd is None:
-        emit_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
-                 f"not restarting {CTND_SERVICE} now.")
-        if _git("rev-parse", "HEAD") != head_before:
-            # The script applied the update before the other process took the
-            # lock. Update would now answer "already up to date" and restart
-            # nothing, so name the command that loads the new code.
-            emit_log("[ui] the code IS updated — it runs after the next restart or reboot. "
-                     "When the run has finished:")
-            emit_log(f"[ui]   sudo systemctl restart {CTND_SERVICE}")
-        else:
-            emit_log("[ui] press Update again when the run has finished.")
+    # Exit 0 also means "up to date" or "deferred": the script does not update
+    # while a CI job runs or holds the rig lock. Only a moved HEAD is an applied
+    # update, and only that needs a restart.
+    head_after = _git("rev-parse", "HEAD")
+    if head_before is not None and head_after == head_before:
+        emit_log("[ui] the script applied no update (see its lines above) — no restart. "
+                 "If it deferred, press Update again when the run has finished.")
         return
 
-    emit_log(f"[ui] restarting {CTND_SERVICE} to apply — the UI will reconnect.")
+    result = _restart_station()
+    if result == "busy":
+        # The script applied the update and another process took the rig
+        # before the restart. _code_watch_once() restarts when the rig is free.
+        emit_log("[ui] the code IS updated. If it changed station code, the station "
+                 "restarts itself when the rig is free.")
+        emit_log(f"[ui] to restart by hand:  sudo systemctl restart {CTND_SERVICE}")
+
+
+def _rig_in_use() -> str:
+    """Why the station must not restart now, or "" when the rig is free as
+    far as this process can see without taking a lock."""
+    if _status["value"] not in ("idle", "error"):
+        return f"status '{_status['value']}'"
+    if _ci_job_on_rig():
+        return "a CI job is running on the rig"
+    return _manual_action_running() or _checkout_incomplete()
+
+
+# The manual controls (USB power, BOOTSEL, reset, handedness) take no lock and
+# set no status. This count is only for the restart: the service does not
+# restart itself while one of them works on the hardware.
+_manual_actions = {"count": 0}
+_manual_actions_lock = threading.Lock()
+
+
+def _start_manual_action(body) -> None:
+    """Run a manual control on a worker thread and count it while it runs."""
+    with _manual_actions_lock:
+        _manual_actions["count"] += 1
+
+    def _wrapped():
+        try:
+            body()
+        finally:
+            with _manual_actions_lock:
+                _manual_actions["count"] -= 1
+
     try:
-        res = subprocess.run(["sudo", "-n", "systemctl", "restart", CTND_SERVICE],
-                             capture_output=True, text=True, timeout=30)
-    except Exception as exc:
-        res = None
-        emit_log(f"[ui] restart failed: {exc}")
-    if res is not None and res.returncode != 0:
-        emit_log(f"[ui] could not restart: {res.stderr.strip() or res.returncode}")
-        emit_log("[ui] the code IS updated — it runs after the next restart or reboot:")
-        emit_log(f"[ui]   sudo systemctl restart {CTND_SERVICE}")
-    # Reached only when the restart did not end this process.
+        threading.Thread(target=_wrapped, daemon=True).start()
+    except BaseException:
+        with _manual_actions_lock:
+            _manual_actions["count"] -= 1
+        raise
+
+
+def _manual_action_running() -> str:
+    with _manual_actions_lock:
+        if _manual_actions["count"]:
+            return "a manual control action is running"
+    with _control_queue_lock:
+        if _control_queue or _control_queue_state["draining"]:
+            return "a manual control waits in the queue"
+    return ""
+
+
+# ── Manual controls during a run: the queue ───────────────────────────────────
+# A click on USB power, BOOTSEL, reset or handedness while a run uses the rig
+# is not executed at once (it would change the hardware under the run) and not
+# refused: it is stored and executed when the rig is free again. "A run uses
+# the rig" means that this process holds _RIG_LOCK (an action started through
+# _run_exclusive(), or a restart), or that another process holds var/rig.lock
+# (a CI job, the CI sync, the updater).
+#
+# One entry per control (key), so no size limit is needed: a second click on
+# the same control replaces the entry and keeps its place. The entries run in
+# the order of their first click. The queue is in memory only: a click that
+# still waits when the process ends is lost (logged in _on_sigterm).
+_control_queue: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
+_control_queue_lock = threading.Lock()
+_control_queue_state = {"draining": False}
+
+
+def _queued_controls() -> list[str]:
+    with _control_queue_lock:
+        return [label for label, _body in _control_queue.values()]
+
+
+def _rig_used_by_a_run() -> str:
+    """Who uses the rig, or "" when a manual control can run now.
+
+    The rig lock is tried without waiting and released at once. That try is
+    made with _RIG_LOCK held: two descriptors of one process conflict in
+    flock(), so without it the try could make an action of this UI, started
+    at the same moment, see a foreign holder. When the lock file cannot be
+    opened, nothing is known and the control runs, as it did before."""
+    if not _RIG_LOCK.acquire(blocking=False):
+        return "an action of this UI"
+    try:
+        try:
+            fd = rig_lock.try_acquire()
+        except OSError:
+            return ""
+        if fd is None:
+            return rig_lock.holder() or "another process"
+        rig_lock.release(fd)
+        return ""
+    finally:
+        _RIG_LOCK.release()
+
+
+def _emit_control_queue() -> None:
+    socketio.emit("control_queue", {"queued": _queued_controls()})
+
+
+def _submit_control(key: str, label: str, body) -> str:
+    """Run a manual control now, or queue it while a run uses the rig.
+    Returns "started", "queued" or "replaced"."""
+    with _control_queue_lock:
+        waiting = bool(_control_queue) or _control_queue_state["draining"]
+        if key in _control_queue:
+            _control_queue[key] = (label, body)        # same place, last request
+            result = "replaced"
+        else:
+            who = "" if waiting else _rig_used_by_a_run()
+            if not waiting and not who:
+                result = "started"
+            else:
+                _control_queue[key] = (label, body)
+                result = "queued"
+    if result == "started":
+        _start_manual_action(body)
+        return result
+    if result == "replaced":
+        emit_log(f"[ui] queued: {label} replaces the earlier click on this control.")
+    else:
+        emit_log(f"[ui] queued: {label} runs after the current run"
+                 + (f" (the rig is used by {who})." if who else " (after the controls queued before it)."))
+    _emit_control_queue()
+    # Other entries were waiting and the rig can be free already.
+    _drain_control_queue()
+    return result
+
+
+def _drain_control_queue() -> bool:
+    """Run the queued controls, in order, when no run uses the rig. Called at
+    the end of an action of this UI and by _control_queue_loop() (for a
+    foreign holder of the rig lock). True when a worker was started."""
+    with _control_queue_lock:
+        if _control_queue_state["draining"] or not _control_queue:
+            return False
+        if _rig_used_by_a_run():
+            return False
+        _control_queue_state["draining"] = True
+
+    def _work():
+        try:
+            while True:
+                # A run can have started after the last control.
+                if _rig_used_by_a_run():
+                    break
+                with _control_queue_lock:
+                    if not _control_queue:
+                        break
+                    _key, (label, body) = _control_queue.popitem(last=False)
+                emit_log(f"[ui] running the queued control: {label}")
+                try:
+                    body()
+                except Exception as exc:
+                    emit_log(f"[ui] the queued control {label} failed: {exc}")
+        finally:
+            with _control_queue_lock:
+                _control_queue_state["draining"] = False
+            try:
+                _emit_control_queue()
+            except Exception:
+                _log.debug("control_queue emit failed", exc_info=True)
+
+    try:
+        _start_manual_action(_work)
+    except BaseException:
+        with _control_queue_lock:
+            _control_queue_state["draining"] = False
+        raise
+    return True
+
+
+def _control_queue_loop():
+    """The check for a foreign holder: nothing in this process says when a CI
+    job has released the rig lock. The same interval as the code watch."""
+    while True:
+        time.sleep(T.CODE_WATCH_INTERVAL_S)
+        try:
+            _drain_control_queue()
+        except Exception:
+            _log.warning("control queue check failed", exc_info=True)
+
+
+def _start_control_queue_loop() -> None:
+    """Called once when the app is started as a program, not on import."""
+    threading.Thread(target=_control_queue_loop, daemon=True).start()
+
+
+def _checkout_incomplete() -> str:
+    """Why the files of the checkout cannot be used, or ""."""
+    if CHECKOUT_BROKEN.exists():
+        return f"a sync left the checkout incomplete, {CHECKOUT_BROKEN.name}"
+    return ""
+
+
+def _dependencies_missing() -> str:
+    """Why the service must not restart on the checked-out code, or "".
+
+    station/ci_sync.py and scripts/self-update.sh write the requirements.txt
+    blob of the last pip install that succeeded to var/requirements-installed.
+    When the checked-out requirements.txt is another one, an install failed or
+    has not run yet, and a restart could start a service that cannot import
+    its modules. The next sync or timer run installs and records it."""
+    if not (REPO_ROOT / ".git").exists():
+        return ""    # not a git checkout: no sync or update installs here
+    want = ci_sync.req_blob(REPO_ROOT)
+    if want is None:
+        # Not "no file": the next check asks git again.
+        return "git could not read requirements.txt of the checkout"
+    if not want:
+        return ""    # the commit has no requirements.txt
+    try:
+        have = REQ_INSTALLED.read_text().strip()
+    except (OSError, ValueError):
+        have = ""    # ValueError: not UTF-8, so not a record of an install
+    if have == want:
+        return ""
+    return ("the dependencies of the checked-out requirements.txt are not installed "
+            f"({REQ_INSTALLED.name} does not match)")
+
+
+def _restart_station(busy_log=None) -> str:
+    """Restart this service, but never during a run.
+
+    Takes the UI's own run lock and the rig lock first. A run started from the
+    UI holds both, a CI run or self-update.sh holds the rig lock, and a CI job
+    between two of its steps is seen through its Runner.Worker process. Both
+    locks stay held while systemd stops this process, so no run can start in
+    that time.
+
+    ``busy_log`` receives the line that says why the rig is in use (default:
+    the log panel).
+
+    Returns "busy" (nothing done, the rig is in use), "failed" (the restart
+    command did not work), "timeout" (the command ran into its time limit;
+    both locks stay held until systemd has no job for the unit, and a later
+    call may try again), or "restarted" (the command returned; systemd
+    normally ends this process before that)."""
+    log = emit_log
+    busy_log = busy_log or emit_log
+    why = _rig_in_use() or _dependencies_missing()
+    if why:
+        busy_log(f"[ui] no restart now ({why}) — not restarting {CTND_SERVICE}.")
+        return "busy"
+    if not _RIG_LOCK.acquire(blocking=False):
+        busy_log(f"[ui] the rig is in use (a run from this UI) — not restarting {CTND_SERVICE} now.")
+        return "busy"
+    rig_fd = None
+    keep_locks = False
+    try:
+        try:
+            rig_fd = rig_lock.try_acquire()
+        except OSError as exc:
+            log(f"[ui] cannot open the rig lock ({exc}) — not restarting {CTND_SERVICE}.")
+            return "failed"
+        if rig_fd is None:
+            busy_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
+                f"not restarting {CTND_SERVICE} now.")
+            return "busy"
+        # Again, now with the rig lock: a CI sync that held it until a moment
+        # ago can have checked out another commit, failed its pip install, or
+        # marked the checkout incomplete after the check above.
+        why = _manual_action_running() or _checkout_incomplete() or _dependencies_missing()
+        if why:
+            busy_log(f"[ui] no restart now ({why}) — not restarting {CTND_SERVICE}.")
+            return "busy"
+        log(f"[ui] restarting {CTND_SERVICE} to load the new code — the UI will reconnect.")
+        try:
+            res = T.run_bounded(["sudo", "-n", "systemctl", "restart", CTND_SERVICE],
+                                T.SERVICE_RESTART_TIMEOUT_S,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except subprocess.TimeoutExpired:
+            # run_bounded returned, so the systemctl command has ended. The
+            # restart can still happen: systemd keeps the queued job. Releasing the locks now would let a run
+            # start that the late restart then stops. A thread keeps them until
+            # systemd has no job for the unit and the command has ended.
+            log(f"[ui] restart failed: systemctl gave no answer within "
+                f"{T.SERVICE_RESTART_TIMEOUT_S} s. The rig stays locked until systemd "
+                f"has no restart job for {CTND_SERVICE} any more.")
+            log(f"[ui] check over SSH:  systemctl status {CTND_SERVICE}")
+            threading.Thread(target=_release_after_restart_job, args=(rig_fd,),
+                             daemon=True).start()
+            keep_locks = True
+            return "timeout"
+        except Exception as exc:
+            log(f"[ui] restart failed: {exc}")
+            res = None
+        if res is not None and res.returncode == 0:
+            return "restarted"
+        if res is not None:
+            log(f"[ui] could not restart: {(res.stderr or '').strip() or res.returncode}")
+        log("[ui] the code IS updated — it runs after the next restart or reboot:")
+        log(f"[ui]   sudo systemctl restart {CTND_SERVICE}")
+        return "failed"
+    finally:
+        # Reached only when the restart did not end this process.
+        if not keep_locks:
+            rig_lock.release(rig_fd)
+            _RIG_LOCK.release()
+
+
+def _restart_job_pending() -> bool:
+    """True while systemd has a queued or running job for this service, and
+    when systemd does not answer (then nothing is known, so nothing is
+    released). False where there is no systemctl."""
+    try:
+        res = subprocess.run(["systemctl", "show", "-p", "Job", "--value", CTND_SERVICE],
+                             capture_output=True, text=True,
+                             timeout=T.SYSTEMCTL_QUERY_TIMEOUT_S)
+    except FileNotFoundError:
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    if res.returncode != 0:
+        return True
+    return res.stdout.strip() not in ("", "0")
+
+
+def _release_after_restart_job(rig_fd, poll_s: float = T.LINGER_POLL_S) -> None:
+    """Hold the UI lock and the rig lock while a restart that reached its time
+    limit can still happen, then release both. systemd normally ends this
+    process before that. Afterwards the code watch may try the restart again."""
+    while _restart_job_pending():
+        time.sleep(poll_s)
+    emit_log(f"[ui] systemd has no restart job for {CTND_SERVICE} any more — the rig is free. "
+             f"To load the new code:  sudo systemctl restart {CTND_SERVICE}")
     rig_lock.release(rig_fd)
+    _RIG_LOCK.release()
+
+
+# ── Restart after the checkout changed ────────────────────────────────────────
+# A CI job syncs this checkout to origin/main (station/ci_sync.py), and the
+# fallback above can apply an update while the rig is in use. Neither restarts
+# this process, which then runs the old code. So the process remembers the
+# commit it started on and restarts itself when the checkout has moved to a
+# commit with other station code, at a time when nothing uses the rig.
+
+# Paths the running service loads. A commit that changes only docs, tests or
+# scripts needs no restart.
+SERVICE_CODE_PATHS = ("station", "requirements.txt")
+
+# started: commit this process loaded. announced / failed: checkout commit for
+# which the log panel already has the "changed" line / the failed restart.
+_code_watch = {"started": _LOADED_HEAD, "announced": None, "failed": None,
+               "not_service": False}
+
+
+def _in_station_service(cgroup_file: str = "/proc/self/cgroup") -> bool:
+    """True when this process runs as polykybd-ctnd.service. A development
+    server started by hand must not restart the installed service."""
+    try:
+        with open(cgroup_file) as f:
+            return f"/{CTND_SERVICE}" in f.read()
+    except OSError:
+        return False
+
+
+def _head_moved_since_start(reflog: Path | None = None) -> bool:
+    """True when git recorded a HEAD change after this process started (the
+    time of .git/logs/HEAD). When that file cannot be read: True, so a doubt
+    ends in one restart and not in old code that keeps running."""
+    reflog = reflog or REPO_ROOT / ".git" / "logs" / "HEAD"
+    try:
+        return reflog.stat().st_mtime >= _PROCESS_START
+    except OSError:
+        return True
+
+
+def _code_changed() -> tuple[str, str] | None:
+    """(start commit, checkout commit) when the checkout now holds other
+    station code than this process loaded, else None."""
+    started = _code_watch["started"]
+    head = _git("rev-parse", "HEAD")
+    if not head:
+        return None
+    if not started:
+        # git gave no commit when this process started. Take the commit now,
+        # unless HEAD moved after the start: then the loaded code is older than
+        # the checkout, and which commit it was is not known.
+        if _head_moved_since_start():
+            return "unknown", head
+        _code_watch["started"] = head
+        return None
+    if head == started:
+        return None
+    # Exit 0: no difference in the service's files. 1: a difference. Anything
+    # else (the start commit is unknown to git, a timeout): assume a difference.
+    if _git_rc("diff", "--quiet", started, head, "--", *SERVICE_CODE_PATHS) == 0:
+        return None
+    return started, head
+
+
+def _code_watch_once() -> str:
+    """One check. Returns what it did: "same", "not-service", "busy",
+    "failed", "timeout" or "restarted". Only "failed" is remembered for the
+    commit; after "timeout" the next check tries again when the locks are
+    free."""
+    change = _code_changed()
+    if change is None:
+        return "same"
+    started, head = change
+    if not _in_station_service():
+        if not _code_watch["not_service"]:
+            _code_watch["not_service"] = True
+            emit_log(f"[ui] the checkout changed ({started[:7]} → {head[:7]}). This process "
+                     f"is not {CTND_SERVICE}, so it does not restart itself.")
+        return "not-service"
+    if _update_in_progress():
+        return "busy"    # the updater restarts the service itself
+
+    if _code_watch["failed"] == head:
+        return "failed"   # said once, with the command; do not repeat every check
+    busy_log = _log.debug
+    if _code_watch["announced"] != head:
+        # Only the first check for a commit writes the "in use" reason to the
+        # log panel; the rig can stay in use for many checks.
+        _code_watch["announced"] = head
+        busy_log = emit_log
+        emit_log(f"[ui] the checkout changed ({started[:7]} → {head[:7]}); "
+                 "the station restarts itself when the rig is free.")
+    result = _restart_station(busy_log=busy_log)
+    if result == "failed":
+        _code_watch["failed"] = head
+    return result
+
+
+def _code_watch_loop():
+    while True:
+        time.sleep(T.CODE_WATCH_INTERVAL_S)
+        try:
+            _code_watch_once()
+        except Exception:
+            _log.warning("code watch failed", exc_info=True)
+
+
+def _start_code_watch() -> bool:
+    """Start the watch thread. Called once when the app is started as a
+    program, not on import, so a test that imports this module has no watch
+    thread. Only on a real git checkout, like the update poller. The start
+    commit is _LOADED_HEAD, read before the station modules were imported; when
+    git gave none then, _code_changed() takes it later."""
+    if not (REPO_ROOT / ".git").exists():
+        return False
+    threading.Thread(target=_code_watch_loop, daemon=True).start()
+    return True
 
 
 @socketio.on("update_now")
@@ -1228,15 +1896,17 @@ def on_update_now(_data=None):
         emit_log(f"[ui] {behind} commit(s) behind — pulling and restarting the station.")
         emit_log("[ui] the UI will drop and reconnect automatically.")
         _update_state["state"] = "updating"
+        _update_state["since"] = time.monotonic()
         socketio.emit("update_status", dict(_update_state))
 
         # Fire the oneshot updater in its own unit/cgroup (--no-block: don't wait;
         # it will restart this very service). Needs the NOPASSWD sudoers grant that
         # setup.sh installs for `systemctl start polykybd-update.service`.
         try:
-            rc = subprocess.run(
+            rc = T.run_bounded(
                 ["sudo", "-n", "systemctl", "start", "--no-block", UPDATE_SERVICE],
-                capture_output=True, text=True, timeout=15,
+                T.SYSTEMCTL_START_TIMEOUT_S,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             if rc.returncode != 0:
                 emit_log(f"[ui] could not start {UPDATE_SERVICE}: {rc.stderr.strip() or rc.returncode}")
@@ -1247,9 +1917,15 @@ def on_update_now(_data=None):
                 # sudoers grant degrades the button to "slower and it takes the UI
                 # down with it", not to "does nothing".
                 _update_in_process()
-                _update_poll_once()  # revert the badge from 'updating'
+                # The fallback has ended, so no updater runs. _update_poll_once()
+                # returns early while the state is 'updating': set the state
+                # directly, or the badge stays and the code watch never restarts.
+                _update_refresh()
         except Exception as exc:
             emit_log(f"[ui] update trigger failed: {exc}")
+            # The start can have been queued before the error. Without the
+            # grace time, the poll asks systemd whether the updater runs.
+            _update_state["since"] = None
             _update_poll_once()
 
     threading.Thread(target=_do, daemon=True).start()
@@ -1295,6 +1971,11 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
         emit_log(f"[ui] a CI job is running on the rig — {what} ignored; "
                  "try again when the Runner tab shows it finished")
         return False
+    if CHECKOUT_BROKEN.exists():
+        emit_log(f"[ui] a CI sync left the checkout incomplete ({CHECKOUT_BROKEN}) — "
+                 f"{what} ignored. The next CI job repairs it, or over SSH: "
+                 f"cd {REPO_ROOT} && venv/bin/python -m station.ci_sync")
+        return False
     if not _RIG_LOCK.acquire(blocking=False):
         emit_log(f"[ui] rig busy — {what} ignored "
                  "(a flash / test / perf run is already active)")
@@ -1313,17 +1994,99 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
                  f"{f' (pid {who})' if who else ''} — {what} ignored. If no CI job runs: "
                  f"sudo fuser -v {rig_lock.LOCK_PATH}")
         return False
+    # With the rig lock: a CI sync can have written the file and released the
+    # lock between the check above and this point. The same sync can have
+    # checked out new code and failed its pip install: the venv is then not
+    # the one of any requirements.txt, and a run on it proves nothing.
+    try:
+        why = _checkout_incomplete() or _dependencies_missing()
+    except Exception as exc:
+        # No worker thread exists yet that would release the locks.
+        _log.warning("the check of the checkout failed", exc_info=True)
+        why = f"the check of the checkout failed ({exc})"
+    if why:
+        rig_lock.release(rig_fd)
+        _RIG_LOCK.release()
+        emit_log(f"[ui] {what} ignored: {why}. The next CI job or update repairs it, or "
+                 f"over SSH: cd {REPO_ROOT} && venv/bin/python -m station.ci_sync")
+        return False
     set_status(busy_status)
 
     def _wrapped():
+        with _run_ctl_lock:
+            _run_ctl.update(what=what, thread=threading.get_ident(),
+                            stop=False, delivered=False, cleanup=False)
+        stopped = False
         try:
             body()
+        except _RunStopped:
+            stopped = True
         finally:
+            with _run_ctl_lock:
+                _run_ctl.update(what=None, thread=None, stop=False, delivered=False,
+                                cleanup=False)
+            if stopped:
+                try:
+                    emit_log(f"[ui] {what}: stopped by the user. {_after_stop_note(what)}")
+                    set_status("idle")
+                except Exception:
+                    _log.warning("could not report the stop", exc_info=True)
             rig_lock.release(rig_fd)
             _RIG_LOCK.release()
+            # The controls that were clicked during this action.
+            try:
+                _drain_control_queue()
+            except Exception:
+                _log.warning("control queue check failed", exc_info=True)
 
     threading.Thread(target=_wrapped, daemon=True).start()
     return True
+
+
+def _after_stop_note(what: str) -> str:
+    """What the user must know about the hardware after a stopped action."""
+    if what.startswith("flash-"):
+        return ("The half can be in BOOTSEL mode or without complete firmware: "
+                "flash it again before the next run.")
+    if what in ("run_tests", "run_perf"):
+        return ("The run stopped inside a step, so the keyboard can be in the state of "
+                "that step (BOOTSEL mode, a half without firmware, a test setting): "
+                "flash both halves, or reset them, before the next run.")
+    return "The keyboard can be in the state of the step that was cut: reset both halves."
+
+
+@socketio.on("stop_run")
+def on_stop_run(_data=None) -> str:
+    """The "Stop run" button. Stops an action that this UI started. Returns
+    what it did: "stopping", "already", "foreign" or "nothing"."""
+    with _run_ctl_lock:
+        what = _run_ctl["what"]
+        already = _run_ctl["stop"]
+        if what and _run_ctl.get("cleanup"):
+            what = None
+            finishing = True
+        else:
+            finishing = False
+        if what and not already:
+            _run_ctl["stop"] = True
+    if finishing:
+        emit_log("[ui] stop: the action has ended and releases the hardware; nothing to stop.")
+        return "nothing"
+    if what and already:
+        emit_log(f"[ui] stop: already requested for {what}; it stops at its next step.")
+        return "already"
+    if what:
+        emit_log(f"[ui] stop requested: {what} stops at its next log line. A command that "
+                 "runs now is waited for (a firmware load ends by itself or at its time "
+                 f"limit of {T.PICOTOOL_LOAD_TIMEOUT_S} s); the rig stays locked until then.")
+        return "stopping"
+    who = _rig_used_by_a_run()
+    if who:
+        emit_log(f"[ui] stop: no action of this UI runs. The rig is used by {who}, which "
+                 "the UI cannot stop. For a CI job: cancel the run on GitHub.")
+        return "foreign"
+    emit_log("[ui] stop: nothing runs.")
+    return "nothing"
 
 
 @socketio.on("flash")
@@ -1349,6 +2112,7 @@ def on_flash(data):
         else:
             set_status("idle")
         finally:
+            _stop_disarm()
             fc.cleanup()
 
     _run_exclusive(f"flash-{side}", f"flashing-{side}", _do)
@@ -1373,7 +2137,7 @@ def on_usb_power(data):
         finally:
             fc.cleanup()
 
-    threading.Thread(target=_do, daemon=True).start()
+    _submit_control(f"usb_power:{side}", f"USB power {side} {'on' if on else 'off'}", _do)
 
 
 @socketio.on("bootsel")
@@ -1395,7 +2159,8 @@ def on_bootsel(data):
         finally:
             fc.cleanup()
 
-    threading.Thread(target=_do, daemon=True).start()
+    _submit_control(f"bootsel:{side}",
+                    f"BOOTSEL {side} {'asserted' if asserted else 'released'}", _do)
 
 
 @socketio.on("reset_board")
@@ -1417,7 +2182,8 @@ def on_reset_board(data):
         finally:
             fc.cleanup()
 
-    threading.Thread(target=_do, daemon=True).start()
+    _submit_control(f"reset_board:{side}",
+                    f"reset {side} {'asserted' if asserted else 'released'}", _do)
 
 
 @socketio.on("set_handedness")
@@ -1436,7 +2202,8 @@ def on_set_handedness(data):
         except Exception as exc:
             emit_log(f"[ui] set-handedness error: {exc}")
 
-    threading.Thread(target=_do, daemon=True).start()
+    _submit_control("set_handedness",
+                    f"handedness: USB half = {'left' if master_is_left else 'right'}", _do)
 
 
 @socketio.on("run_tests")
@@ -1470,6 +2237,7 @@ def on_run_tests(data):
             emit_log(f"[ui] test error: {exc}")
             set_status("error")
         finally:
+            _stop_disarm()
             runner.cleanup()
 
     # Busy status marks the whole flash+test run — the self-update timer reads
@@ -1659,6 +2427,7 @@ def on_run_perf(data):
             emit_log(f"[ui] perf error: {exc}")
             set_status("error")
         finally:
+            _stop_disarm()
             runner.cleanup()
 
     # Same busy marker as a test run, so the self-update timer defers a
@@ -1667,6 +2436,14 @@ def on_run_perf(data):
 
 
 def _on_sigterm(signum, frame):
+    try:
+        # The queue is in memory only. No lock here: this is a signal handler.
+        lost = [label for label, _body in list(_control_queue.values())]
+        if lost:
+            _log.warning("the station stops; queued controls that did not run: %s",
+                         ", ".join(lost))
+    except Exception:
+        pass
     try:
         from station.flash import FlashController
         fc = FlashController()
@@ -1686,4 +2463,6 @@ signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 if __name__ == "__main__":
+    _start_code_watch()
+    _start_control_queue_loop()
     socketio.run(app, host=UI_HOST, port=UI_PORT, allow_unsafe_werkzeug=True)

@@ -1281,6 +1281,13 @@ sudoers rule.
 and replaces the grant. Until then the rig still carries the wildcard. Confirm with
 `sudo -l | grep runner-ctl`.
 
+**2026-12-05, time limit in the wrapper.** The wrapper now ends with
+`exec timeout 120 systemctl "$action" "$unit"`, and its unit query runs under
+`timeout 10`, so a `systemctl` that hangs cannot block the caller without end. The limit is inside the wrapper because the station user cannot
+kill a root process. `timeout` is resolved through `PATH` like `systemctl`, so it depends
+on the same `secure_path` setting; the wrapper still accepts one argument from the fixed
+set and passes no caller string on. The same deploy step installs the new copy.
+
 Not established, and deliberately not claimed: whether the old wildcard had a concrete
 root-code-execution path (it depends on what `systemctl` does with a second argument, and
 the dev container has no systemd PID 1 to test against). The fix does not rest on that
