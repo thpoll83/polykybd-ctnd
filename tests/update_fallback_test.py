@@ -402,6 +402,40 @@ class RunExclusiveTest(unittest.TestCase):
         set_status.assert_called_once_with("testing")
         release.assert_called_once_with(7)
 
+    def test_a_record_that_is_not_utf8_counts_as_no_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "requirements-installed"
+            state.write_bytes(b"\xff\xfe\x00abc\n")
+            (Path(d) / ".git").mkdir()
+            with mock.patch.object(app, "REQ_INSTALLED", state), \
+                 mock.patch.object(app, "REPO_ROOT", Path(d)), \
+                 mock.patch.object(app.ci_sync, "req_blob", return_value="abc123"):
+                self.assertIn("are not installed", app._dependencies_missing())
+            from station import ci_sync
+            (Path(d) / "var").mkdir()
+            (Path(d) / ci_sync.REQ_INSTALLED).write_bytes(b"\xff\xfe\n")
+            self.assertEqual(ci_sync.installed_requirements(Path(d)), "")
+
+    def test_a_check_that_raises_releases_both_locks(self):
+        logs = []
+        release = mock.Mock()
+        body = mock.Mock()
+        with mock.patch.object(app, "CHECKOUT_BROKEN", Path("/nonexistent/checkout-broken")), \
+             mock.patch.object(app, "_ci_job_on_rig", return_value=False), \
+             mock.patch.object(app, "emit_log", logs.append), \
+             mock.patch.object(app.rig_lock, "try_acquire", return_value=7), \
+             mock.patch.object(app.rig_lock, "release", release), \
+             mock.patch.object(app, "_dependencies_missing", side_effect=RuntimeError("boom")), \
+             mock.patch.object(app, "set_status") as set_status, \
+             mock.patch.object(app, "_RIG_LOCK", threading.Lock()):
+            with self.assertLogs(app._log, "WARNING"):
+                self.assertFalse(app._run_exclusive("run_tests", "testing", body))
+            self.assertFalse(app._RIG_LOCK.locked())
+        release.assert_called_once_with(7)
+        body.assert_not_called()
+        set_status.assert_not_called()
+        self.assertIn("the check of the checkout failed (boom)", logs[0])
+
     def test_no_dependency_check_outside_a_git_checkout(self):
         with tempfile.TemporaryDirectory() as d, \
              mock.patch.object(app, "REPO_ROOT", Path(d)), \

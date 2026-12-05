@@ -62,10 +62,26 @@ RUNNER_CONFIG_TIMEOUT_S = 180
 HTTP_REQUEST_TIMEOUT_S = 30
 # self-update.sh fetch attempts and the pauses between them.
 UPDATE_FETCH_ATTEMPTS = 4
-# self-update.sh --no-restart, worst case: every fetch attempt, the pauses
-# (2 + 4 + 6 + 8 s), the fast-forward and a pip reinstall, plus one minute.
-UPDATE_SCRIPT_TIMEOUT_S = (UPDATE_FETCH_ATTEMPTS * GIT_FETCH_TIMEOUT_S + 20
-                           + GIT_CHECKOUT_TIMEOUT_S + PIP_INSTALL_TIMEOUT_S + 60)
+# The calls in self-update.sh that have GIT_LOCAL_TIMEOUT_S: every git_local
+# call and the config.yaml read. tests/timeouts_test.py counts them.
+UPDATE_LOCAL_CALLS = 16
+# The calls in self-update.sh that have GIT_CHECKOUT_TIMEOUT_S: the
+# fast-forward, and the reset after a fast-forward that was cut off.
+UPDATE_CHECKOUT_CALLS = 2
+# `curl --max-time` of the /status request in self-update.sh.
+UPDATE_STATUS_REQUEST_S = 3
+# The pauses of self-update.sh between two fetch attempts: 2 s after the
+# first, 4 s after the second, and so on (2 + 4 + 6 = 12 s for 4 attempts).
+UPDATE_FETCH_PAUSES_S = sum(2 * n for n in range(1, UPDATE_FETCH_ATTEMPTS))
+# self-update.sh --no-restart, upper bound: every call of the script once at
+# its own limit (no call is in a loop but the fetch), plus one minute.
+# 4*60 + 12 + 16*20 + 3 + 2*60 + 900 + 60 = 1655 s.
+UPDATE_SCRIPT_TIMEOUT_S = (UPDATE_FETCH_ATTEMPTS * GIT_FETCH_TIMEOUT_S
+                           + UPDATE_FETCH_PAUSES_S
+                           + UPDATE_LOCAL_CALLS * GIT_LOCAL_TIMEOUT_S
+                           + UPDATE_STATUS_REQUEST_S
+                           + UPDATE_CHECKOUT_CALLS * GIT_CHECKOUT_TIMEOUT_S
+                           + PIP_INSTALL_TIMEOUT_S + 60)
 
 # ── the rig lock ──────────────────────────────────────────────────────────────
 # How long the CI sync (station/ci_sync.py) waits for the rig lock. A test run
@@ -149,7 +165,12 @@ def _end_sudo(proc, argv, why, log) -> None:
     picotool load, a driver unbind) could still run while the caller releases
     the rig lock. Where sudo runs the command directly, without a child, the
     process is the command itself and the signal can be refused; the wait is
-    then for that process. Either way the wait has no time limit."""
+    then for that process. Either way the wait has no time limit.
+
+    A KeyboardInterrupt during the wait (a second Ctrl-C) does not end the
+    wait: the caller would release the rig lock, or the process would exit and
+    free it, while the command still runs. It is logged and the wait goes on.
+    The way out is to end the command (the log line has the pid)."""
     try:
         proc.terminate()
     except OSError:
@@ -159,14 +180,29 @@ def _end_sudo(proc, argv, why, log) -> None:
         return
     except subprocess.TimeoutExpired:
         pass
-    children = _child_pids(proc.pid)
-    target = children[0] if children else proc.pid
-    log(f"[rig] '{' '.join(map(str, argv))}' (sudo pid {proc.pid}"
-        + (f", command pid {target}" if children else "")
-        + f") {why} and did not end on SIGTERM. "
-        f"The rig stays locked until it has ended. To end it by hand: sudo kill {target}")
-    while proc.poll() is None:
-        time.sleep(LINGER_POLL_S)
+    except KeyboardInterrupt:
+        pass   # the wait below goes on
+    said = False
+    target = proc.pid
+    while True:
+        try:
+            if not said:
+                children = _child_pids(proc.pid)
+                target = children[0] if children else proc.pid
+                log(f"[rig] '{' '.join(map(str, argv))}' (sudo pid {proc.pid}"
+                    + (f", command pid {target}" if children else "")
+                    + f") {why} and did not end on SIGTERM. The rig stays locked "
+                    f"until it has ended. To end it by hand: sudo kill {target}")
+                said = True
+            while proc.poll() is None:
+                time.sleep(LINGER_POLL_S)
+            break
+        except KeyboardInterrupt:
+            try:
+                log(f"[rig] interrupt ignored: sudo pid {proc.pid} still runs and the rig "
+                    f"stays locked. To end it by hand: sudo kill {target}")
+            except KeyboardInterrupt:
+                pass
     log(f"[rig] sudo pid {proc.pid} has ended")
 
 

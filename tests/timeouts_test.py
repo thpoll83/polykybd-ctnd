@@ -105,9 +105,30 @@ class ShellCopiesTest(unittest.TestCase):
                     self.assertGreater(value, 0)
 
     def test_the_update_script_limit_covers_its_steps(self):
+        """The limit for the whole script is the sum of the limits of its
+        calls, each counted from the text of the script."""
         t = timeouts
-        steps = (t.UPDATE_FETCH_ATTEMPTS * t.GIT_FETCH_TIMEOUT_S
-                 + t.GIT_CHECKOUT_TIMEOUT_S + t.PIP_INSTALL_TIMEOUT_S)
+        text = (ROOT / "scripts/self-update.sh").read_text()
+        code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+        body = "\n".join(code)
+        # Calls with the local limit: git_local, and the config.yaml read.
+        local = len(re.findall(r"\bgit_local\s+[-\w]", body))
+        local += len(re.findall(r'timeout "\$GIT_LOCAL_TIMEOUT_S" "\$PY"', body))
+        self.assertEqual(local, t.UPDATE_LOCAL_CALLS)
+        self.assertEqual(body.count('timeout "$GIT_LOCAL_TIMEOUT_S"'), 2)   # + git_local()
+        self.assertEqual(body.count('timeout "$GIT_CHECKOUT_TIMEOUT_S"'), t.UPDATE_CHECKOUT_CALLS)
+        self.assertEqual(body.count('timeout "$GIT_FETCH_TIMEOUT_S"'), 1)
+        self.assertEqual(body.count('timeout "$PIP_INSTALL_TIMEOUT_S"'), 1)
+        self.assertEqual(re.findall(r"curl .*--max-time (\d+)", body),
+                         [str(t.UPDATE_STATUS_REQUEST_S)])
+        # The pause after attempt n is 2 n seconds, and none after the last.
+        self.assertIn("(( attempt < UPDATE_FETCH_ATTEMPTS )) && sleep $(( attempt * 2 ))", body)
+        self.assertEqual(t.UPDATE_FETCH_PAUSES_S, 12)
+        steps = (t.UPDATE_FETCH_ATTEMPTS * t.GIT_FETCH_TIMEOUT_S + t.UPDATE_FETCH_PAUSES_S
+                 + t.UPDATE_LOCAL_CALLS * t.GIT_LOCAL_TIMEOUT_S + t.UPDATE_STATUS_REQUEST_S
+                 + t.UPDATE_CHECKOUT_CALLS * t.GIT_CHECKOUT_TIMEOUT_S
+                 + t.PIP_INSTALL_TIMEOUT_S)
+        self.assertEqual(steps, 1595)
         self.assertGreater(t.UPDATE_SCRIPT_TIMEOUT_S, steps)
 
     def test_the_restart_limit_is_above_the_systemd_stop_timeout(self):
@@ -242,6 +263,47 @@ echo ended > "$FAKE_SUDO_DONE"
                 self.assertIn("was interrupted and did not end on SIGTERM", logs[0])
                 self.assertIn("sudo kill 4243", logs[0])
                 self.assertIn("has ended", logs[1])
+
+    def test_a_second_interrupt_does_not_end_the_wait_for_sudo(self):
+        """Ctrl-C twice: the second one arrives during the wait. The call
+        still returns only when sudo has ended, closes the pipes, and raises
+        the first interrupt."""
+        events = []
+        first = KeyboardInterrupt("first")
+        polls = iter([None, None, None, 0])
+        pipe = mock.Mock()
+        proc = mock.Mock(pid=4242, stdin=None, stdout=pipe, stderr=None)
+        proc.communicate.side_effect = first
+        proc.wait.side_effect = KeyboardInterrupt("during the grace wait")
+
+        def poll():
+            r = next(polls)
+            events.append(("poll", r))
+            return r
+        proc.poll.side_effect = poll
+        sleeps = iter([KeyboardInterrupt("second"), None, None])
+
+        def sleep(s):
+            r = next(sleeps)
+            if r is not None:
+                raise r
+
+        with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(timeouts, "_child_pids", return_value=[4243]), \
+             mock.patch.object(timeouts.time, "sleep", sleep):
+            with self.assertRaises(KeyboardInterrupt) as cm:
+                timeouts.run_bounded(["sudo", "picotool", "load", "fw.uf2"], 300,
+                                     log=lambda m: events.append(("log", m)))
+        self.assertIs(cm.exception, first)
+        proc.kill.assert_not_called()
+        self.assertEqual(events[-2], ("poll", 0))            # waited until the end
+        pipe.close.assert_called_once()
+        logs = [e[1] for e in events if e[0] == "log"]
+        self.assertEqual(len(logs), 3)
+        self.assertIn("was interrupted and did not end on SIGTERM", logs[0])
+        self.assertIn("interrupt ignored: sudo pid 4242 still runs", logs[1])
+        self.assertIn("sudo kill 4243", logs[1])
+        self.assertIn("has ended", logs[2])
 
     def test_sudo_runs_in_its_own_session_and_other_commands_do_not(self):
         """sudo drops a signal that comes from its command's process group."""

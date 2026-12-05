@@ -642,6 +642,42 @@ exit $rc
         self.assertTrue((self.repo / "var" / "checkout-broken").exists())
         self.assertEqual(self.restarts(), 0)
 
+    def test_a_cut_off_fast_forward_keeps_staged_edits(self):
+        """The edit is staged and the file in the working tree is the one of
+        HEAD again: only the index differs. No reset."""
+        (self.upstream / "other.txt").write_text("one")
+        self.git(self.upstream, "add", "other.txt")
+        self.commit("second")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        (self.repo / "other.txt").write_text("a staged edit")
+        self.git(self.repo, "add", "other.txt")
+        (self.repo / "other.txt").write_text("one")
+        self.commit("third")
+        self.fake_git(self._merge_that_writes_a_file_and_hangs()
+                      + '\nif [[ "$1" == reset ]]; then touch reset-ran; fi')
+        r = self.run_update()
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("tracked files have local edits", r.stdout)
+        self.assertFalse((self.repo / "reset-ran").exists())
+        self.assertEqual(self.git(self.repo, "show", ":other.txt"), "a staged edit")
+        self.assertTrue((self.repo / "var" / "checkout-broken").exists())
+
+    def test_no_reset_without_the_rig_lock(self):
+        """flock(1) fails, so the script goes on without the lock. A cut-off
+        fast-forward is then marked and not reset."""
+        flock = self.bin / "flock"
+        flock.write_text("#!/usr/bin/env bash\nexit 1\n")
+        flock.chmod(0o755)
+        self.commit("second")
+        self.fake_git(self._merge_that_writes_a_file_and_hangs()
+                      + '\nif [[ "$1" == reset ]]; then touch reset-ran; fi')
+        r = self.run_update()
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertIn("the rig lock is NOT held", r.stdout)
+        self.assertIn("the rig lock is not held, so the files are not reset", r.stdout)
+        self.assertFalse((self.repo / "reset-ran").exists())
+        self.assertTrue((self.repo / "var" / "checkout-broken").exists())
+
     def test_the_restore_goes_to_the_commit_read_with_the_rig_lock(self):
         """A CI sync moves the checkout after the script read HEAD and before
         it took the rig lock (here: during the /status request). The files go

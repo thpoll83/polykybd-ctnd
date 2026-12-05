@@ -1395,8 +1395,8 @@ def _dependencies_missing() -> str:
         return ""    # the commit has no requirements.txt
     try:
         have = REQ_INSTALLED.read_text().strip()
-    except OSError:
-        have = ""
+    except (OSError, ValueError):
+        have = ""    # ValueError: not UTF-8, so not a record of an install
     if have == want:
         return ""
     return ("the dependencies of the checked-out requirements.txt are not installed "
@@ -1763,7 +1763,12 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
     # lock between the check above and this point. The same sync can have
     # checked out new code and failed its pip install: the venv is then not
     # the one of any requirements.txt, and a run on it proves nothing.
-    why = _checkout_incomplete() or _dependencies_missing()
+    try:
+        why = _checkout_incomplete() or _dependencies_missing()
+    except Exception as exc:
+        # No worker thread exists yet that would release the locks.
+        _log.warning("the check of the checkout failed", exc_info=True)
+        why = f"the check of the checkout failed ({exc})"
     if why:
         rig_lock.release(rig_fd)
         _RIG_LOCK.release()

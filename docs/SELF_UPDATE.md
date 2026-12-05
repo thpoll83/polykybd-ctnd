@@ -50,8 +50,9 @@ and relative links were adjusted to suit a standalone file.
     not changed. Re-run the job when the rig is free. `--lock-wait SECONDS`
     sets a shorter wait for a job whose own time limit is 15 min or less (the
     perf job), so the job ends with this message and is not cancelled.
-  - Fetch failed or gave no answer in time: a `WARNING` line, exit 0, and the
-    job runs on the installed code (as before).
+  - Fetch failed or gave no answer in time: a `WARNING` line, and the job runs
+    on the installed code (as before). The dependency check below still runs:
+    a pending install is done, and a failed one exits 1.
   - `git checkout` failed or gave no answer in time: it is done a second
     time. When that fails too, the script exits 1 and writes
     `var/checkout-broken` before it releases the lock, because the checkout can
@@ -85,7 +86,8 @@ and relative links were adjusted to suit a standalone file.
     puts the files of the old commit back (`git reset --hard`) before it
     releases the lock. The old commit is read after the lock is taken. When
     the reset fails, or when tracked files had local edits (a reset would
-    remove them), it writes `var/checkout-broken` and does not reset.
+    remove them; staged edits count), or when the script runs without the rig
+    lock, it writes `var/checkout-broken` and does not reset.
   - The UI refuses a new rig action during the whole CI job (it sees the
     `Runner.Worker` process), and this script defers. So neither can change the
     code or start a run between the sync and the test.
@@ -137,13 +139,15 @@ and relative links were adjusted to suit a standalone file.
     command and the pid to use with `sudo kill`, and the call waits, with no
     limit, until the command has ended. Only then the caller gets the failure.
     An interrupt of the calling process during a sudo command follows the same
-    steps before the exception goes on.
+    steps before the exception goes on. A second interrupt during that wait is
+    logged and does not end the wait.
     So the rig stays locked, and the log says why. sudo is started in its own
     session, because it does not pass on a signal that comes from the process
     group of its command. A command that does not run through sudo gets
     SIGTERM, then SIGKILL.
   - The UI's fallback update runs `self-update.sh` with one limit for the
-    whole script. At that limit the UI stops every process of the script's
+    whole script (`UPDATE_SCRIPT_TIMEOUT_S`, 1655 s: every call of the script
+    once at its own limit, plus one minute). At that limit the UI stops every process of the script's
     session (SIGTERM, then SIGKILL) and waits until all have ended. The
     process group is not enough: `timeout` puts git and pip into a group of
     their own, and they hold the rig lock of the script.

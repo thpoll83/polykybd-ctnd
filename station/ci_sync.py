@@ -82,8 +82,8 @@ def installed_requirements(repo: Path) -> str:
     (``var/requirements-installed``), or "" when none is recorded."""
     try:
         return (repo / REQ_INSTALLED).read_text().strip()
-    except OSError:
-        return ""
+    except (OSError, ValueError):
+        return ""    # ValueError: not UTF-8, so not a record of an install
 
 
 def _pip_install(repo: Path, blob: str, log) -> bool:

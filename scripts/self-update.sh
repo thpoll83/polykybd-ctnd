@@ -275,9 +275,12 @@ defer_if_busy() {
         exit 0
     elif [[ $rc -ne 0 ]]; then
         log "WARNING: flock on $LOCK_FILE failed (exit $rc) — the rig lock is NOT held; continuing without it"
+    else
+        RIG_LOCK_HELD=true
     fi
     return 0
 }
+RIG_LOCK_HELD=false
 
 # Nothing to pull, but the installed dependencies are not those of the
 # checkout (an install failed, in this script or in the CI sync): install,
@@ -329,6 +332,8 @@ LOCAL=$(git_local rev-parse HEAD)
 # Anything but exit 0 counts as "has edits": then nothing is reset.
 TREE_CLEAN=true
 git_local diff --quiet HEAD -- 2>/dev/null || TREE_CLEAN=false
+# The same for staged edits: the index against HEAD.
+git_local diff --cached --quiet HEAD -- 2>/dev/null || TREE_CLEAN=false
 
 # ── Apply ─────────────────────────────────────────────────────────────────────
 # pipefail is set, so the pipeline has git's (or timeout's) exit code.
@@ -342,7 +347,14 @@ if [[ $rc -eq 124 ]]; then
     # UI then refuses runs and does not restart until a sync has repaired it.
     # A reset would also remove local edits of tracked files, which the
     # fast-forward keeps: with such edits there is no reset, only the mark.
-    if ! $TREE_CLEAN; then
+    # The same without the rig lock (see defer_if_busy): LOCAL and TREE_CLEAN
+    # are then not protected against another process that changes the checkout.
+    if ! $RIG_LOCK_HELD; then
+        mkdir -p "$REPO_DIR/var" 2>/dev/null \
+            && printf 'the fast-forward reached its time limit without the rig lock; the files can be a mix of two commits\n' > "$CHECKOUT_BROKEN" 2>/dev/null \
+            || log "cannot write $CHECKOUT_BROKEN"
+        log "the rig lock is not held, so the files are not reset. $CHECKOUT_BROKEN marks the checkout: the station UI refuses runs until a CI sync has repaired it."
+    elif ! $TREE_CLEAN; then
         mkdir -p "$REPO_DIR/var" 2>/dev/null \
             && printf 'the fast-forward reached its time limit in a checkout with local edits; the files can be a mix of two commits\n' > "$CHECKOUT_BROKEN" 2>/dev/null \
             || log "cannot write $CHECKOUT_BROKEN"
