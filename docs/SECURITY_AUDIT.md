@@ -1291,7 +1291,7 @@ grant shape for `uhubctl`/`picotool` and was not part of this change.
 
 ### HIL-2 — self-hosted runner RCE from fork PRs
 
-`.github/workflows/qmk-test.yml` in the **public** `thpoll83/qmk_firmware` repo runs two
+`.github/workflows/qmk-test.yml` in the **public** `thpoll83/qmk_firmware` repo runs six
 jobs on the rig (`runs-on: [self-hosted, polykybd-ctnd]`) and triggers on
 `pull_request: [opened, synchronize, reopened, labeled]`. A fork PR that reached the
 runner would execute attacker-controlled code on the Pi — which holds the GitHub PAT,
