@@ -18,7 +18,7 @@ files: [`Gerber/RigHat_A/`](Gerber/RigHat_A/) (see *Fabrication files*).
 | Circuit | Parts | Pi pins (BCM) |
 |---|---|---|
 | RUN and BOOTSEL, per half | MMBT2222A low-side switch, 1k base resistor, 82k base pull-down, 100 nF on the pin when its jumper (J8-J11) is fitted. The circuit of [`docs/RIG_HARDWARE.md`](../../docs/RIG_HARDWARE.md) | 17/18 left, 22/23 right (`config.yaml` `gpio:`) |
-| Key presses, 40 per half | LTV-247-V-G-HC optocouplers (LCSC C18186217), one channel per matrix position, between the row line (collector) and the column line (emitter). The matrix is `ROW2COL`, so a channel conducts like the key's diode and any number of keys can be pressed together | SPI0: 10 data, 11 clock, 8 (CE0) latch; 25 output enable |
+| Key presses, 40 per half | LTV-247-V-G-HC optocouplers (LCSC C18186217), one channel per matrix position, between the row line (collector) and the column line (emitter). Three held keys at three corners of a rectangle on one half make the fourth corner read as pressed (see *Key presses and ghost keys*) | 10 data, 11 clock, 8 latch (the SPI0 pins, driven as GPIO); 25 output enable |
 | LED drive | ten 74HC595BQ (DHVQFN-16, the part on the keyboard, LCSC C730243) in one chain; chip 0-4 = left rows 1-5, chip 5-9 = right rows 1-5, QA-QH = columns 1-8. 330 R per LED (4x0402 arrays, LCSC C43557), about 5.5 mA | |
 | Debug port, left or right | two 74CBTLV3257 FET switches connect the Pi to the DBG3 port of one half at a time. The switches pass signals both ways | 21 SCLK, 20 SDIN, 19 D-C, 26 RESET, 5 SR_CLOCK, 6 SR_DATA, 13 SR_LATCH; 16 select (low = left), 24 enable |
 | Supply voltages | ADS1115 16-bit ADC, 47k/47k dividers, 100 nF filters: VDD and VSUP of both halves | I2C1: 2 SDA, 3 SCL; address 0x48 |
@@ -95,6 +95,104 @@ that limits its own current (one with built-in resistors and no controller):
 
 Dim it with hardware PWM on BCM 12 at 25 kHz or more (`dtoverlay=pwm,pin=12,func=4`,
 period 40000 ns in `/sys/class/pwm`). The track and the MOSFET carry 1 A.
+
+## Wiring
+
+![Wiring of the rig HAT: J3/J4 to the matrix pins of each half, J5/J6 to DBG3, J7 to RUN and BOOTSEL, J2 to the light](wiring.svg)
+
+[`tools/wiring_svg.py`](tools/wiring_svg.py) draws the diagram from the board
+file (`python3 tools/wiring_svg.py`). Each half gets four cables:
+
+1. J3 (left) or J4 (right) to the RP2040 matrix pins, 13 wires and GND, as in the
+   table above.
+2. J5 (left) or J6 (right) to the half's DBG3 header, with a straight 10-wire cable.
+3. J7 to the half's RUN and BOOTSEL pads: pins 1, 3, 5 to the left half, pins 2,
+   4, 6 to the right half.
+4. The half's USB-C to the Pi's USB hub, on the ports in `config.yaml` `usb:`.
+
+The light strip goes to J2. Plug the HAT onto the Pi with the Pi switched off.
+
+## Software
+
+[`station/rig_hat.py`](../../station/rig_hat.py) drives the HAT. Enable it on the Pi:
+
+1. I2C for the ADS1115: `sudo raspi-config nonint do_i2c 0`. It sets
+   `dtparam=i2c_arm=on` and loads the `i2c-dev` module, which makes
+   `/dev/i2c-1`. To dim the light, add `dtoverlay=pwm,pin=12,func=4` to
+   `/boot/firmware/config.txt` (without it the light is only on or off).
+   Reboot. `setup.sh` does not do these steps.
+2. `config/config.yaml`: `hat: enabled: true`. `hat: max_keys` (default 10)
+   limits the keys held at once; each key draws about 6 mA from the Pi's 3.3 V.
+
+A key is `side:row:col`, with row 1-5 and column 1-8 as on the silkscreen
+(ROWn, COLn). `from_matrix(row, col)` converts a split72 matrix position (row
+0-9, column 0-7) to it.
+
+```bash
+python3 -m station.rig_hat check left:5:1 left:4:1 left:5:3   # ghost keys of a key set, no hardware
+python3 -m station.rig_hat tap left:5:1 right:4:8 left:5:3 left:2:4 --hold 0.1
+python3 -m station.rig_hat release                            # all keys up
+python3 -m station.rig_hat supplies                           # VDD and VSUP of both halves
+python3 -m station.rig_hat debug left                         # or right, off; prints the line levels
+python3 -m station.rig_hat light 0.5
+```
+
+`--hold` accepts 0 to 10 seconds. For a longer press, use `press()` and
+`release()` in Python.
+
+The commands that drive the HAT take the rig lock (`var/rig.lock`, as the UI and
+the CI runners do) and refuse while another process holds it.
+
+In Python:
+
+```python
+from station.rig_hat import KeyMatrix, claim, from_matrix
+
+with claim():                   # needs hat.enabled; takes the rig lock or raises HatUnavailable
+    m = KeyMatrix()
+    m.setup()                   # writes zeros, then turns the outputs on
+    try:
+        m.tap([from_matrix(4, 0), from_matrix(8, 7), from_matrix(1, 3)])
+    finally:
+        m.close()               # releases all keys, turns the outputs off
+```
+
+If a process is killed while it holds keys, the keys stay pressed until the
+next `KeyMatrix.setup()`, which shifts in zeros first. `tap` and `release` call
+it; `supplies`, `debug` and `light` do not. To release them, run
+`python3 -m station.rig_hat release`.
+
+### Key presses and ghost keys
+
+An optocoupler is not a diode: a phototransistor that is on also conducts a
+small current in reverse. The keyboard scans `ROW2COL` and keeps the columns it
+does not read as inputs with pull-ups. So when held keys on one half connect a
+row to a column through other rows and columns, that key reads as pressed too.
+The simplest case: three held keys at three corners of a rectangle (two in one
+row, two in one column) make the fourth corner read as pressed.
+
+`KeyMatrix` refuses such a set with a `GhostError` that names the ghost keys, and
+`check` lists them. Keys in one row, keys in one column, and keys on different
+halves never make a ghost. For a shortcut with several modifiers, take a
+modifier from the other half. Example on the split72 default keymap: left Ctrl
+(left:5:1), left Shift (left:4:1) and left Alt (left:5:3) make X (left:4:3) read
+as pressed. Right Shift (right:4:8) instead of left Shift has no ghost.
+
+### Bench test when the board arrives
+
+1. Without the keyboard: `supplies` reads about 0 V on all four inputs. Run `tap
+   left:1:1 --hold 5` with a multimeter in diode mode, red on J3 pin 15 (ROW1),
+   black on J3 pin 2 (COL1): it reads a low value while the key is held and open
+   after.
+2. With both halves wired and the host app showing the matrix
+   (`polyctl matrix`, debug mode): tap one key of every row and every column on
+   both halves, and check that the right key reads as pressed.
+3. The ghost limit: `tap left:5:1 left:4:1 left:5:3 --allow-ghosts --hold 2`.
+   Check whether left:4:3 reads as pressed. If it does not, the limit can be
+   relaxed.
+4. `debug left` and `debug right` with both halves running print the levels of
+   the seven debug lines of that half. `debug off` disconnects both.
+   `light 0.5` dims the strip.
 
 ## Parts and assembly
 
