@@ -16,6 +16,22 @@ and relative links were adjusted to suit a standalone file.
   bash parses the entire file before running — a pull that rewrites the script
   mid-run can't desync the interpreter. `--check` reports behind/ahead without
   applying (exit 10 = behind); `--no-restart` pulls without bouncing the service.
+- **A CI job also defers the update.** A HIL or perf job is a separate process
+  that `GET /status` does not report. It holds the rig lock (`var/rig.lock`, an
+  `fcntl.flock` taken in `station/rig_lock.py`) for the whole run. The script
+  asks for the same lock with `flock -n`. When the lock is held it skips this
+  tick. When it gets the lock it keeps it until it exits, so a CI job that
+  starts during the apply waits for the restart to finish.
+- **A checkout that CI moved gets a restart only.** The HIL jobs force-sync the
+  checkout to `origin/main` and do not restart `polykybd-ctnd`, so the service
+  keeps running the code it loaded at its start. After each restart the script
+  writes the checkout's commit to `var/service-restart.commit`. When the
+  checkout is up to date but that file names another commit (or does not
+  exist), the script waits for an idle rig as above and restarts the service
+  without a pull. The file records only restarts made by this script: after a
+  restart by hand, by the UI's fallback path or by a reboot, the next tick can
+  restart the service one more time. `--check` and `--no-restart` never
+  restart and never write the file.
 - **`polykybd-update.service`** (oneshot) runs the script in its **own cgroup**,
   so the `restart polykybd-ctnd` it issues at the end does not kill the updater.
   **`polykybd-update.timer`** fires it `OnBootSec=2min` then every 5 min.
