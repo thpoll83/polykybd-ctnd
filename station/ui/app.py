@@ -708,8 +708,12 @@ def index():
 def status():
     """Current station status as JSON. Polled by scripts/self-update.sh so the
     updater can defer a pull+restart while the rig is mid flash/test (any value
-    other than 'idle'/'error' means busy)."""
-    return jsonify({"status": _status["value"]})
+    other than 'idle'/'error' means busy). ``manual_action`` is true while a
+    manual control (USB power, BOOTSEL, reset, handedness) works on the
+    hardware: these set no status and take no lock, and the updater defers
+    for them too."""
+    return jsonify({"status": _status["value"],
+                    "manual_action": bool(_manual_action_running())})
 
 
 CI_FINISHED_SHOWN = 5   # finished runs kept in the Runner tab to look back at

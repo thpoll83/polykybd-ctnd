@@ -103,7 +103,9 @@ and relative links were adjusted to suit a standalone file.
     report the runner busy),
   - no run from this UI holds the UI's own lock,
   - no manual control of the UI (USB power, BOOTSEL, reset, handedness) is at
-    work; these take no lock, so the service counts them for this check,
+    work; these take no lock, so the service counts them for this check
+    (`GET /status` reports the same as `manual_action`, and `self-update.sh`
+    skips its tick while it is true),
   - it gets the rig lock without waiting,
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.
@@ -140,11 +142,12 @@ and relative links were adjusted to suit a standalone file.
     still runs. If the command does not end within 5 s, one log line names the
     command and the pid to use with `sudo kill`, and the call waits, with no
     limit, until the command has ended. Only then the caller gets the failure.
-    An interrupt of the calling process during a sudo command follows the same
-    steps before the exception goes on. While the command is ended and waited
-    for, SIGINT has a handler that only counts the signal (main thread only;
-    no other thread gets a KeyboardInterrupt), so a second Ctrl-C is logged
-    and does not end the wait.
+    Ctrl-C follows the same rule. For the whole sudo call, SIGINT has a
+    handler that raises nothing (main thread only; no other thread gets a
+    KeyboardInterrupt). The first Ctrl-C sends SIGTERM to sudo and logs the
+    pid; each later one is logged as ignored. `run_bounded()` raises
+    KeyboardInterrupt when the command has ended. A process that ignores
+    SIGINT keeps ignoring it.
     So the rig stays locked, and the log says why. sudo is started in its own
     session, because it does not pass on a signal that comes from the process
     group of its command. A command that does not run through sudo gets
@@ -167,6 +170,9 @@ and relative links were adjusted to suit a standalone file.
     stop reached its limit, the runner is still active, or the query failed or
     gave no answer, it stops with an error and the registration is unchanged.
 - **Known gaps.**
+  - SIGTERM to the station process itself (for example `systemctl stop`
+    during a run) ends it at once. Its rig lock is then free while a sudo
+    command it started can still run.
   - On a rig that has no `var/requirements-installed` yet, the service does
     not restart itself and the UI refuses rig actions until one sync or one
     timer run has installed the dependencies and written the file.

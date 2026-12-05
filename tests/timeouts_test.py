@@ -305,16 +305,99 @@ echo ended > "$FAKE_SUDO_DONE"
         self.assertIn("sudo kill 4243", logs[1])
         self.assertIn("has ended", logs[2])
 
-    def test_a_real_sigint_during_terminate_does_not_end_the_wait(self):
-        """A real SIGINT arrives while terminate() runs, and one more during
-        the wait. Neither raises: the call returns when sudo has ended and
-        raises the first interrupt. The SIGINT handler is the old one again."""
+    def _fake_sudo(self, tmp):
+        sudo = tmp / "sudo"
+        sudo.write_text(self.FAKE_SUDO)
+        sudo.chmod(0o755)
+        return sudo
+
+    def test_two_real_sigints_wait_for_the_command_and_raise_afterwards(self):
+        """Ctrl-C while the command runs, and again right after it. The first
+        sends SIGTERM to sudo (the command ignores it), the second is logged.
+        No KeyboardInterrupt before the command has ended; one afterwards."""
+        import signal
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            sudo = self._fake_sudo(tmp)
+            base = tmp / "cmd"
+            logs = []
+
+            def interrupts():
+                end = time.time() + 10
+                while not Path(str(base) + ".pid").exists() and time.time() < end:
+                    time.sleep(0.02)
+                time.sleep(0.2)
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(os.getpid(), signal.SIGINT)
+
+            before = signal.getsignal(signal.SIGINT)
+            sender = threading.Thread(target=interrupts)
+            with mock.patch.dict(os.environ, {"FAKE_SUDO_DONE": str(tmp / "sudo.done")}):
+                sender.start()
+                with self.assertRaises(KeyboardInterrupt):
+                    timeouts.run_bounded(
+                        [str(sudo), sys.executable, "-c", self.STUBBORN, str(base)],
+                        60, log=logs.append)
+                returned = time.time()
+                sender.join()
+            self.assertIs(signal.getsignal(signal.SIGINT), before)
+            self.assertTrue(Path(str(base) + ".term").exists())       # SIGTERM was passed on
+            ended = float(Path(str(base) + ".end").read_text())
+            self.assertGreaterEqual(returned, ended)                  # waited for the end
+            self.assertEqual((tmp / "sudo.done").read_text().strip(), "ended")   # no SIGKILL
+            cmd_pid = Path(str(base) + ".pid").read_text()
+            self.assertGreaterEqual(len(logs), 1)
+            self.assertIn("interrupt: SIGTERM sent to sudo pid", logs[0])
+            self.assertIn(f"sudo kill {cmd_pid}", logs[0])
+            self.assertIn("The rig stays locked", logs[0])
+            for line in logs[1:]:
+                self.assertIn("interrupt ignored:", line)
+
+    def test_an_interrupted_command_that_reaches_its_limit_gets_the_stuck_line(self):
+        """After the Ctrl-C the command ignores SIGTERM up to its time limit.
+        Then the same line as without an interrupt is logged, the wait goes
+        on, and KeyboardInterrupt (not TimeoutExpired) is raised at the end."""
         import signal
         events = []
-        first = KeyboardInterrupt("first")
+        polls = iter([None, 0])
+        proc = mock.Mock(pid=4242, stdin=None, stdout=None, stderr=None)
+
+        def communicate(timeout):
+            os.kill(os.getpid(), signal.SIGINT)        # Ctrl-C while it runs
+            for _ in range(100):
+                if proc.terminate.called:
+                    break
+                time.sleep(0.01)
+            raise subprocess.TimeoutExpired("sudo", timeout)
+        proc.communicate.side_effect = communicate
+        proc.wait.side_effect = subprocess.TimeoutExpired("sudo", 1)
+        proc.poll.side_effect = lambda: next(polls)
+
+        before = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(timeouts, "_child_pids", return_value=[4243]), \
+             mock.patch.object(timeouts.time, "sleep", lambda s: None):
+            with self.assertRaises(KeyboardInterrupt):
+                timeouts.run_bounded(["sudo", "picotool", "load", "fw.uf2"], 300,
+                                     log=lambda m: events.append(m))
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+        proc.terminate.assert_called_once()            # by the handler; not sent again
+        proc.kill.assert_not_called()
+        self.assertIn("interrupt: SIGTERM sent to sudo pid 4242", events[0])
+        self.assertIn("reached its time limit of 300 s and did not end on SIGTERM", events[1])
+        self.assertIn("sudo kill 4243", events[1])
+        self.assertIn("has ended", events[2])
+
+    def test_a_real_sigint_during_terminate_does_not_end_the_wait(self):
+        """The command is at its time limit; a real SIGINT arrives while
+        terminate() runs, and one more during the wait. Neither raises before
+        sudo has ended. KeyboardInterrupt is raised at the end."""
+        import signal
+        events = []
         polls = iter([None, None, 0])
         proc = mock.Mock(pid=4242, stdin=None, stdout=None, stderr=None)
-        proc.communicate.side_effect = first
+        proc.communicate.side_effect = subprocess.TimeoutExpired("sudo", 300)
         proc.terminate.side_effect = lambda: os.kill(os.getpid(), signal.SIGINT)
         proc.wait.side_effect = subprocess.TimeoutExpired("sudo", 1)
 
@@ -333,18 +416,102 @@ echo ended > "$FAKE_SUDO_DONE"
         with mock.patch.object(timeouts.subprocess, "Popen", return_value=proc), \
              mock.patch.object(timeouts, "_child_pids", return_value=[4243]), \
              mock.patch.object(timeouts.time, "sleep", sleep):
-            with self.assertRaises(KeyboardInterrupt) as cm:
+            with self.assertRaises(KeyboardInterrupt):
                 timeouts.run_bounded(["sudo", "picotool", "load", "fw.uf2"], 300,
                                      log=lambda m: events.append(("log", m)))
-        self.assertIs(cm.exception, first)
         self.assertIs(signal.getsignal(signal.SIGINT), before)
         proc.terminate.assert_called_once()
         proc.kill.assert_not_called()
         self.assertEqual([e for e in events if e[0] == "poll"][-1], ("poll", 0))
         logs = [e[1] for e in events if e[0] == "log"]
-        self.assertIn("was interrupted and did not end on SIGTERM", logs[0])
-        self.assertEqual(sum("interrupt ignored" in m for m in logs), 2)
+        self.assertEqual(sum("interrupt ignored:" in m for m in logs), 2)
+        self.assertEqual(sum("did not end on SIGTERM" in m for m in logs), 1)
         self.assertIn("has ended", logs[-1])
+
+    def _handler_after(self, communicate=None, popen_error=None, previous=None):
+        """The SIGINT handler after one run_bounded() call of a sudo command,
+        and the handler that was set before it."""
+        import signal
+        proc = mock.Mock(pid=4242, stdin=None, stdout=None, stderr=None, returncode=0)
+        proc.communicate.side_effect = communicate
+        proc.communicate.return_value = ("", "")
+        proc.wait.return_value = 0
+        seen = {}
+
+        def popen(argv, **kw):
+            seen["during"] = signal.getsignal(signal.SIGINT)
+            if popen_error:
+                raise popen_error
+            return proc
+
+        old = signal.getsignal(signal.SIGINT)
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+        try:
+            before = signal.getsignal(signal.SIGINT)
+            with mock.patch.object(timeouts.subprocess, "Popen", popen):
+                try:
+                    timeouts.run_bounded(["sudo", "-n", "true"], 5, log=lambda m: None)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError) as exc:
+                    seen["raised"] = type(exc)
+            return before, seen.get("during"), signal.getsignal(signal.SIGINT), seen.get("raised")
+        finally:
+            signal.signal(signal.SIGINT, old)
+
+    def test_the_previous_sigint_handler_is_put_back_on_every_path(self):
+        import signal
+
+        def interrupt(timeout):
+            os.kill(os.getpid(), signal.SIGINT)
+            for _ in range(100):
+                time.sleep(0.01)
+            return ("", "")
+
+        def custom(signum, frame):
+            raise AssertionError("the previous handler must not run during the call")
+
+        cases = (("success", {}, None),
+                 ("time limit", {"communicate": subprocess.TimeoutExpired("sudo", 5)},
+                  subprocess.TimeoutExpired),
+                 ("interrupt", {"communicate": interrupt}, KeyboardInterrupt),
+                 ("Popen raises", {"popen_error": FileNotFoundError("sudo")}, FileNotFoundError))
+        for name, kw, raised in cases:
+            for previous in (None, custom):
+                with self.subTest(case=name, custom=previous is not None):
+                    before, during, after, exc = self._handler_after(previous=previous, **kw)
+                    self.assertIs(after, before)
+                    self.assertIsNot(during, before)        # held during the call
+                    self.assertIs(exc, raised)
+                    if previous is not None:
+                        self.assertIs(after, custom)
+
+    def test_an_ignored_sigint_stays_ignored(self):
+        """SIG_IGN before the call: the process ignores Ctrl-C. It is not
+        replaced, so no KeyboardInterrupt comes out of the call."""
+        import signal
+        before, during, after, exc = self._handler_after(previous=signal.SIG_IGN)
+        self.assertIs(before, signal.SIG_IGN)
+        self.assertIs(during, signal.SIG_IGN)
+        self.assertIs(after, signal.SIG_IGN)
+        self.assertIsNone(exc)
+
+    def test_a_handler_that_fails_raises_nothing(self):
+        held = timeouts._SigintHeld(log=mock.Mock(side_effect=RuntimeError("log failed")))
+        proc = mock.Mock(pid=4242)
+        proc.terminate.side_effect = PermissionError(1, "Operation not permitted")
+        held.attach(proc, ["sudo", "x"])
+        held._handler(2, None)
+        held._handler(2, None)
+        self.assertEqual(held.count, 2)
+        proc.terminate.assert_called_once()
+
+    def test_a_sigint_before_the_process_exists_is_not_lost(self):
+        held = timeouts._SigintHeld(log=lambda m: None)
+        held._handler(2, None)
+        proc = mock.Mock(pid=4242)
+        held.attach(proc, ["sudo", "x"])
+        proc.terminate.assert_called_once()
+        self.assertEqual(held.count, 1)
 
     def test_sigint_is_not_held_outside_the_main_thread(self):
         import signal
@@ -353,16 +520,16 @@ echo ended > "$FAKE_SUDO_DONE"
 
         def work():
             with timeouts._SigintHeld() as held:
-                seen["set"] = held._set
+                seen["active"] = held.active
                 seen["handler"] = signal.getsignal(signal.SIGINT)
 
         before = signal.getsignal(signal.SIGINT)
         t = threading.Thread(target=work)
         t.start()
         t.join()
-        self.assertEqual(seen, {"set": False, "handler": before})
+        self.assertEqual(seen, {"active": False, "handler": before})
         with timeouts._SigintHeld() as held:
-            self.assertTrue(held._set)
+            self.assertTrue(held.active)
             os.kill(os.getpid(), signal.SIGINT)
             for _ in range(100):
                 if held.count:

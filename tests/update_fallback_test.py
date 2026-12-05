@@ -227,6 +227,19 @@ class RestartStationTest(unittest.TestCase):
             self.assertEqual(app._manual_action_running(), "")
             self.assertEqual(app._restart_station(), "restarted")
 
+    def test_status_reports_a_manual_control_in_the_form_the_updater_reads(self):
+        import re
+        client = app.app.test_client()
+        pattern = r'"manual_action"[[:space:]]*:[[:space:]]*true'.replace("[[:space:]]", r"\s")
+        self.assertIn(pattern.replace(r"\s", "[[:space:]]"),
+                      (app.REPO_ROOT / "scripts" / "self-update.sh").read_text())
+        with mock.patch.object(app, "_manual_actions", {"count": 1}):
+            body = client.get("/status").get_data(as_text=True)
+            self.assertRegex(body, pattern)
+            self.assertRegex(body, r'"status"\s*:\s*"')
+        with mock.patch.object(app, "_manual_actions", {"count": 0}):
+            self.assertNotRegex(client.get("/status").get_data(as_text=True), pattern)
+
     def test_a_manual_control_that_raises_is_not_counted_for_ever(self):
         with mock.patch.object(app, "_manual_actions", {"count": 0}), \
              mock.patch.object(app.threading, "excepthook", lambda a: None):

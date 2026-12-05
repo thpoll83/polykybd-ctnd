@@ -697,6 +697,37 @@ exit $rc
         self.assertEqual((self.repo / "file.txt").read_text(), "second")
         self.assertNotEqual(third, second)
 
+    def test_a_manual_control_defers_the_update_and_the_pending_install(self):
+        """/status reports a manual control at work (it sets no status and
+        takes no lock). No pull, no install, no restart."""
+        curl = self.bin / "curl"
+        curl.write_text('#!/usr/bin/env bash\n'
+                        'printf \'{"manual_action":true,"status":"idle"}\'\n')
+        old = self.head()
+        self.commit("second")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("a manual control of the station UI is at work", r.stdout)
+        self.assertEqual(self.head(), old)
+        self.assertEqual(self.restarts(), 0)
+        # The same when the checkout is current and only an install is pending.
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'touch "{ran}"\n')
+        self.commit_requirements("flask\n")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("a manual control of the station UI is at work", r.stdout)
+        self.assertFalse(ran.exists())
+        self.assertEqual(self.restarts(), 0)
+        # false does not defer.
+        curl.write_text('#!/usr/bin/env bash\n'
+                        'printf \'{"manual_action":false,"status":"idle"}\'\n')
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(ran.exists())
+        self.assertEqual(self.restarts(), 1)
+
     def test_the_marker_is_the_one_of_the_ci_sync(self):
         from station import ci_sync
         self.assertIn(f'CHECKOUT_BROKEN="$REPO_DIR/{ci_sync.CHECKOUT_BROKEN}"', SCRIPT.read_text())

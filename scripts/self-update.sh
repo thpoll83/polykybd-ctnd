@@ -252,6 +252,12 @@ defer_if_busy() {
         log "station busy (status='$state') — deferring update until idle (will retry next cycle)"
         exit 0
     fi
+    # A manual control of the UI (USB power, BOOTSEL, reset, handedness) sets
+    # no status and takes no lock; /status reports it in this field.
+    if printf '%s' "$status" | grep -q '"manual_action"[[:space:]]*:[[:space:]]*true'; then
+        log "a manual control of the station UI is at work — deferring (will retry next cycle)"
+        exit 0
+    fi
     if ci_job_running; then
         log "a CI job is running on the rig — deferring update until it has ended (will retry next cycle)"
         exit 0

@@ -157,39 +157,82 @@ def _child_pids(pid: int, proc_dir: str = "/proc") -> list:
 
 
 class _SigintHeld:
-    """While this context is open, SIGINT (Ctrl-C) raises no KeyboardInterrupt:
-    the handler only counts it (``count``). The previous handler is put back
-    at the end.
+    """While this context is open, SIGINT (Ctrl-C) raises no KeyboardInterrupt.
+    The previous handler is put back at the end, whatever it was.
 
-    For the time in which a sudo command is ended and waited for. A
-    KeyboardInterrupt can otherwise arrive between any two statements, leave
-    the function before the command has ended, and let the caller release the
-    rig lock. Python runs signal handlers only in the main thread, and only
-    the main thread may set one: in another thread this context does nothing,
-    and no KeyboardInterrupt can arrive there."""
+    run_bounded() opens it before it starts a sudo command and closes it when
+    the command has ended and the pipes are closed. A KeyboardInterrupt can
+    otherwise arrive between any two statements, leave the function before
+    the command has ended, and let the caller release the rig lock.
 
-    def __init__(self):
+    The handler counts the signal (``count``). On the first one it sends
+    SIGTERM to the sudo process (attach() names it), which sudo passes on to
+    its command, and logs that the call waits for the end. Each later one is
+    logged as ignored. run_bounded() raises KeyboardInterrupt afterwards.
+
+    Python runs signal handlers only in the main thread, and only the main
+    thread may set one: in another thread this context does nothing, and no
+    KeyboardInterrupt can arrive there. ``active`` says whether the handler
+    is set."""
+
+    def __init__(self, log=None):
         self.count = 0
+        self.signalled = False     # SIGTERM was sent to the process
+        self.active = False
         self._previous = None
-        self._set = False
+        self._proc = None
+        self._argv = ()
+        self._log = log or _default_log
+
+    def attach(self, proc, argv) -> None:
+        self._argv = argv
+        self._proc = proc
+        if self.count and not self.signalled:
+            self._terminate()      # a SIGINT arrived before the process existed
+
+    def _terminate(self) -> None:
+        self.signalled = True
+        try:
+            self._proc.terminate()
+        except OSError:
+            pass   # PermissionError: the root command itself; or it has ended
 
     def _handler(self, signum, frame):
-        self.count += 1
+        # Nothing may leave a signal handler: an exception would be raised in
+        # the code that the handler interrupted.
+        try:
+            self.count += 1
+            proc = self._proc
+            if proc is None:
+                return
+            first = not self.signalled
+            if first:
+                self._terminate()
+            what = ("interrupt: SIGTERM sent to" if first else "interrupt ignored:")
+            self._log(f"[rig] {what} sudo pid {proc.pid} ('{' '.join(map(str, self._argv))}'). "
+                      "The rig stays locked until the command has ended. If it does not "
+                      f"end on SIGTERM, end it by hand: sudo kill "
+                      f"{(_child_pids(proc.pid) or [proc.pid])[0]}")
+        except Exception:
+            pass
 
     def __enter__(self):
         if threading.current_thread() is threading.main_thread():
             try:
                 previous = signal.getsignal(signal.SIGINT)
-                if previous is not None:     # None: not set from Python
+                # None: not set from Python, cannot be put back. SIG_IGN: the
+                # process ignores Ctrl-C already, and that stays so.
+                if previous is not None and previous is not signal.SIG_IGN:
                     signal.signal(signal.SIGINT, self._handler)
                     self._previous = previous
-                    self._set = True
+                    self.active = True
             except (ValueError, OSError):
                 pass
         return self
 
     def __exit__(self, *exc):
-        if self._set:
+        if self.active:
+            self.active = False
             signal.signal(signal.SIGINT, self._previous)
         return False
 
@@ -210,15 +253,18 @@ def _end_sudo(proc, argv, why, log, held=None) -> None:
     A second Ctrl-C does not end the wait: the caller would release the rig
     lock, or the process would exit and free it, while the command still runs.
     run_bounded() calls this function inside _SigintHeld (``held``), so the
-    signal raises nothing here and is only counted; the wait loop logs it.
+    signal raises nothing here; the handler counts and logs it.
     The ``except KeyboardInterrupt`` clauses below are the second line, for a
     caller without that context. The way out is to end the command (the log
     line has the pid)."""
-    logged = 0
-    try:
-        proc.terminate()
-    except OSError:
-        pass   # PermissionError: the root command itself; or it has ended
+    logged = held.count if held is not None else 0
+    if held is None or not held.signalled:
+        if held is not None:
+            held.signalled = True     # the handler does not send it again
+        try:
+            proc.terminate()
+        except OSError:
+            pass   # PermissionError: the root command itself; or it has ended
     try:
         proc.wait(timeout=TERMINATE_GRACE_S)
         return
@@ -239,10 +285,6 @@ def _end_sudo(proc, argv, why, log, held=None) -> None:
                     f"until it has ended. To end it by hand: sudo kill {target}")
                 said = True
             while proc.poll() is None:
-                if held is not None and held.count > logged:
-                    logged = held.count
-                    log(f"[rig] interrupt ignored: sudo pid {proc.pid} still runs and the "
-                        f"rig stays locked. To end it by hand: sudo kill {target}")
                 time.sleep(LINGER_POLL_S)
             break
         except KeyboardInterrupt:
@@ -284,31 +326,44 @@ def run_bounded(argv, timeout, check=False, log=None, **kwargs):
     # variable parts are module constants, config.yaml values of the rig owner
     # (hub location, port number), a firmware path that _selected_firmware()
     # confined to FIRMWARE_DIR, and bus/address integers parsed from lsusb.
-    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-    proc = subprocess.Popen(argv, **kwargs)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # _SigintHeld first: from here to the end of the block a Ctrl-C raises
-        # nothing, so the block cannot be left before the command has ended.
-        with _SigintHeld() as held:
-            if sudo:
+    if not sudo:
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        proc = subprocess.Popen(argv, **kwargs)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            # The time limit, or an interrupt of this process. This user's
+            # own process: SIGTERM, then SIGKILL, with SIGINT held meanwhile.
+            with _SigintHeld():
+                _stop(proc)
+                _close_pipes(proc)
+            raise
+    else:
+        # SIGINT is held from before the start of the command until it has
+        # ended and the pipes are closed. So no Ctrl-C can leave this block
+        # early; the handler sends SIGTERM to sudo on the first one, and the
+        # KeyboardInterrupt is raised below, after the block.
+        with _SigintHeld(log) as held:
+            # Audit: the same call as above, see there.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            proc = subprocess.Popen(argv, **kwargs)
+            held.attach(proc, argv)
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
                 _end_sudo(proc, argv, f"reached its time limit of {timeout:g} s", log, held)
-            else:
-                _stop(proc)
-            _close_pipes(proc)
-        raise
-    except BaseException:
-        # An interrupt of this process (KeyboardInterrupt, SystemExit). The
-        # same rule: the exception goes on only when the command has ended,
-        # because the caller's cleanup releases the rig lock.
-        with _SigintHeld() as held:
-            if sudo:
+                _close_pipes(proc)
+                if not held.count:
+                    raise
+            except BaseException:
+                # Another exception (SystemExit), or a KeyboardInterrupt where
+                # SIGINT is not held (a handler that was not set from Python). The
+                # same rule: it goes on only when the command has ended.
                 _end_sudo(proc, argv, "was interrupted", log, held)
-            else:
-                _stop(proc)
-            _close_pipes(proc)
-        raise
+                _close_pipes(proc)
+                raise
+        if held.count:
+            raise KeyboardInterrupt
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, argv, output=out, stderr=err)
     # Audit: CompletedProcess is a result object. It starts no process.
