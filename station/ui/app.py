@@ -1449,6 +1449,11 @@ def _update_in_process() -> None:
     if result == "busy":
         # The script applied the update and another process took the rig
         # before the restart. _code_watch_once() restarts when the rig is free.
+        # After an install alone the record can equal the one this process
+        # started with (it was lost, and the script wrote the same one again):
+        # an empty start value makes the code watch see the install.
+        if installed:
+            _code_watch["requirements"] = ""
         emit_log("[ui] the update IS applied. The station restarts itself when the "
                  "rig is free.")
 

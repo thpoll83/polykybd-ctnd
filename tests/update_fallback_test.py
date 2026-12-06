@@ -88,6 +88,18 @@ class UpdateFallbackTest(unittest.TestCase):
         env.try_acquire.assert_not_called()
         self.assertIn("applied no update", env.text)
 
+    def test_a_refused_restart_after_an_install_is_left_to_the_code_watch(self):
+        """The record was lost after the start and the script wrote the start
+        value again. With the rig taken, the code watch must still see it."""
+        env = _Env(self, heads=("aaa", "aaa"), lock=None)
+        with mock.patch.object(app, "_code_watch", {"requirements": "blob1"}):
+            with mock.patch.object(app.ci_sync, "installed_requirements",
+                                   side_effect=["", "blob1", "blob1"]):
+                app._update_in_process()
+                env.restart.assert_not_called()
+                self.assertIn("restarts itself when the rig is free", env.text)
+                self.assertEqual(app._requirements_changed(), "blob1")
+
     def test_an_install_on_an_unchanged_checkout_restarts(self):
         """The script repaired the dependencies (the record changed) and HEAD
         did not move. The process must restart to load the new packages; the
