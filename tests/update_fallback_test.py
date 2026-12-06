@@ -88,6 +88,20 @@ class UpdateFallbackTest(unittest.TestCase):
         env.try_acquire.assert_not_called()
         self.assertIn("applied no update", env.text)
 
+    def test_a_refused_restart_after_an_install_is_left_to_the_code_watch(self):
+        """The record was lost after the start and the script wrote the start
+        value again. With the rig taken, the code watch must still see it."""
+        env = _Env(self, heads=("aaa", "aaa"), lock=None)
+        with mock.patch.object(app, "_code_watch", {"requirements": "blob1"}):
+            with mock.patch.object(app.ci_sync, "installed_requirements",
+                                   side_effect=["", "blob1", "blob1"]):
+                app._update_in_process()
+                env.restart.assert_not_called()
+                self.assertIn("restarts itself when the rig is free", env.text)
+            with mock.patch.object(app, "_read_install_record",
+                                   return_value=("blob1", False)):
+                self.assertEqual(app._requirements_changed(), "blob1")
+
     def test_an_install_on_an_unchanged_checkout_restarts(self):
         """The script repaired the dependencies (the record changed) and HEAD
         did not move. The process must restart to load the new packages; the
@@ -119,7 +133,8 @@ class UpdateFallbackTest(unittest.TestCase):
         self.assertIn("the rig is in use (123 test_runner)", env.text)
         self.assertIn("the update IS applied", env.text)
         self.assertIn("restarts itself when the rig is free", env.text)
-        self.assertIn(f"sudo systemctl restart {app.CTND_SERVICE}", env.text)
+        # The code watch also restarts after an install alone: no hand restart.
+        self.assertNotIn("restart by hand", env.text)
 
     def test_no_restart_during_a_ci_job(self):
         env = _Env(self, ci_job=True)
@@ -133,6 +148,12 @@ class UpdateFallbackTest(unittest.TestCase):
         app._update_in_process()
         env.restart.assert_not_called()
         self.assertIn("cannot open the rig lock", env.text)
+
+    def test_a_lock_that_cannot_be_opened_is_busy_not_failed(self):
+        """The code watch remembers "failed" and does not try again; after
+        "busy" it restarts once the lock file can be opened."""
+        _Env(self, lock=OSError("denied"))
+        self.assertEqual(app._restart_station(), "busy")
 
     def test_script_failure_does_not_restart(self):
         env = _Env(self, script_rc=1)

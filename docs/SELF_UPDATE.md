@@ -100,8 +100,15 @@ and relative links were adjusted to suit a standalone file.
   and the UI's fallback update can change the checkout without a restart. The
   service remembers the commit it started on. Every `CODE_WATCH_INTERVAL_S`
   (30 s) it compares that commit with `HEAD` (`_code_watch_once()` in
-  `station/ui/app.py`). When the two differ in `station/` or `requirements.txt`,
-  it runs `sudo -n systemctl restart polykybd-ctnd.service`, but only when all
+  `station/ui/app.py`). It also compares `var/requirements-installed` with the
+  value it read at its start, so a pip install on an unchanged checkout (by a CI
+  sync or the Update button) restarts it too. pip removes the record before it
+  starts, so a record file that does not exist clears the start value (a file
+  it cannot read does not; a record it cannot read at its start is replaced
+  by the first one it can read; an install before that read is not seen, so
+  restart the service by hand): the next install counts as a change, also when it writes the same value, and a restart that failed
+  for the earlier install is tried again. When the commits differ in
+  `station/` or `requirements.txt`, or the install record changed, it runs `sudo -n systemctl restart polykybd-ctnd.service`, but only when all
   of these hold:
   - its status is `idle` or `error`,
   - no CI job runs on the rig (no `Runner.Worker` process, and GitHub does not
@@ -131,7 +138,8 @@ and relative links were adjusted to suit a standalone file.
     the queue. Such a click is lost at the restart (the service log names it).
     When the script could not open the lock file, a control that starts after
     the second request can still be cut off,
-  - it gets the rig lock without waiting,
+  - it gets the rig lock without waiting (a lock file it cannot open counts as
+    a rig in use: it tries again at the next check),
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.
 
@@ -204,14 +212,6 @@ and relative links were adjusted to suit a standalone file.
   - A UI service that started before this feature was installed has no code
     watch. The first update that brings the feature must restart the service:
     the timer path does that; after a CI sync alone, restart it once by hand.
-  - The Update button of the UI installs the dependencies on an unchanged
-    checkout and then restarts the service. If a run or a CI job has taken
-    the rig before that restart, the restart is refused and nothing repeats
-    it later. The log says so: restart the service by hand when the rig is
-    free.
-  - A CI sync that installs the dependencies on an unchanged checkout does
-    not restart the UI service, and the code watch compares commits only.
-    The service keeps the packages it loaded until its next restart.
   - A CI sync that is killed (SIGKILL, power loss) while git changes files
     writes no `var/checkout-broken`. If HEAD still names the old commit,
     the UI accepts the mixed files.

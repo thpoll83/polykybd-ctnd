@@ -32,8 +32,33 @@ def _head_at_load():
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
 
 
+def _read_install_record(path):
+    """(record, missing) for var/requirements-installed. ``missing`` is True
+    only when the read itself found no file: pip removes the record before it
+    starts. An empty file gives ("", False). A read error, or a file that is
+    not UTF-8, gives (None, False)."""
+    try:
+        return path.read_text().strip(), False
+    except FileNotFoundError:
+        return "", True
+    except (OSError, ValueError):
+        return None, False
+
+
+def _requirements_at_load():
+    """The record of the last pip install (var/requirements-installed) when this
+    process starts. The packages this process imports are the ones installed by
+    then. A later install changes the record, and the code watch sees it.
+    None when the file exists but cannot be read: the code watch takes the
+    first record it can read as the start value."""
+    record, _missing = _read_install_record(
+        Path(__file__).resolve().parents[2] / "var" / "requirements-installed")
+    return record
+
+
 _PROCESS_START = time.time()
 _LOADED_HEAD = _head_at_load()
+_LOADED_REQUIREMENTS = _requirements_at_load()
 
 from flask import Flask, Response, render_template, jsonify, request  # noqa: E402
 from flask_socketio import SocketIO  # noqa: E402
@@ -1420,7 +1445,8 @@ def _update_in_process() -> None:
     # update, and only that needs a restart.
     # The same holds for an install on an unchanged checkout (the script
     # repaired the dependencies): this process still has the old packages
-    # loaded, and the code watch compares commits only.
+    # loaded. The code watch would also see the new install record, but only
+    # at its next check.
     head_after = _git("rev-parse", "HEAD")
     record_after = ci_sync.installed_requirements(REPO_ROOT)
     installed = bool(record_after) and record_after != record_before
@@ -1436,10 +1462,13 @@ def _update_in_process() -> None:
     if result == "busy":
         # The script applied the update and another process took the rig
         # before the restart. _code_watch_once() restarts when the rig is free.
-        emit_log("[ui] the update IS applied. If it changed station code, the station "
-                 "restarts itself when the rig is free. After an install of the "
-                 "dependencies alone it does not: restart by hand.")
-        emit_log(f"[ui] to restart by hand:  sudo systemctl restart {CTND_SERVICE}")
+        # After an install alone the record can equal the one this process
+        # started with (it was lost, and the script wrote the same one again):
+        # an empty start value makes the code watch see the install.
+        if installed:
+            _forget_install_record()
+        emit_log("[ui] the update IS applied. The station restarts itself when the "
+                 "rig is free.")
 
 
 def _rig_in_use() -> str:
@@ -1599,7 +1628,7 @@ def _reserve_rig():
     the rig lock file, as _run_exclusive() does. Returns a one-element tuple
     with the descriptor, or None when a run uses the rig. Also None when the
     lock file cannot be opened: _RIG_LOCK alone would not keep a CI job away,
-    so the entry stays queued (logged once, until the lock works again).
+    so every queued entry is dropped, with one log line that names them.
     _run_exclusive() refuses a run in the same case. A control that runs at
     once is different: it takes no lock at all, with or without this error.
     Also None while a CI job runs on the rig, between its steps too."""
@@ -1613,15 +1642,17 @@ def _reserve_rig():
         _RIG_LOCK.release()
         if not isinstance(exc, OSError):
             raise
-        if not _control_queue_state.get("lock_error"):
-            _control_queue_state["lock_error"] = True
-            emit_log(f"[ui] cannot open the rig lock ({exc}) — the queued controls wait "
-                     f"until it can be opened: check {rig_lock.LOCK_PATH}")
+        with _control_queue_lock:
+            dropped = [label for label, _body in _control_queue.values()]
+            _control_queue.clear()
+        if dropped:
+            emit_log(f"[ui] cannot open the rig lock ({exc}) — the queued controls are "
+                     f"dropped: {', '.join(dropped)}. Check {rig_lock.LOCK_PATH}, then "
+                     "click again.")
         return None
     if fd is None:
         _RIG_LOCK.release()
         return None
-    _control_queue_state["lock_error"] = False
     return (fd,)
 
 
@@ -1759,7 +1790,8 @@ def _restart_station(busy_log=None) -> str:
     ``busy_log`` receives the line that says why the rig is in use (default:
     the log panel).
 
-    Returns "busy" (nothing done, the rig is in use), "failed" (the restart
+    Returns "busy" (nothing done: the rig is in use, or the rig lock file
+    cannot be opened), "failed" (the restart
     command did not work), "timeout" (the command ran into its time limit;
     both locks stay held until systemd has no job for the unit, and a later
     call may try again), or "restarted" (the command returned; systemd
@@ -1779,8 +1811,11 @@ def _restart_station(busy_log=None) -> str:
         try:
             rig_fd = rig_lock.try_acquire()
         except OSError as exc:
-            log(f"[ui] cannot open the rig lock ({exc}) — not restarting {CTND_SERVICE}.")
-            return "failed"
+            # Not "failed": the code watch remembers a failed restart and does
+            # not try again. Once the lock file can be opened, it restarts.
+            busy_log(f"[ui] cannot open the rig lock ({exc}) — not restarting "
+                     f"{CTND_SERVICE} until {rig_lock.LOCK_PATH} can be opened.")
+            return "busy"
         if rig_fd is None:
             busy_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
                 f"not restarting {CTND_SERVICE} now.")
@@ -1869,8 +1904,8 @@ SERVICE_CODE_PATHS = ("station", "requirements.txt")
 
 # started: commit this process loaded. announced / failed: checkout commit for
 # which the log panel already has the "changed" line / the failed restart.
-_code_watch = {"started": _LOADED_HEAD, "announced": None, "failed": None,
-               "not_service": False}
+_code_watch = {"started": _LOADED_HEAD, "requirements": _LOADED_REQUIREMENTS,
+               "announced": None, "failed": None, "not_service": False}
 
 
 def _in_station_service(cgroup_file: str = "/proc/self/cgroup") -> bool:
@@ -1894,28 +1929,72 @@ def _head_moved_since_start(reflog: Path | None = None) -> bool:
         return True
 
 
-def _code_changed() -> tuple[str, str] | None:
-    """(start commit, checkout commit) when the checkout now holds other
-    station code than this process loaded, else None."""
+def _requirements_changed() -> str:
+    """The record of the last pip install when it differs from the one this
+    process started with, else "". A record that is now missing is no
+    change: only a pip install that succeeded writes it. A missing record
+    also clears the start value: pip removes the record before it starts, so
+    a failed pip may have changed packages, and the next install that writes
+    the same record again must count as a change."""
+    if "requirements" not in _code_watch:
+        return ""
+    now, missing = _read_install_record(REQ_INSTALLED)
+    if missing:
+        _forget_install_record()
+        return ""
+    if now is None:
+        # A read error leaves the start value: the same record readable again
+        # is no install.
+        return ""
+    if _code_watch["requirements"] is None:
+        # The record could not be read at the start: take this one, also an
+        # empty one, so the next install is seen.
+        _code_watch["requirements"] = now
+        return ""
+    if not now:
+        return ""    # an empty file: a record being written
+    return now if now != _code_watch["requirements"] else ""
+
+
+def _forget_install_record():
+    """The install record was lost or written again: the next record is a new
+    install, also when it has the same value. Clear the start value, and the
+    announced and failed keys of an install (``<head>:<record>``), so that
+    install is announced and its restart is tried again. A key of a commit
+    alone stays: a record that stays missing must not repeat a failed
+    restart every check."""
+    _code_watch["requirements"] = ""
+    for name in ("announced", "failed"):
+        if ":" in (_code_watch.get(name) or ""):
+            _code_watch[name] = None
+
+
+def _code_changed() -> tuple[str, str, str, bool] | None:
+    """(start commit, checkout commit, key, dependencies only) when the
+    checkout now holds other station code than this process loaded, or the
+    dependencies were installed again since the start, else None. The key
+    names the change for the "announced" and "failed" memory."""
     started = _code_watch["started"]
     head = _git("rev-parse", "HEAD")
     if not head:
         return None
+    requirements = _requirements_changed()
+    key = f"{head}:{requirements}" if requirements else head
     if not started:
         # git gave no commit when this process started. Take the commit now,
         # unless HEAD moved after the start: then the loaded code is older than
         # the checkout, and which commit it was is not known.
         if _head_moved_since_start():
-            return "unknown", head
-        _code_watch["started"] = head
-        return None
-    if head == started:
-        return None
+            return "unknown", head, key, False
+        _code_watch["started"] = started = head
     # Exit 0: no difference in the service's files. 1: a difference. Anything
     # else (the start commit is unknown to git, a timeout): assume a difference.
-    if _git_rc("diff", "--quiet", started, head, "--", *SERVICE_CODE_PATHS) == 0:
-        return None
-    return started, head
+    if head != started and _git_rc("diff", "--quiet", started, head, "--",
+                                   *SERVICE_CODE_PATHS) != 0:
+        return started, head, key, False
+    if requirements:
+        return started, head, key, True
+    return None
 
 
 def _code_watch_once() -> str:
@@ -1926,29 +2005,31 @@ def _code_watch_once() -> str:
     change = _code_changed()
     if change is None:
         return "same"
-    started, head = change
+    started, head, key, dependencies_only = change
+    what = ("the dependencies were installed again" if dependencies_only
+            else f"the checkout changed ({started[:7]} → {head[:7]})")
     if not _in_station_service():
         if not _code_watch["not_service"]:
             _code_watch["not_service"] = True
-            emit_log(f"[ui] the checkout changed ({started[:7]} → {head[:7]}). This process "
+            emit_log(f"[ui] {what}. This process "
                      f"is not {CTND_SERVICE}, so it does not restart itself.")
         return "not-service"
     if _update_in_progress():
         return "busy"    # the updater restarts the service itself
 
-    if _code_watch["failed"] == head:
+    if _code_watch["failed"] == key:
         return "failed"   # said once, with the command; do not repeat every check
     busy_log = _log.debug
-    if _code_watch["announced"] != head:
-        # Only the first check for a commit writes the "in use" reason to the
+    if _code_watch["announced"] != key:
+        # Only the first check for a change writes the "in use" reason to the
         # log panel; the rig can stay in use for many checks.
-        _code_watch["announced"] = head
+        _code_watch["announced"] = key
         busy_log = emit_log
-        emit_log(f"[ui] the checkout changed ({started[:7]} → {head[:7]}); "
+        emit_log(f"[ui] {what}; "
                  "the station restarts itself when the rig is free.")
     result = _restart_station(busy_log=busy_log)
     if result == "failed":
-        _code_watch["failed"] = head
+        _code_watch["failed"] = key
     return result
 
 
