@@ -51,6 +51,8 @@ const pendingToggle = {};
 /* Clicked, and the server has not said yet whether the click runs at once or
    is queued: a second click can come before that answer. */
 const unconfirmed = new Set();
+/* Per control: the clicks that were sent and have no answer yet. */
+const awaited = {};
 
 function showControlQueue(queued, keys) {
   const el = document.getElementById('control-queue');
@@ -75,8 +77,11 @@ function nextToggle(key, shown) {
 
 /* Send a toggle. The server answers "started", "queued" or "replaced". */
 function sendToggle(event, key, data) {
+  awaited[key] = (awaited[key] || 0) + 1;
   socket.emit(event, data, result => {
+    awaited[key] = Math.max(0, (awaited[key] || 0) - 1);
     if (result === 'queued' || result === 'replaced') return;   // the control_queue event follows
+    if (awaited[key] > 0) return;   // a later click on this control still waits for its answer
     unconfirmed.delete(key);
     if (!queuedKeys.has(key)) delete pendingToggle[key];
   });
@@ -85,6 +90,7 @@ function sendToggle(event, key, data) {
 socket.on('control_queue', ({ queued, keys }) => showControlQueue(queued, keys));
 socket.on('connect', () => {
   unconfirmed.clear();   // an answer that was lost with the connection
+  Object.keys(awaited).forEach(k => delete awaited[k]);
   fetch('/status').then(r => r.json()).then(s => showControlQueue(s.queued_controls, s.queued_keys)).catch(() => {});
 });
 
