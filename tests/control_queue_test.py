@@ -394,6 +394,22 @@ class ControlQueueTest(unittest.TestCase):
                 self.assertEqual(app._manual_action_running(), "")
                 self.logs.clear()
 
+    def test_a_control_waits_for_the_whole_ci_job(self):
+        """Between two steps of a CI job nothing holds the rig lock. A control
+        clicked or queued then still waits: it would change the state the
+        job's test step starts from."""
+        with mock.patch.object(app, "_ci_job_on_rig", return_value=True):
+            self.assertEqual(app._submit_control("reset_board:left", "reset left asserted",
+                                                 self.control("reset")), "queued")
+            app._drain_control_queue()
+            self.settle()
+            self.assertEqual(self.ran, [])
+            self.assertEqual(app._queued_controls(), ["reset left asserted"])
+        app._drain_control_queue()
+        self.settle()
+        self.assertEqual(self.ran, ["reset"])
+        self.assertFalse(app._RIG_LOCK.locked())
+
     def test_an_unreadable_lock_file_runs_the_control_as_before(self):
         with mock.patch.object(app.rig_lock, "try_acquire", side_effect=OSError("denied")):
             self.assertEqual(app._submit_control("usb_power:left", "x", self.control("usb")),

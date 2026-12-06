@@ -1519,7 +1519,13 @@ def _rig_used_by_a_run() -> str:
     made with _RIG_LOCK held: two descriptors of one process conflict in
     flock(), so without it the try could make an action of this UI, started
     at the same moment, see a foreign holder. When the lock file cannot be
-    opened, nothing is known and the control runs, as it did before."""
+    opened, nothing is known and the control runs, as it did before.
+
+    A CI job counts for its whole duration (_ci_job_on_rig()), as it does for
+    _run_exclusive(): between its steps the job holds no lock, and a control
+    in that gap would change the state its test step starts from."""
+    if _ci_job_on_rig():
+        return "a CI job"
     if not _RIG_LOCK.acquire(blocking=False):
         return "an action of this UI"
     try:
@@ -1595,7 +1601,10 @@ def _reserve_rig():
     lock file cannot be opened: _RIG_LOCK alone would not keep a CI job away,
     so the entry stays queued (logged once, until the lock works again).
     _run_exclusive() refuses a run in the same case. A control that runs at
-    once is different: it takes no lock at all, with or without this error."""
+    once is different: it takes no lock at all, with or without this error.
+    Also None while a CI job runs on the rig, between its steps too."""
+    if _ci_job_on_rig():
+        return None
     if not _RIG_LOCK.acquire(blocking=False):
         return None
     try:

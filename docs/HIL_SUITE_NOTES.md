@@ -669,8 +669,10 @@ code, when the rig is free. Detail: [`SELF_UPDATE.md`](SELF_UPDATE.md).
 handedness while a run uses the rig is stored and executed
 after the run, not at once and not refused (`_submit_control()` in `station/ui/app.py`).
 "A run uses the rig" means: this UI runs Flash, Run Tests or Measure Perf, or another
-process holds `var/rig.lock` (a CI job, the CI sync, the updater). On a free rig the
-control runs at once and takes no lock.
+process holds `var/rig.lock` (a CI job, the CI sync, the updater), or a CI job runs on
+the rig. A CI job counts from its start to its end (`_ci_job_on_rig()`), also between
+two of its steps, when nothing holds the lock. On a free rig the control runs at once
+and takes no lock.
 
 - A queued control holds the rig while it runs: the UI's own lock and `var/rig.lock`,
   both taken without waiting before the entry leaves the queue (`_reserve_rig()`). A
