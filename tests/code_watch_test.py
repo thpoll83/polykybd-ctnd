@@ -203,6 +203,15 @@ class CodeWatchTest(unittest.TestCase):
         self._set_record("r2")
         self.assertEqual(app._code_watch_once(), "restarted")
 
+    def test_an_empty_record_after_an_unreadable_start_is_the_start_value(self):
+        self.head = OLD
+        self._install_record(None, "")
+        self._set_record("", missing=False)
+        self.assertEqual(app._code_watch_once(), "same")
+        self.assertEqual(app._code_watch["requirements"], "")
+        self._set_record("r2")
+        self.assertEqual(app._code_watch_once(), "restarted")
+
     def test_only_a_read_error_at_the_start_gives_no_start_value(self):
         for read, start in ((("", False), ""), (("", True), ""),
                             ((None, False), None), (("r1", False), "r1")):

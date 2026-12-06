@@ -1942,14 +1942,17 @@ def _requirements_changed() -> str:
     if missing:
         _forget_install_record()
         return ""
-    if not now:
-        # A read error (None) leaves the start value: the same record readable
-        # again is no install. An empty file is a record being written.
+    if now is None:
+        # A read error leaves the start value: the same record readable again
+        # is no install.
         return ""
     if _code_watch["requirements"] is None:
-        # The record could not be read at the start: take this one.
+        # The record could not be read at the start: take this one, also an
+        # empty one, so the next install is seen.
         _code_watch["requirements"] = now
         return ""
+    if not now:
+        return ""    # an empty file: a record being written
     return now if now != _code_watch["requirements"] else ""
 
 
