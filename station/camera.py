@@ -1387,7 +1387,20 @@ def measure_now(bin_path: str, log, settings: CameraSettings = SETTINGS,
             fails.append(line.split("FAIL:", 1)[1].strip())
         log(line)
 
-    staged = stage_and_verify(bin_path, _log, on_begin=rec.start, require_identity=True)
+    try:
+        staged = stage_and_verify(bin_path, _log, on_begin=rec.start, require_identity=True)
+    except BaseException:
+        # The staging was cut (a "Stop run" of the UI arrives as an exception
+        # of a log line). The caller releases the rig next, so the camera must
+        # be free then: stop a recording that did not launch, wait for one
+        # that runs (result() has its own time limit).
+        rec.cancel()
+        if rec.alive():
+            try:
+                rec.result()
+            except Exception:
+                pass
+        raise
     if not staged and not rec.started:
         # BEGIN never succeeded, so the camera never ran: report the staging.
         why = fails[0] if fails else "see the log"

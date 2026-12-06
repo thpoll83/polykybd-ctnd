@@ -41,6 +41,35 @@ socket.on('status', ({ value }) => {
 
 socket.on('log', ({ msg }) => appendLog(msg));
 
+/* The manual controls that were clicked during a run and wait for its end. */
+/* The controls that wait in the server's queue (keys like "usb_power:left"),
+   and the value each one was last clicked to. A toggle reads the displayed
+   state, and that only changes when the control has run: a second click on a
+   queued toggle must invert the queued value instead. */
+let queuedKeys = new Set();
+const pendingToggle = {};
+
+function showControlQueue(queued, keys) {
+  const el = document.getElementById('control-queue');
+  const list = Array.isArray(queued) ? queued : [];
+  el.hidden = list.length === 0;
+  el.textContent = list.length ? `Queued, runs after the current run: ${list.join(', ')}` : '';
+  queuedKeys = new Set(Array.isArray(keys) ? keys : []);
+  Object.keys(pendingToggle).forEach(k => { if (!queuedKeys.has(k)) delete pendingToggle[k]; });
+}
+
+/* The value a click on a toggle asks for. */
+function nextToggle(key, shown) {
+  const next = (queuedKeys.has(key) && key in pendingToggle) ? !pendingToggle[key] : !shown;
+  pendingToggle[key] = next;
+  return next;
+}
+
+socket.on('control_queue', ({ queued, keys }) => showControlQueue(queued, keys));
+socket.on('connect', () => {
+  fetch('/status').then(r => r.json()).then(s => showControlQueue(s.queued_controls, s.queued_keys)).catch(() => {});
+});
+
 socket.on('ci_status', ({ running, url }) => {
   const badge = document.getElementById('ci-badge');
   badge.dataset.ci  = running ? 'running' : 'idle';
@@ -336,13 +365,13 @@ function updateRunBtn(side, asserted) {
 
 function toggleBootsel(side) {
   const btn      = document.getElementById(`btn-bootsel-${side}`);
-  const asserted = btn.dataset.state !== 'asserted';
+  const asserted = nextToggle(`bootsel:${side}`, btn.dataset.state === 'asserted');
   socket.emit('bootsel', { side, asserted });
 }
 
 function toggleRun(side) {
   const btn      = document.getElementById(`btn-reset-${side}`);
-  const asserted = btn.dataset.state !== 'asserted';
+  const asserted = nextToggle(`reset_board:${side}`, btn.dataset.state === 'asserted');
   socket.emit('reset_board', { side, asserted });
 }
 
@@ -356,7 +385,8 @@ function updateUsbBtn(side, state) {
 
 function toggleUsb(side) {
   const btn = document.getElementById(`btn-usb-${side}`);
-  const on = btn.dataset.state !== 'on';  // unknown → treat as off → turn on
+  // unknown → treat as off → turn on
+  const on = nextToggle(`usb_power:${side}`, btn.dataset.state === 'on');
   socket.emit('usb_power', { side, on });
 }
 

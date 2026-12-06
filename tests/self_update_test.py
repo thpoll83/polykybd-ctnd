@@ -804,6 +804,43 @@ exit $rc
         self.assertFalse(ran.exists())
         self.assertEqual(self.restarts(), 0)
 
+    def _record_removed_at_the_status_request(self):
+        """The checkout is up to date and its dependencies are recorded. The
+        /status request (made before the rig lock is taken) removes the
+        record, as a CI sync with a failed pip install does."""
+        self.commit_requirements("flask\n")
+        self.git(self.repo, "pull", "-q", "origin", "main")
+        record = self.repo / "var" / "requirements-installed"
+        record.parent.mkdir(exist_ok=True)
+        record.write_text(self.blob() + "\n")
+        (self.repo / "var" / "restart-pending").write_text("")
+        (self.bin / "curl").write_text(
+            f'#!/usr/bin/env bash\n'
+            # Only at the first request: the one before the restart comes later.
+            f'[ -e "{record}.once" ] || rm -f "{record}"\n: > "{record}.once"\n'
+            + FAKE_CURL.split("\n", 1)[1])
+
+    def test_a_pending_restart_installs_first_when_the_record_changed(self):
+        ran = self.repo / "pip.log"
+        self.fake_pip(f'touch "{ran}"\n')
+        self._record_removed_at_the_status_request()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("an earlier run did not restart", r.stdout)
+        self.assertIn("is not the one that was last installed — installing", r.stdout)
+        self.assertTrue(ran.exists())
+        self.assertEqual(self.installed(), self.blob())
+        self.assertEqual(self.restarts(), 1)
+
+    def test_a_pending_restart_does_not_restart_when_that_install_fails(self):
+        self.fake_pip("exit 3\n")
+        self._record_removed_at_the_status_request()
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("pip install failed (exit 3)", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue((self.repo / "var" / "restart-pending").exists())
+
     def test_the_marker_is_the_one_of_the_ci_sync(self):
         from station import ci_sync
         self.assertIn(f'CHECKOUT_BROKEN="$REPO_DIR/{ci_sync.CHECKOUT_BROKEN}"', SCRIPT.read_text())

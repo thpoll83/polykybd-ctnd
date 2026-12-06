@@ -665,12 +665,19 @@ held. `scripts/self-update.sh` takes the lock without waiting and also skips its
 a `Runner.Worker` process exists. The UI service restarts itself after the sync changed its
 code, when the rig is free. Detail: [`SELF_UPDATE.md`](SELF_UPDATE.md).
 
-**Manual controls during a run are queued.** USB power, BOOTSEL, reset and handedness
-take no lock. A click on one of them while a run uses the rig is stored and executed
+**Manual controls during a run are queued.** A click on USB power, BOOTSEL, reset or
+handedness while a run uses the rig is stored and executed
 after the run, not at once and not refused (`_submit_control()` in `station/ui/app.py`).
 "A run uses the rig" means: this UI runs Flash, Run Tests or Measure Perf, or another
 process holds `var/rig.lock` (a CI job, the CI sync, the updater). On a free rig the
-control runs at once.
+control runs at once and takes no lock.
+
+- A queued control holds the rig while it runs: the UI's own lock and `var/rig.lock`,
+  both taken without waiting before the entry leaves the queue (`_reserve_rig()`). A
+  run that is requested during a queued control is refused with `rig busy`, and a CI
+  job waits. When the rig is taken again before the entry runs, the entry stays queued.
+- ⚠️ A control that runs at once holds no lock. A run or a CI job that starts during
+  it is not delayed.
 
 - The log says `queued: <control> runs after the current run`, and `GET /status` lists
   the waiting controls in `queued_controls`.
@@ -699,10 +706,19 @@ while such an action runs.
   at the worker's next log line, not in the middle of a call. Then the action's own
   cleanup runs, the status goes back to `idle` with the line `stopped by the user`, the
   locks are released, and the queued controls run.
-- A command that runs at the moment of the click is waited for. A firmware load ends by
-  itself or at its time limit (`PICOTOOL_LOAD_TIMEOUT_S`, 300 s); the rule of
-  `station/timeouts.py` holds, so the rig stays locked until the command has ended.
-  The log says what the stop waits for.
+- A command that runs at the moment of the click is waited for, and the rig stays
+  locked until it has ended (the rule of `station/timeouts.py`). A firmware load that
+  still runs after `PICOTOOL_LOAD_TIMEOUT_S` (300 s) gets SIGTERM at that point; the
+  wait after that has no limit. When the command does not end on SIGTERM, the log
+  names it with the line `To end it by hand: sudo kill <pid>`. Stop run does not end
+  that wait.
+- The restore code of a test is not cut: a stop that arrives while a test puts a
+  setting back (the `finally` blocks in `station/hil_tests.py` and
+  `station/test_runner.py`, wrapped in `stop_points.held()`) is delivered at the first
+  log line after it. `tests/stop_run_test.py` fails for a `finally` block in these two
+  files that logs and is not wrapped.
+- A stopped Measure phase waits for a camera recording that has started (at most the
+  recording's own limit) before the rig is released.
 - A step that writes no log line cannot be stopped before it ends. Measure phase does
   its work on the camera thread, so it stops only at its end.
 - After a stopped Flash the half can be in BOOTSEL mode or without complete firmware:

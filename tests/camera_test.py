@@ -559,6 +559,58 @@ class MeasureNowStagingFailedTest(unittest.TestCase):
         self.assertIn("HID staging failed", out["reason"])
         self.assertIn("traces", out)
 
+    def test_a_cut_staging_waits_for_the_recording_that_runs(self):
+        """A "Stop run" of the UI arrives as an exception of a log line. The
+        recording that has started is waited for before the exception goes
+        on, so the camera is free when the caller releases the rig."""
+        import threading
+        import station.fw_update as fw
+        orig = (fw.stage_and_verify, camera.availability, camera.record)
+        release, ended = threading.Event(), []
+
+        class Stop(BaseException):
+            pass
+
+        def fake_record(s=None, seconds=None, **k):
+            release.wait(5)
+            ended.append("recording")
+            return synth(0.0)
+
+        def fake_stage(path, log, on_begin=None, **k):
+            on_begin()
+            threading.Timer(0.2, release.set).start()
+            raise Stop()
+
+        fw.stage_and_verify = fake_stage
+        camera.availability = lambda s=None: (True, "fake camera")
+        camera.record = fake_record
+        try:
+            with self.assertRaises(Stop):
+                camera.measure_now("fw.bin", lambda m: None, CameraSettings.from_config({}))
+            ended.append("returned")
+        finally:
+            release.set()
+            fw.stage_and_verify, camera.availability, camera.record = orig
+        self.assertEqual(ended, ["recording", "returned"])
+
+    def test_a_staging_cut_before_begin_does_not_wait(self):
+        import station.fw_update as fw
+        orig = (fw.stage_and_verify, camera.availability, camera.record)
+
+        def fake_stage(path, log, on_begin=None, **k):
+            raise KeyboardInterrupt()
+
+        from unittest import mock
+        fw.stage_and_verify = fake_stage
+        camera.availability = lambda s=None: (True, "fake camera")
+        camera.record = mock.Mock()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                camera.measure_now("fw.bin", lambda m: None, CameraSettings.from_config({}))
+            camera.record.assert_not_called()
+        finally:
+            fw.stage_and_verify, camera.availability, camera.record = orig
+
     def test_staging_failed_before_begin_names_the_failure(self):
         import tempfile
         from pathlib import Path

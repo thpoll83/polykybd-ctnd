@@ -105,15 +105,22 @@ and relative links were adjusted to suit a standalone file.
     report the runner busy),
   - no run from this UI holds the UI's own lock,
   - no manual control of the UI (USB power, BOOTSEL, reset, handedness) is at
-    work; these take no lock, so the service counts them for this check
+    work; one that runs at once takes no lock, so the service counts them for
+    this check
     (`GET /status` reports the same as `manual_action`, and `self-update.sh`
     skips its tick while it is true). The same holds while a click on such a
     control waits in the queue
     ([`HIL_SUITE_NOTES.md`](HIL_SUITE_NOTES.md) → *The rig lock*). The script
     asks `/status` a second time directly before its restart. When a control
     is at work then, it does not restart, writes `var/restart-pending`, and
-    the next run restarts (also when the checkout is up to date by then). A
-    control that starts after that second request can still be cut off,
+    the next run restarts (also when the checkout is up to date by then). The
+    UI service removes `var/restart-pending` when it starts, so a restart by
+    its own code watch is not followed by a second one. A click is counted
+    from before its check of the rig lock, and the script holds the rig lock
+    when it asks: a click after that request finds the lock held and waits in
+    the queue. Such a click is lost at the restart (the service log names it).
+    When the script could not open the lock file, a control that starts after
+    the second request can still be cut off,
   - it gets the rig lock without waiting,
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.

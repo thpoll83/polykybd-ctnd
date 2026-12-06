@@ -181,17 +181,23 @@ class RunBoundedTest(unittest.TestCase):
 trap 'kill -TERM "$child" 2>/dev/null' TERM
 "$@" &
 child=$!
+# Only now can the trap pass a SIGTERM on: a test waits for this file.
+if [ -n "${FAKE_SUDO_READY:-}" ]; then echo "$child" > "$FAKE_SUDO_READY"; fi
 while kill -0 "$child" 2>/dev/null; do wait "$child"; done
 echo ended > "$FAKE_SUDO_DONE"
 """
-    # The root command: ignores SIGTERM, records it, runs 3 s in all.
+    # The root command: ignores SIGTERM, records it, runs 3 s in all. With two
+    # more arguments (a file and a number of seconds) it runs until that file
+    # exists instead, and at most that many seconds.
     STUBBORN = ("import signal, sys, time\n"
                 "signal.signal(signal.SIGTERM, lambda *a: open(sys.argv[1] + '.term', 'w').close())\n"
                 # The pid file after the handler: it says that the command is ready.
                 "open(sys.argv[1] + '.tmp', 'w').write(str(__import__('os').getpid()))\n"
                 "__import__('os').replace(sys.argv[1] + '.tmp', sys.argv[1] + '.pid')\n"
-                "end = time.time() + 3\n"
-                "while time.time() < end: time.sleep(0.05)\n"
+                "go = sys.argv[2] if len(sys.argv) > 3 else None\n"
+                "end = time.time() + (float(sys.argv[3]) if go else 3)\n"
+                "while time.time() < end and not (go and __import__('os').path.exists(go)):\n"
+                "    time.sleep(0.05)\n"
                 "open(sys.argv[1] + '.end', 'w').write(str(time.time()))\n")
 
     def test_a_sudo_command_that_ignores_sigterm_is_waited_for_and_never_killed(self):
@@ -344,24 +350,42 @@ echo ended > "$FAKE_SUDO_DONE"
                 return True
 
             def interrupts():
-                # The wrapper sets its trap before it starts the command, and
-                # the command writes its pid file after it set its handler.
-                if not wait_for(Path(str(base) + ".pid"), "the command's pid file"):
-                    return
-                os.kill(os.getpid(), signal.SIGINT)
-                # The first one was handled when the command got SIGTERM. Only
-                # then the second: two signals at once can be delivered as one.
-                if not wait_for(Path(str(base) + ".term"), "the SIGTERM at the command"):
-                    return
-                os.kill(os.getpid(), signal.SIGINT)
+                # The command writes its pid file after it set its handler,
+                # the wrapper its file after it knows the command's pid. The
+                # command runs until this thread has written the "go" file.
+                try:
+                    if not wait_for(Path(str(base) + ".pid"), "the command's pid file"):
+                        return
+                    if not wait_for(tmp / "sudo.ready", "the wrapper's ready file"):
+                        return
+                    os.kill(os.getpid(), signal.SIGINT)
+                    # The first one was handled when the command got SIGTERM. Only
+                    # then the second: two signals at once can be delivered as one.
+                    if not wait_for(Path(str(base) + ".term"), "the SIGTERM at the command"):
+                        return
+                    os.kill(os.getpid(), signal.SIGINT)
+                    # The command must still run when the second one is handled.
+                    end = time.time() + READY_S
+                    while len(logs) < 2:
+                        if time.time() >= end:
+                            problems.append("the second interrupt was not logged "
+                                            f"within {READY_S} s")
+                            return
+                        time.sleep(0.02)
+                finally:
+                    (tmp / "go").write_text("")
 
             before = signal.getsignal(signal.SIGINT)
             sender = threading.Thread(target=interrupts)
-            with mock.patch.dict(os.environ, {"FAKE_SUDO_DONE": str(tmp / "sudo.done")}):
+            with mock.patch.dict(os.environ, {"FAKE_SUDO_DONE": str(tmp / "sudo.done"),
+                                              "FAKE_SUDO_READY": str(tmp / "sudo.ready")}):
                 sender.start()
                 with self.assertRaises(KeyboardInterrupt):
+                    # The last argument is the command's own limit, for a sender
+                    # thread that failed: shorter than run_bounded's limit.
                     timeouts.run_bounded(
-                        [str(sudo), sys.executable, "-c", self.STUBBORN, str(base)],
+                        [str(sudo), sys.executable, "-c", self.STUBBORN, str(base),
+                         str(tmp / "go"), str(4 * READY_S)],
                         60, log=logs.append)
                 returned = time.time()
                 sender.join()

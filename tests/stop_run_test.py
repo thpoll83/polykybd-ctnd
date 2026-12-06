@@ -191,6 +191,115 @@ class StopRunTest(unittest.TestCase):
         self.assertEqual(done, [True])
         self.assertNotIn("stopped by the user", self.text)
 
+    def test_a_stop_is_not_delivered_inside_restore_code(self):
+        """The log lines of a held section do not raise. The stop comes at
+        the first log line after it."""
+        from station import stop_points
+        in_restore, go = threading.Event(), threading.Event()
+        done = []
+
+        def body():
+            app.emit_log("work")
+            try:
+                pass
+            finally:
+                with stop_points.held():
+                    in_restore.set()
+                    go.wait(5)
+                    app.emit_log("restore OS setting: ok")
+                    done.append("idle style restored")
+            app.emit_log("next test")
+            done.append("went on")
+
+        self.start(body)
+        self.assertTrue(in_restore.wait(5))
+        self.assertEqual(app.on_stop_run(), "stopping")
+        go.set()
+        self.wait_free()
+        self.assertEqual(done, ["idle style restored"])
+        self.assertIn("restore OS setting: ok", self.text)
+        self.assertIn("run_tests: stopped by the user", self.text)
+        self.assertFalse(stop_points.is_held())
+
+    def test_held_sections_nest_and_are_per_thread(self):
+        from station import stop_points
+        other = []
+        with stop_points.held():
+            with stop_points.held():
+                pass
+            self.assertTrue(stop_points.is_held())
+            t = threading.Thread(target=lambda: other.append(stop_points.is_held()))
+            t.start()
+            t.join()
+        self.assertFalse(stop_points.is_held())
+        self.assertEqual(other, [False])
+
+    def test_every_finally_block_of_the_runners_that_logs_is_held(self):
+        """A ``finally`` block in the test code that writes a log line has a
+        stop point in it. It must be one ``with stop_points.held():`` block,
+        or a stop there skips the rest of the restore."""
+        import ast
+        station = Path(app.__file__).resolve().parents[1]
+        # Helpers of the runner that log and are called from a finally block.
+        helpers = {"_apply_cue_release", "_apply_cue_report", "_stop_watch_if_recording"}
+
+        def name(call):
+            f = call.func
+            return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+
+        def is_held(stmt):
+            return (isinstance(stmt, ast.With) and len(stmt.items) == 1
+                    and ast.unparse(stmt.items[0].context_expr) == "stop_points.held()")
+
+        checked = 0
+        for file in ("hil_tests.py", "test_runner.py"):
+            tree = ast.parse((station / file).read_text())
+            held = {id(n) for w in ast.walk(tree) if is_held(w) for n in ast.walk(w)}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Try) or not node.finalbody or id(node) in held:
+                    continue
+                calls = {name(c) for b in node.finalbody for c in ast.walk(b)
+                         if isinstance(c, ast.Call)}
+                if not calls & ({"log"} | helpers):
+                    continue
+                checked += 1
+                with self.subTest(file=file, line=node.finalbody[0].lineno):
+                    self.assertEqual(len(node.finalbody), 1)
+                    self.assertTrue(is_held(node.finalbody[0]))
+        self.assertGreater(checked, 0)
+
+    def test_a_stop_at_the_console_line_of_the_reset_stops_the_console(self):
+        """Measure phase: the log line after the console start is a stop
+        point. The console reader must not stay running."""
+        console = mock.Mock()
+        runner = mock.Mock()
+        runner.wait_for_master_ready.return_value = True
+
+        def log(msg):
+            if "firmware console recorded" in msg:
+                raise app._RunStopped()
+
+        with mock.patch.dict(sys.modules, {
+                "station.flash": mock.Mock(),
+                "station.hid": mock.Mock(HIDConsole=mock.Mock(return_value=console)),
+                "station.test_runner": mock.Mock(TestRunner=mock.Mock(return_value=runner)),
+                "station.console_log": mock.Mock()}), \
+             mock.patch.object(app.time, "sleep"):
+            with self.assertRaises(app._RunStopped):
+                app._staggered_reset(log)
+        console.start.assert_called_once()
+        console.stop.assert_called_once()
+        runner.settle_master.assert_not_called()
+        runner.raw.close.assert_called_once()
+
+    def test_the_stop_message_does_not_promise_an_end_at_the_time_limit(self):
+        self.start(lambda: time.sleep(0.2))
+        self.assertEqual(app.on_stop_run(), "stopping")
+        self.wait_free()
+        self.assertIn(f"gets SIGTERM after {app.T.PICOTOOL_LOAD_TIMEOUT_S} s", self.text)
+        self.assertIn("sudo kill <pid>", self.text)
+        self.assertNotIn("ends by itself or at its time limit", self.text)
+
     def test_after_the_stop_the_queued_controls_run(self):
         steps, cleanup = [], []
         body, started, go = self.stepping_action(steps, cleanup)

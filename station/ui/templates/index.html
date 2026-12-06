@@ -75,6 +75,7 @@
         <button class="btn btn-gray" id="btn-hand-left"  onclick="setHandedness(true)"  title="Tell the USB/master half it is the LEFT half (slave = right); keyboard reboots">Handedness: USB = Left</button>
         <button class="btn btn-gray" id="btn-hand-right" onclick="setHandedness(false)" title="Tell the USB/master half it is the RIGHT half (slave = left); keyboard reboots">Handedness: USB = Right</button>
       </div>
+      <p class="placeholder" id="control-queue" hidden></p>
     </section>
 
     <!-- ── Camera: live view, last phase result, measure now ── -->
@@ -203,6 +204,6 @@
   <div id="wake-overlay" hidden><span class="hint">Touch to wake</span></div>
 
   <script src="/static/socket.io.min.js"></script>
-  <script src="/static/app.js?v=33"></script>
+  <script src="/static/app.js?v=34"></script>
 </body>
 </html>

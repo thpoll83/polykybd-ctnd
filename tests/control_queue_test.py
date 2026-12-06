@@ -221,6 +221,141 @@ class ControlQueueTest(unittest.TestCase):
         self.assertEqual(self.ran, ["first"])
         self.assertEqual(app._queued_controls(), ["second"])
 
+    def test_a_queued_control_holds_the_rig_while_it_runs(self):
+        """A run of this UI that is requested during a queued control is
+        refused, and the rig lock file is held for a CI job to wait on."""
+        self.foreign = "123 test_runner"
+        seen = {}
+
+        def body():
+            seen["ui_lock"] = app._RIG_LOCK.locked()
+            seen["releases"] = self.release.call_count
+            seen["run"] = app._run_exclusive("run_tests", "testing", lambda: None)
+            self.ran.append("usb")
+
+        app._submit_control("usb_power:left", "USB power left off", body)
+        self.foreign = None
+        app._drain_control_queue()
+        self.settle()
+        self.assertEqual(self.ran, ["usb"])
+        self.assertTrue(seen["ui_lock"])
+        self.assertFalse(seen["run"])
+        self.assertIn("rig busy — run_tests ignored", self.text)
+        # The lock file of the reservation is released after the control.
+        self.release.assert_called_with(7)
+        self.assertGreater(self.release.call_count, seen["releases"])
+        self.assertFalse(app._RIG_LOCK.locked())
+
+    def test_the_rig_is_reserved_before_the_entry_leaves_the_queue(self):
+        """A run takes the rig between the check that starts the worker and
+        the worker's reservation. The entry stays in the queue."""
+        self.foreign = "123 test_runner"
+        app._submit_control("usb_power:left", "USB power left off", self.control("usb"))
+        self.foreign = None
+        real = app._reserve_rig
+
+        def taken_meanwhile():
+            app._RIG_LOCK.acquire()                # a run of this UI started
+            try:
+                return real()
+            finally:
+                app._RIG_LOCK.release()
+
+        with mock.patch.object(app, "_reserve_rig", taken_meanwhile):
+            app._drain_control_queue()
+            self.settle()
+        self.assertEqual(self.ran, [])
+        self.assertEqual(app._queued_controls(), ["USB power left off"])
+        app._drain_control_queue()
+        self.settle()
+        self.assertEqual(self.ran, ["usb"])
+
+    def test_a_queued_control_that_raises_releases_the_rig(self):
+        self.foreign = "123 test_runner"
+        app._submit_control("bootsel:left", "BOOTSEL left asserted",
+                            mock.Mock(side_effect=RuntimeError("boom")))
+        self.foreign = None
+        held = []
+        with mock.patch.object(app, "_release_rig",
+                               side_effect=lambda r: (held.append(r), app._RIG_LOCK.release())):
+            app._drain_control_queue()
+            self.settle()
+        self.assertEqual(held[0], (7,))            # the reservation of the failed control
+        self.assertFalse(app._RIG_LOCK.locked())
+
+    def test_a_queued_control_with_an_unreadable_lock_file_holds_the_ui_lock(self):
+        with app._RIG_LOCK:                        # a run of this UI
+            app._submit_control("usb_power:left", "x",
+                                lambda: self.ran.append(app._RIG_LOCK.locked()))
+        self.release.reset_mock()
+        with mock.patch.object(app.rig_lock, "try_acquire", side_effect=OSError("denied")):
+            app._drain_control_queue()
+            self.settle()
+        self.assertEqual(self.ran, [True])
+        self.release.assert_not_called()
+        self.assertFalse(app._RIG_LOCK.locked())
+
+    def test_a_click_is_counted_before_its_check_of_the_rig(self):
+        """The updater takes the rig lock first and asks /status second. A
+        click that found the rig free before that must be visible then."""
+        seen = []
+        real = app._rig_used_by_a_run
+
+        def check():
+            seen.append(app._manual_action_running())
+            return real()
+
+        with mock.patch.object(app, "_rig_used_by_a_run", check):
+            app._submit_control("usb_power:left", "x", self.control("usb"))
+        self.settle()
+        self.assertEqual(seen, ["a manual control action is running"])
+        self.assertEqual(app._manual_actions["count"], 0)
+        # Queued: visible without a gap, through the queue.
+        self.foreign = "123 test_runner"
+        app._submit_control("bootsel:left", "y", self.control("boot"))
+        self.assertEqual(app._manual_actions["count"], 0)
+        self.assertEqual(app._manual_action_running(), "a manual control waits in the queue")
+
+    def test_the_page_gets_the_keys_of_the_queued_controls(self):
+        self.foreign = "123 test_runner"
+        app._submit_control("usb_power:left", "USB power left off", self.control("usb"))
+        app.socketio.emit.assert_called_with(
+            "control_queue", {"queued": ["USB power left off"], "keys": ["usb_power:left"]})
+        self.assertEqual(app.app.test_client().get("/status").get_json()["queued_keys"],
+                         ["usb_power:left"])
+
+    def test_the_page_shows_the_queue_and_inverts_a_queued_toggle(self):
+        root = Path(app.__file__).parent
+        self.assertIn('id="control-queue"', (root / "templates" / "index.html").read_text())
+        js = (root / "static" / "app.js").read_text()
+        self.assertIn("socket.on('control_queue', ({ queued, keys }) => "
+                      "showControlQueue(queued, keys));", js)
+        self.assertIn("(queuedKeys.has(key) && key in pendingToggle) ? !pendingToggle[key] "
+                      ": !shown", js)
+        for key in ("`usb_power:${side}`", "`bootsel:${side}`", "`reset_board:${side}`"):
+            self.assertIn(f"nextToggle({key},", js)
+
+    def test_the_start_removes_the_pending_restart_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "restart-pending"
+            with mock.patch.object(app, "RESTART_PENDING", f):
+                app._clear_restart_pending()           # no file: nothing
+                f.write_text("")
+                app._clear_restart_pending()
+                self.assertFalse(f.exists())
+            with mock.patch.object(app, "RESTART_PENDING", Path(d)), \
+                 self.assertLogs(app._log, "WARNING") as cm:
+                app._clear_restart_pending()           # cannot be removed: a warning
+            self.assertIn("restarts the service once more", cm.output[0])
+        src = Path(app.__file__).read_text()
+        entry = src[src.index('if __name__ == "__main__":'):]
+        self.assertLess(entry.index("_clear_restart_pending()"), entry.index("socketio.run("))
+        # The same file as in the updater.
+        script = (Path(app.__file__).resolve().parents[2] / "scripts" / "self-update.sh").read_text()
+        self.assertIn('RESTART_PENDING="$REPO_DIR/var/restart-pending"', script)
+        self.assertEqual(app.RESTART_PENDING, app.REPO_ROOT / "var" / "restart-pending")
+
     def test_an_unreadable_lock_file_runs_the_control_as_before(self):
         with mock.patch.object(app.rig_lock, "try_acquire", side_effect=OSError("denied")):
             self.assertEqual(app._submit_control("usb_power:left", "x", self.control("usb")),

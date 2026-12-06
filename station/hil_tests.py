@@ -77,6 +77,7 @@ from . import key_attention
 from . import host_tutorial
 from . import first_run_tutorial
 from . import usb_midi
+from . import stop_points
 
 # --- Raw HID protocol constants (mirror keyboards/polykybd/lib/hid/hid_com.c
 # and PolyKybdHost's polyhost/device/command_ids.py) ---
@@ -1069,23 +1070,24 @@ def test_overlays_back_after_suspend(raw: RawHID, log: Callable[[str], None]) ->
         log(f"  overlays turned off while suspended stayed off ({OVERLAYS_BACK_SETTLE_S:.0f}s)")
         passed = _master_alive(raw, log)
     finally:
-        # Each cleanup command is sent on its own: send() can raise (a read that
-        # fails after the write), and the wake must still be tried after that.
-        ok = True
-        for label, request, cmd in (
-                ("overlays off", bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_OFF, DISPLAY_OVERLAYS_BIT]),
-                 CMD_OVERLAY_FLAGS_OFF),
-                ("panels awake", bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]), CMD_IDLE_STATE)):
-            try:
-                resp = raw.send(request)
-            except Exception as exc:  # noqa: BLE001 - cleanup must go on to the next command
-                log(f"  cleanup {label} (cmd {cmd}) raised {exc!r}")
-                ok = False
-                continue
-            if not _resp_ok(resp, cmd, lambda *_a: None, expect_status=ACK):
-                log(f"  cleanup {label} (cmd {cmd}) -> {resp!r}")
-                ok = False
-        log("  cleanup (overlays off, panels awake): " + ("ok" if ok else "FAILED"))
+        with stop_points.held():
+            # Each cleanup command is sent on its own: send() can raise (a read that
+            # fails after the write), and the wake must still be tried after that.
+            ok = True
+            for label, request, cmd in (
+                    ("overlays off", bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_OFF, DISPLAY_OVERLAYS_BIT]),
+                     CMD_OVERLAY_FLAGS_OFF),
+                    ("panels awake", bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]), CMD_IDLE_STATE)):
+                try:
+                    resp = raw.send(request)
+                except Exception as exc:  # noqa: BLE001 - cleanup must go on to the next command
+                    log(f"  cleanup {label} (cmd {cmd}) raised {exc!r}")
+                    ok = False
+                    continue
+                if not _resp_ok(resp, cmd, lambda *_a: None, expect_status=ACK):
+                    log(f"  cleanup {label} (cmd {cmd}) -> {resp!r}")
+                    ok = False
+            log("  cleanup (overlays off, panels awake): " + ("ok" if ok else "FAILED"))
     return passed and ok
 
 
@@ -1519,30 +1521,31 @@ def test_macro_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
         log("  out-of-range macro id refused")
         passed = True
     finally:
-        # The restore is part of the test, not cleanup after it. This rig writes to a
-        # real keyboard's persistent macro storage, so a restore that times out or is
-        # NACKed leaves someone's macros overwritten -- and a pass logged over that is
-        # the worst of both, because nothing afterwards would look wrong. Report it.
-        if original is not None and not _macro_write(raw, log, 0, original, chunk):
-            log("  FAIL: could not restore the macro body -- the keyboard still holds "
-                "the test pattern in its first bytes")
-            restored = False
-        if original_look is not None:
-            text, style, icon = original_look
-            resp = raw.send(_look_request(0, text, style, icon))
-            if not _resp_ok(resp, CMD_MACRO_LOOK, log, expect_status=ACK):
-                log(f"  FAIL: could not restore macro 0's look {original_look!r}")
+        with stop_points.held():
+            # The restore is part of the test, not cleanup after it. This rig writes to a
+            # real keyboard's persistent macro storage, so a restore that times out or is
+            # NACKed leaves someone's macros overwritten -- and a pass logged over that is
+            # the worst of both, because nothing afterwards would look wrong. Report it.
+            if original is not None and not _macro_write(raw, log, 0, original, chunk):
+                log("  FAIL: could not restore the macro body -- the keyboard still holds "
+                    "the test pattern in its first bytes")
                 restored = False
-        # ⚠️ LAST, and the order is load-bearing: the firmware invalidates the buffer's
-        # FINAL byte on any window that does not carry it, so the prefix restore above
-        # re-marks it. Clearing the byte first and restoring the prefix after leaves the
-        # board with macros that silently refuse to play -- which is exactly what the
-        # first version of this did, caught by the offline fake mirroring the firmware.
-        if capacity > 0 and not _macro_write(raw, log, capacity - 1, b"\x00", chunk):
-            log("  FAIL: could not clear the macro buffer's incomplete marker")
-            restored = False
-        if restored:
-            log("  restored the original macro body prefix and keycap look")
+            if original_look is not None:
+                text, style, icon = original_look
+                resp = raw.send(_look_request(0, text, style, icon))
+                if not _resp_ok(resp, CMD_MACRO_LOOK, log, expect_status=ACK):
+                    log(f"  FAIL: could not restore macro 0's look {original_look!r}")
+                    restored = False
+            # ⚠️ LAST, and the order is load-bearing: the firmware invalidates the buffer's
+            # FINAL byte on any window that does not carry it, so the prefix restore above
+            # re-marks it. Clearing the byte first and restoring the prefix after leaves the
+            # board with macros that silently refuse to play -- which is exactly what the
+            # first version of this did, caught by the offline fake mirroring the firmware.
+            if capacity > 0 and not _macro_write(raw, log, capacity - 1, b"\x00", chunk):
+                log("  FAIL: could not clear the macro buffer's incomplete marker")
+                restored = False
+            if restored:
+                log("  restored the original macro body prefix and keycap look")
     return passed and restored
 
 
@@ -1681,12 +1684,13 @@ def test_rgb_backlight_camera(raw: RawHID, log: Callable[[str], None]) -> bool:
             for line in lines:
                 log(f"  {line}")
         finally:
-            for vid, value in ((V.COLOR, start[V.COLOR]), (V.BRIGHTNESS, start[V.BRIGHTNESS][:1]),
-                               (V.EFFECT, start[V.EFFECT][:1])):
-                try:
-                    raw.send(V.rgb_set_request(vid, *value))
-                except Exception as exc:  # noqa: BLE001 — logged, the check goes on
-                    log(f"  restoring value {vid} raised {exc!r}")
+            with stop_points.held():
+                for vid, value in ((V.COLOR, start[V.COLOR]), (V.BRIGHTNESS, start[V.BRIGHTNESS][:1]),
+                                   (V.EFFECT, start[V.EFFECT][:1])):
+                    try:
+                        raw.send(V.rgb_set_request(vid, *value))
+                    except Exception as exc:  # noqa: BLE001 — logged, the check goes on
+                        log(f"  restoring value {vid} raised {exc!r}")
     if ok is False:
         # A measured failure is a FAIL even if a restore reply timed out (the
         # runner turns a False with a timeout into WARN; an exception is a FAIL).
@@ -1739,25 +1743,26 @@ def test_via_device_indication(raw: RawHID, log: Callable[[str], None]) -> bool:
                 ok = False
                 break
     finally:
-        # A read that raises must not skip the restore: write the saved effect then.
-        try:
-            needs_restore = _rgb_get(raw, V.EFFECT) != effect0
-        except Exception as e:  # noqa: BLE001 — logged, the restore still runs
-            log(f"  reading the effect before the restore raised {e!r}")
-            needs_restore = True
-        if needs_restore:
+        with stop_points.held():
+            # A read that raises must not skip the restore: write the saved effect then.
             try:
-                resp = raw.send(V.rgb_set_request(V.EFFECT, effect0[0]))
-                back = _rgb_get(raw, V.EFFECT)
-                if V.parse_rgb(resp, V.EFFECT) is None or back != effect0:
-                    log(f"  FAIL: restoring effect {effect0[0]} -> "
-                        f"{resp[:4].hex() if resp else None}, read back {back}")
+                needs_restore = _rgb_get(raw, V.EFFECT) != effect0
+            except Exception as e:  # noqa: BLE001 — logged, the restore still runs
+                log(f"  reading the effect before the restore raised {e!r}")
+                needs_restore = True
+            if needs_restore:
+                try:
+                    resp = raw.send(V.rgb_set_request(V.EFFECT, effect0[0]))
+                    back = _rgb_get(raw, V.EFFECT)
+                    if V.parse_rgb(resp, V.EFFECT) is None or back != effect0:
+                        log(f"  FAIL: restoring effect {effect0[0]} -> "
+                            f"{resp[:4].hex() if resp else None}, read back {back}")
+                        ok = False
+                    else:
+                        log(f"  restored effect {effect0[0]}")
+                except Exception as e:  # noqa: BLE001 — logged, the test already fails
+                    log(f"  FAIL: restoring the effect raised {e!r}")
                     ok = False
-                else:
-                    log(f"  restored effect {effect0[0]}")
-            except Exception as e:  # noqa: BLE001 — logged, the test already fails
-                log(f"  FAIL: restoring the effect raised {e!r}")
-                ok = False
     return ok
 
 
@@ -1849,11 +1854,12 @@ def test_tap_terms_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
                 ok = False
                 break
     finally:
-        restored = tap_terms.parse_reply(raw.send(tap_terms.set_request(tap0, flow0)))
-        log(f"  restore {tap0}/{flow0} -> {restored}")
-        if restored is None or restored[0] != ACK:
-            log("  FAIL: could not restore the original terms")
-            ok = False
+        with stop_points.held():
+            restored = tap_terms.parse_reply(raw.send(tap_terms.set_request(tap0, flow0)))
+            log(f"  restore {tap0}/{flow0} -> {restored}")
+            if restored is None or restored[0] != ACK:
+                log("  FAIL: could not restore the original terms")
+                ok = False
     if ok:
         log("  tap terms round-tripped; out-of-range values NACKed and changed nothing")
     return ok
@@ -1922,12 +1928,13 @@ def test_agent_keys_commands(raw: RawHID, log: Callable[[str], None]) -> bool:
                 ok = False
                 break
     finally:
-        empty = ak.set_keys_request([0] * ak.NUM_KEYS, 0)
-        restored = ak.status(raw.send(empty), ak.CMD_AI)
-        log(f"  restore all keys empty -> {chr(restored) if restored else restored!r}")
-        if restored != ACK:
-            log("  FAIL: could not restore the empty keys")
-            ok = False
+        with stop_points.held():
+            empty = ak.set_keys_request([0] * ak.NUM_KEYS, 0)
+            restored = ak.status(raw.send(empty), ak.CMD_AI)
+            log(f"  restore all keys empty -> {chr(restored) if restored else restored!r}")
+            if restored != ACK:
+                log("  FAIL: could not restore the empty keys")
+                ok = False
     if ok and not _master_alive(raw, log):
         log("  FAIL: master stopped answering GET_ID after the agent-key commands")
         ok = False
@@ -1976,9 +1983,10 @@ def test_agent_card_upload(raw: RawHID, log: Callable[[str], None]) -> bool:
                 log("  FAIL: expected NACK")
                 ok = False
     finally:
-        if not _agent_card_segments(raw, log, fill=0):
-            log("  FAIL: could not write the slot back to zeros")
-            ok = False
+        with stop_points.held():
+            if not _agent_card_segments(raw, log, fill=0):
+                log("  FAIL: could not write the slot back to zeros")
+                ok = False
     if ok and not _master_alive(raw, log):
         log("  FAIL: master stopped answering GET_ID after the card upload")
         ok = False
@@ -2011,9 +2019,10 @@ def test_agent_card_reaches_the_slave(raw: RawHID, log: Callable[[str], None]) -
     try:
         ok = _agent_card_segments(raw, log, fill=0x33)
     finally:
-        if not _agent_card_segments(raw, log, fill=0):
-            log("  FAIL: could not write the slot back to zeros")
-            ok = False
+        with stop_points.held():
+            if not _agent_card_segments(raw, log, fill=0):
+                log("  FAIL: could not write the slot back to zeros")
+                ok = False
     line = TAP.wait_for(AGENT_CARD_RELAY_FAIL, mark, timeout=PRC_SETTLE_S)
     if line is not None:
         log(f"  FAIL: {line.strip()}")
@@ -2086,11 +2095,12 @@ def _run_attention_cases(raw, log, cases, what_ran):
                 ok = False
                 break
     finally:
-        cancelled = ka.status(raw.send(ka.cancel_request()))
-        log(f"  final CANCEL -> {chr(cancelled) if cancelled else cancelled!r}")
-        if cancelled != ACK:
-            log("  FAIL: could not cancel the request")
-            ok = False
+        with stop_points.held():
+            cancelled = ka.status(raw.send(ka.cancel_request()))
+            log(f"  final CANCEL -> {chr(cancelled) if cancelled else cancelled!r}")
+            if cancelled != ACK:
+                log("  FAIL: could not cancel the request")
+                ok = False
     if ok and not _master_alive(raw, log):
         log(f"  FAIL: master stopped answering GET_ID after the {what_ran} commands")
         ok = False
@@ -2274,11 +2284,12 @@ def test_host_tutorial(raw: RawHID, log: Callable[[str], None]) -> bool:
                 log("  FAIL: END left state behind")
                 ok = False
     finally:
-        ended = host_tutorial.status(raw.send(host_tutorial.end_request()))
-        log(f"  final END -> {chr(ended) if ended else ended!r}")
-        if ended != ACK:
-            log("  FAIL: could not end the session")
-            ok = False
+        with stop_points.held():
+            ended = host_tutorial.status(raw.send(host_tutorial.end_request()))
+            log(f"  final END -> {chr(ended) if ended else ended!r}")
+            if ended != ACK:
+                log("  FAIL: could not end the session")
+                ok = False
     if ok and not _master_alive(raw, log):
         log("  FAIL: master stopped answering GET_ID after the host-tutorial commands")
         ok = False
@@ -2391,12 +2402,13 @@ def test_auto_shift_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
                 ok = False
                 break
     finally:
-        restored = tap_terms.parse_auto_shift(raw.send(R(
-            tap_terms.AS_ON if on0 else tap_terms.AS_OFF, ms0, tapping_ms=tap0)))
-        log(f"  restore {'on' if on0 else 'off'} {ms0} ms, tapping {tap0} -> {restored}")
-        if restored is None or restored[0] != ACK or not read_back(on0, ms0, tap0):
-            log("  FAIL: could not restore the original state")
-            ok = False
+        with stop_points.held():
+            restored = tap_terms.parse_auto_shift(raw.send(R(
+                tap_terms.AS_ON if on0 else tap_terms.AS_OFF, ms0, tapping_ms=tap0)))
+            log(f"  restore {'on' if on0 else 'off'} {ms0} ms, tapping {tap0} -> {restored}")
+            if restored is None or restored[0] != ACK or not read_back(on0, ms0, tap0):
+                log("  FAIL: could not restore the original state")
+                ok = False
     if ok:
         log("  auto shift round-tripped; out-of-range values NACKed and changed nothing")
     return ok
@@ -2486,14 +2498,15 @@ def test_combos_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
                 log("  FAIL: the commit was not ACKed or did not reach the other half")
                 ok = False
     finally:
-        r1 = combos.parse_record(raw.send(combos.set_request(C, ci, combo0)))
-        r2 = combos.parse_record(raw.send(combos.set_request(T, ti, td0)))
-        rc = combos.parse_commit(raw.send(combos.commit_request()))
-        log(f"  restore -> {r1}, {r2}, commit {rc}")
-        if (r1 is None or r1[0] != ACK or r2 is None or r2[0] != ACK or rc is None or rc[0] != ACK
-                or not rc[1] or read(C, ci) != combo0 or read(T, ti) != td0):
-            log("  FAIL: could not restore the original records on both halves")
-            ok = False
+        with stop_points.held():
+            r1 = combos.parse_record(raw.send(combos.set_request(C, ci, combo0)))
+            r2 = combos.parse_record(raw.send(combos.set_request(T, ti, td0)))
+            rc = combos.parse_commit(raw.send(combos.commit_request()))
+            log(f"  restore -> {r1}, {r2}, commit {rc}")
+            if (r1 is None or r1[0] != ACK or r2 is None or r2[0] != ACK or rc is None or rc[0] != ACK
+                    or not rc[1] or read(C, ci) != combo0 or read(T, ti) != td0):
+                log("  FAIL: could not restore the original records on both halves")
+                ok = False
     if ok:
         log("  combos and tap dances round-tripped; bad records NACKed and changed nothing")
     return ok
@@ -2694,10 +2707,11 @@ def test_language_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
             return False
         return True
     finally:
-        restore_req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original.encode("ascii")
-        restore = _send_with_retry(raw, restore_req, CMD_CHANGE_LANG, log, expect_status=ACK)
-        restored = _resp_ok(restore, CMD_CHANGE_LANG, log, expect_status=ACK)
-        log(f"  restored language to {original!r}: {'ok' if restored else 'FAILED — left changed!'}")
+        with stop_points.held():
+            restore_req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original.encode("ascii")
+            restore = _send_with_retry(raw, restore_req, CMD_CHANGE_LANG, log, expect_status=ACK)
+            restored = _resp_ok(restore, CMD_CHANGE_LANG, log, expect_status=ACK)
+            log(f"  restored language to {original!r}: {'ok' if restored else 'FAILED — left changed!'}")
 
 
 # --- every layout drawn once (extended) ---------------------------------------
@@ -2861,10 +2875,11 @@ def test_language_sweep(raw: RawHID, log: Callable[[str], None]) -> bool:
     try:
         results = _sweep_languages(raw, log, codes)
     finally:
-        restore_req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original.encode("ascii")
-        restore = _send_with_retry(raw, restore_req, CMD_CHANGE_LANG, log, expect_status=ACK)
-        restored = _resp_ok(restore, CMD_CHANGE_LANG, log, expect_status=ACK)
-        log(f"  restored language to {original!r}: {'ok' if restored else 'FAILED, left changed'}")
+        with stop_points.held():
+            restore_req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original.encode("ascii")
+            restore = _send_with_retry(raw, restore_req, CMD_CHANGE_LANG, log, expect_status=ACK)
+            restored = _resp_ok(restore, CMD_CHANGE_LANG, log, expect_status=ACK)
+            log(f"  restored language to {original!r}: {'ok' if restored else 'FAILED, left changed'}")
 
     ok, msg = classify_language_sweep(results, len(codes))
     log(("  " if ok else "  FAIL: ") + msg)
@@ -3344,11 +3359,12 @@ def test_icon_fill_replies(raw: RawHID, log: Callable[[str], None]) -> bool:
                 return False
         passed = _master_alive(raw, log)
     finally:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON,
-                                  ICON_FILL_CLEANUP_BITS]))
-        cleaned = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
-        log("  reset pool, mapping and usage bits: "
-            + ("ok" if cleaned else "FAILED — rig left with the filled slot until next boot"))
+        with stop_points.held():
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON,
+                                      ICON_FILL_CLEANUP_BITS]))
+            cleaned = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
+            log("  reset pool, mapping and usage bits: "
+                + ("ok" if cleaned else "FAILED — rig left with the filled slot until next boot"))
     return passed and cleaned
 
 
@@ -3585,10 +3601,11 @@ def test_overlay_mapping_widths(raw: RawHID, log: Callable[[str], None]) -> bool
         log("  master still answering GET_ID after every width")
         return True
     finally:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, OVERLAY_MAPPING_RESET_BITS]))
-        ok = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
-        log(f"  reset mapping + usage bits to identity: "
-            f"{'ok' if ok else 'FAILED — rig left with test mappings until next boot'}")
+        with stop_points.held():
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, OVERLAY_MAPPING_RESET_BITS]))
+            ok = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
+            log(f"  reset mapping + usage bits to identity: "
+                f"{'ok' if ok else 'FAILED — rig left with test mappings until next boot'}")
 
 
 # --- Mapping flags on cmd 33 (protocol v21) ----------------------------------------
@@ -3647,13 +3664,14 @@ def test_mapping_flags_ride_cmd_33(raw: RawHID, log: Callable[[str], None]) -> b
         log(f"  width 7 under the reset flag refused: {line.strip()}")
         passed = _master_alive(raw, log)
     finally:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, OVERLAY_MAPPING_RESET_BITS]))
-        off = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_OFF,
-                              DISPLAY_OVERLAYS_BIT | MIRROR_OVERLAYS_BIT]))
-        ok = (_resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
-              and _resp_ok(off, CMD_OVERLAY_FLAGS_OFF, lambda *_a: None, expect_status=ACK))
-        log("  reset mapping + usage, cleared DISPLAY/MIRROR: "
-            + ("ok" if ok else "FAILED — rig left with test mappings until next boot"))
+        with stop_points.held():
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, OVERLAY_MAPPING_RESET_BITS]))
+            off = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_OFF,
+                                  DISPLAY_OVERLAYS_BIT | MIRROR_OVERLAYS_BIT]))
+            ok = (_resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
+                  and _resp_ok(off, CMD_OVERLAY_FLAGS_OFF, lambda *_a: None, expect_status=ACK))
+            log("  reset mapping + usage, cleared DISPLAY/MIRROR: "
+                + ("ok" if ok else "FAILED — rig left with test mappings until next boot"))
     return passed and ok
 
 
@@ -3724,10 +3742,11 @@ def test_mapping_no_legend_pairs(raw: RawHID, log: Callable[[str], None]) -> boo
         log(f"  to = 1200 refused: {line.strip()}")
         passed = _master_alive(raw, log)
     finally:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, OVERLAY_MAPPING_RESET_BITS]))
-        ok = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
-        log("  reset mapping + usage bits to identity: "
-            + ("ok" if ok else "FAILED — rig left with test mappings until next boot"))
+        with stop_points.held():
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, OVERLAY_MAPPING_RESET_BITS]))
+            ok = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
+            log("  reset mapping + usage bits to identity: "
+                + ("ok" if ok else "FAILED — rig left with test mappings until next boot"))
     return passed and ok
 
 # GET_ID stress pass/fail tuning. ``send_repeated`` already retries transient
@@ -3962,13 +3981,14 @@ def test_idle_eden_screensaver(raw: RawHID, log: Callable[[str], None]) -> bool:
             return False
         return True
     finally:
-        stop = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]))
-        log("  stop-idle: " + ("ok" if _resp_ok(stop, CMD_IDLE_STATE, lambda *_a: None,
-                                                expect_status=ACK) else f"unexpected {stop!r}"))
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STYLE, original]))
-        log(f"  restored idle style {original}: "
-            + ("ok" if _resp_ok(restore, CMD_IDLE_STYLE, lambda *_a: None,
-                                expect_status=ACK) else f"unexpected {restore!r}"))
+        with stop_points.held():
+            stop = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]))
+            log("  stop-idle: " + ("ok" if _resp_ok(stop, CMD_IDLE_STATE, lambda *_a: None,
+                                                    expect_status=ACK) else f"unexpected {stop!r}"))
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STYLE, original]))
+            log(f"  restored idle style {original}: "
+                + ("ok" if _resp_ok(restore, CMD_IDLE_STYLE, lambda *_a: None,
+                                    expect_status=ACK) else f"unexpected {restore!r}"))
 
 
 def _link_soak_report() -> bytes:
@@ -4057,11 +4077,12 @@ def measure_split_link(raw: RawHID, log: Callable[[str], None]) -> str:
         log(f"  {errors} link fault(s), tolerance {tolerance} — link healthy")
         return LINK_OK
     finally:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON,
-                                  OVERLAY_MAPPING_RESET_BITS]))
-        ok = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
-        log("  reset mapping + usage bits to identity: "
-            + ("ok" if ok else "FAILED — rig left with the soak mappings until next boot"))
+        with stop_points.held():
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON,
+                                      OVERLAY_MAPPING_RESET_BITS]))
+            ok = _resp_ok(restore, CMD_OVERLAY_FLAGS_ON, lambda *_a: None, expect_status=ACK)
+            log("  reset mapping + usage bits to identity: "
+                + ("ok" if ok else "FAILED — rig left with the soak mappings until next boot"))
 
 
 def test_split_link_health(raw: RawHID, log: Callable[[str], None]) -> bool:

@@ -320,6 +320,13 @@ restart_is_pending() {
     log "an earlier run did not restart $SERVICE (a manual control was at work) — restarting now"
     defer_if_busy
     defer_if_checkout_broken
+    # The file was read before the rig lock was taken. A CI sync can have
+    # checked out another commit and failed its pip install since then.
+    if requirements_differ; then
+        log "requirements.txt is not the one that was last installed — installing"
+        install_or_exit
+        PENDING_INSTALLED=true
+    fi
     return 0
 }
 

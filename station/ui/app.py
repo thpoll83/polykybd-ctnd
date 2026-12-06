@@ -38,7 +38,7 @@ _LOADED_HEAD = _head_at_load()
 from flask import Flask, Response, render_template, jsonify, request  # noqa: E402
 from flask_socketio import SocketIO  # noqa: E402
 
-from station import ci_sync, rig_lock  # noqa: E402
+from station import ci_sync, rig_lock, stop_points  # noqa: E402
 from station import timeouts as T  # noqa: E402
 from station.config import (  # noqa: E402
     FIRMWARE_DIR, UI_HOST, UI_PORT, UI_CORS_ORIGINS, GITHUB_REPO, GITHUB_TOKEN,
@@ -72,6 +72,10 @@ CHECKOUT_BROKEN = REPO_ROOT / "var" / "checkout-broken"
 # by station/ci_sync.py and scripts/self-update.sh.
 REQ_INSTALLED = REPO_ROOT / "var" / "requirements-installed"
 
+# Written by scripts/self-update.sh when it updated the code and left the
+# restart to its next run (a manual control was at work).
+RESTART_PENDING = REPO_ROOT / "var" / "restart-pending"
+
 _status         = {"value": "idle"}
 _ci_state       = {"running": False, "url": None}
 _runner_state   = {"status": "unknown"}            # unknown|online|busy|offline|missing|noauth
@@ -96,8 +100,10 @@ def emit_log(msg: str) -> None:
 #
 # So an action stops at a log line, not in the middle of a call. A command
 # that runs at that moment is waited for: a firmware load through sudo ends by
-# itself or at its time limit (station/timeouts.py), and run_bounded() keeps
-# an exception of the log until the command has ended.
+# itself, or gets SIGTERM at its time limit and is then waited for without a
+# limit (station/timeouts.py), and run_bounded() keeps an exception of the log
+# until the command has ended. Restore code of the tests is not cut either:
+# station/stop_points.py.
 
 class _RunStopped(BaseException):
     """The user stopped the run. Not an Exception: the ``except Exception``
@@ -121,6 +127,10 @@ def _stop_point() -> None:
     if not _run_ctl["stop"] or _run_ctl["delivered"]:
         return
     if _run_ctl["thread"] != threading.get_ident():
+        return
+    # Restore code of a test (station/stop_points.py): the request stays set
+    # and is delivered at the first log line after that code.
+    if stop_points.is_held():
         return
     with _run_ctl_lock:
         if not _run_ctl["stop"] or _run_ctl["delivered"]:
@@ -765,12 +775,13 @@ def status():
     updater can defer a pull+restart while the rig is mid flash/test (any value
     other than 'idle'/'error' means busy). ``manual_action`` is true while a
     manual control (USB power, BOOTSEL, reset, handedness) works on the
-    hardware: these set no status and take no lock, and the updater defers
-    for them too. It is also true while a click on such a control waits in
+    hardware: these set no status, and one that runs at once takes no lock.
+    The updater defers for them too. It is also true while a click on such a control waits in
     the queue (``queued_controls``, in the order they will run)."""
     return jsonify({"status": _status["value"],
                     "manual_action": bool(_manual_action_running()),
-                    "queued_controls": _queued_controls()})
+                    "queued_controls": _queued_controls(),
+                    "queued_keys": _queued_keys()})
 
 
 CI_FINISHED_SHOWN = 5   # finished runs kept in the Runner tab to look back at
@@ -1431,8 +1442,9 @@ def _rig_in_use() -> str:
     return _manual_action_running() or _checkout_incomplete()
 
 
-# The manual controls (USB power, BOOTSEL, reset, handedness) take no lock and
-# set no status. This count is only for the restart: the service does not
+# The manual controls (USB power, BOOTSEL, reset, handedness) set no status,
+# and one that runs at once takes no lock (a queued one does: _reserve_rig()).
+# This count is only for the restart: the service does not
 # restart itself while one of them works on the hardware.
 _manual_actions = {"count": 0}
 _manual_actions_lock = threading.Lock()
@@ -1513,28 +1525,48 @@ def _rig_used_by_a_run() -> str:
         _RIG_LOCK.release()
 
 
+def _queued_keys() -> list[str]:
+    with _control_queue_lock:
+        return list(_control_queue)
+
+
 def _emit_control_queue() -> None:
-    socketio.emit("control_queue", {"queued": _queued_controls()})
+    # keys: the page inverts the queued value on a second click of a toggle.
+    with _control_queue_lock:
+        payload = {"queued": [label for label, _body in _control_queue.values()],
+                   "keys": list(_control_queue)}
+    socketio.emit("control_queue", payload)
 
 
 def _submit_control(key: str, label: str, body) -> str:
     """Run a manual control now, or queue it while a run uses the rig.
-    Returns "started", "queued" or "replaced"."""
-    with _control_queue_lock:
-        waiting = bool(_control_queue) or _control_queue_state["draining"]
-        if key in _control_queue:
-            _control_queue[key] = (label, body)        # same place, last request
-            result = "replaced"
-        else:
-            who = "" if waiting else _rig_used_by_a_run()
-            if not waiting and not who:
-                result = "started"
+    Returns "started", "queued" or "replaced".
+
+    The click is counted as a manual action from before the check of the rig
+    until it runs or is in the queue. A restart (the updater, the code watch)
+    takes the rig lock first and asks for manual actions second, so it either
+    sees this click, or this click sees its lock and waits in the queue."""
+    with _manual_actions_lock:
+        _manual_actions["count"] += 1
+    try:
+        with _control_queue_lock:
+            waiting = bool(_control_queue) or _control_queue_state["draining"]
+            if key in _control_queue:
+                _control_queue[key] = (label, body)        # same place, last request
+                result = "replaced"
             else:
-                _control_queue[key] = (label, body)
-                result = "queued"
-    if result == "started":
-        _start_manual_action(body)
-        return result
+                who = "" if waiting else _rig_used_by_a_run()
+                if not waiting and not who:
+                    result = "started"
+                else:
+                    _control_queue[key] = (label, body)
+                    result = "queued"
+        if result == "started":
+            _start_manual_action(body)
+            return result
+    finally:
+        with _manual_actions_lock:
+            _manual_actions["count"] -= 1
     if result == "replaced":
         emit_log(f"[ui] queued: {label} replaces the earlier click on this control.")
     else:
@@ -1546,10 +1578,43 @@ def _submit_control(key: str, label: str, body) -> str:
     return result
 
 
+def _reserve_rig():
+    """Take the rig for one queued control, without waiting: _RIG_LOCK and
+    the rig lock file, as _run_exclusive() does. Returns a one-element tuple
+    with the descriptor, or None when a run uses the rig. When the lock file
+    cannot be opened, _RIG_LOCK alone is held (the descriptor is None)."""
+    if not _RIG_LOCK.acquire(blocking=False):
+        return None
+    try:
+        fd = rig_lock.try_acquire()
+    except OSError:
+        return (None,)
+    except BaseException:
+        _RIG_LOCK.release()
+        raise
+    if fd is None:
+        _RIG_LOCK.release()
+        return None
+    return (fd,)
+
+
+def _release_rig(reserved) -> None:
+    try:
+        if reserved[0] is not None:
+            rig_lock.release(reserved[0])
+    finally:
+        _RIG_LOCK.release()
+
+
 def _drain_control_queue() -> bool:
     """Run the queued controls, in order, when no run uses the rig. Called at
     the end of an action of this UI and by _control_queue_loop() (for a
-    foreign holder of the rig lock). True when a worker was started."""
+    foreign holder of the rig lock). True when a worker was started.
+
+    The worker holds the rig (_reserve_rig()) from before it takes an entry
+    out of the queue until that control has ended, so no run of this UI and
+    no CI job starts in between or during the control. The control bodies
+    must not take _RIG_LOCK or the rig lock file themselves."""
     with _control_queue_lock:
         if _control_queue_state["draining"] or not _control_queue:
             return False
@@ -1560,18 +1625,23 @@ def _drain_control_queue() -> bool:
     def _work():
         try:
             while True:
-                # A run can have started after the last control.
-                if _rig_used_by_a_run():
+                # A run can have started after the last control: the entries
+                # then stay in the queue for the next call.
+                reserved = _reserve_rig()
+                if reserved is None:
                     break
-                with _control_queue_lock:
-                    if not _control_queue:
-                        break
-                    _key, (label, body) = _control_queue.popitem(last=False)
-                emit_log(f"[ui] running the queued control: {label}")
                 try:
-                    body()
-                except Exception as exc:
-                    emit_log(f"[ui] the queued control {label} failed: {exc}")
+                    with _control_queue_lock:
+                        if not _control_queue:
+                            break
+                        _key, (label, body) = _control_queue.popitem(last=False)
+                    emit_log(f"[ui] running the queued control: {label}")
+                    try:
+                        body()
+                    except Exception as exc:
+                        emit_log(f"[ui] the queued control {label} failed: {exc}")
+                finally:
+                    _release_rig(reserved)
         finally:
             with _control_queue_lock:
                 _control_queue_state["draining"] = False
@@ -2077,8 +2147,9 @@ def on_stop_run(_data=None) -> str:
         return "already"
     if what:
         emit_log(f"[ui] stop requested: {what} stops at its next log line. A command that "
-                 "runs now is waited for (a firmware load ends by itself or at its time "
-                 f"limit of {T.PICOTOOL_LOAD_TIMEOUT_S} s); the rig stays locked until then.")
+                 "runs now is waited for, and the rig stays locked until it has ended. A "
+                 f"firmware load gets SIGTERM after {T.PICOTOOL_LOAD_TIMEOUT_S} s; when it "
+                 "does not end then, the log names the 'sudo kill <pid>' that ends it.")
         return "stopping"
     who = _rig_used_by_a_run()
     if who:
@@ -2334,11 +2405,14 @@ def _staggered_reset(log) -> bool:
         console = HIDConsole()
         try:
             console.start(console_sink(lambda msg: log(f"[qmk] {msg}")))
-            log("[ui] firmware console recorded until staging starts")
         except Exception as exc:
             console = None
             log(f"[ui] firmware console unavailable (continuing without it): {exc}")
         try:
+            # Inside the block that stops the console: this log line is a stop
+            # point (emit_log), and a stop here must not leave the reader running.
+            if console is not None:
+                log("[ui] firmware console recorded until staging starts")
             return runner.settle_master()
         finally:
             if console is not None:
@@ -2462,7 +2536,21 @@ def _on_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, _on_sigterm)
 
 
+def _clear_restart_pending() -> None:
+    """This process has started on the files that are in the checkout now, so
+    a restart that the updater left for its next run is done. Without this,
+    a restart by the code watch would be followed by one more from the timer."""
+    try:
+        RESTART_PENDING.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        _log.warning("cannot remove %s (%s): the next update run restarts the "
+                     "service once more", RESTART_PENDING, exc)
+
+
 if __name__ == "__main__":
+    _clear_restart_pending()
     _start_code_watch()
     _start_control_queue_loop()
     socketio.run(app, host=UI_HOST, port=UI_PORT, allow_unsafe_werkzeug=True)
