@@ -12,7 +12,10 @@ them. That scan also reached a **fifth** repo the ID scheme did not cover
 (`Adafruit-GFX-Library`); tracked under `SCAN-1` rather than a new prefix, since the
 finding was in an accidentally-committed build directory rather than in our code.
 
-**2026-12-03**: SCAN-7, a Sourcery `defusedxml` finding on the rig-hat fab export
+**2026-12-06**: SCAN-8, ten Dependabot alerts on upstream QMK's docs generator in
+qmk_firmware (inert: identical to upstream, not built here), and SCAN-9, a low
+Dependabot alert on `minimatch` in the VS Code extension's packaging tool (dev-only,
+lock file updated in host#1115). **2026-12-03**: SCAN-7, a Sourcery `defusedxml` finding on the rig-hat fab export
 (ctnd#197): inert, the input is our own kicad-cli netlist. **2026-11-24**: FW-13, found by code review while choosing new fuzz targets (after
 qmk#476): the slave's split-link `set_buffer` trusted a peer `size` byte; fixed in qmk#479.
 The fuzz work in qmk#476 also fixed a font-pack sort index that wrote below a stack array
@@ -81,6 +84,8 @@ signing the firmware image alone was not enough.**
 | SCAN-6 | 2026-11-23 Aikido on PolyKybdHost: two `yaml.load` calls flagged as unsafe (B506), already `CSafeLoader`/`SafeLoader` on our own specs | host | ✅ checked, not vulnerable; changed to `yaml.safe_load` anyway, host [#1016](https://github.com/thpoll83/PolyKybdHost/pull/1016) (`0bdb99e`) |
 | HOST-8 | 2026-11-23 Aikido on PolyKybdHost: Pillow 12.x CVEs (58 listed). Floor is 13.0.0 on Python 3.11+; Python 3.10 cannot install Pillow 13 | host | 🟡 3.11+ fixed once bootstrap's pip install succeeds (a failed install keeps 12.x until a later launch); 3.10 stays on 12.x, accepted and logged at startup. 🔲 `zerofish` pin (12.2.0) not touched |
 | HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 41 tools and 34 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned; no line break or tab in an assistant's macro) |
+| SCAN-8 | 2026-12-06 Dependabot on qmk_firmware: 10 alerts (2 high) on `vite`, `@vue/server-renderer` and `esbuild` in `builddefs/docsgen/yarn.lock` — upstream QMK's docs site generator, never part of the firmware | qmk | ✅ checked, not vulnerable; file identical to upstream, its workflows disabled here |
+| SCAN-9 | 2026-12-06 Dependabot on PolyKybdHost (alert 3, low): `minimatch` 11.0.9 under `@vscode/vsce` > `glob` in the VS Code extension's `package-lock.json` — dev-only packaging tool, not in the `.vsix` (as SCAN-5) | host | ✅ checked, not vulnerable; lock file updated to 11.0.10 in host#1115 |
 
 ---
 
@@ -984,6 +989,43 @@ python3 -c 'import xml.etree.ElementTree as E; E.parse("/tmp/x.xml")'   # ParseE
 cd hardware/rig-hat && kicad-cli sch export netlist --format kicadxml -o /tmp/n.xml rig_hat.kicad_sch \
   && grep -c '<!DOCTYPE\|<!ENTITY' /tmp/n.xml                           # 0
 ```
+
+### SCAN-8 — Dependabot: upstream QMK's docs generator in qmk_firmware (2026-12-06)
+
+Dependabot lists 10 open alerts on qmk_firmware: 8 on `vite` (5.4.21; dev-server path
+checks, and `launch-editor` argument and path handling on Windows), 1 on
+`@vue/server-renderer` (3.5.30, XSS through an attribute name), 1 on `esbuild` (0.21.5,
+dev server answers any origin). All are in `builddefs/docsgen/yarn.lock`.
+
+- Not ours: the lock file is byte-identical to upstream `qmk/qmk_firmware` `master`.
+- Not in the firmware: `builddefs/docsgen/` builds the qmk.fm documentation site with
+  VitePress. No `rules.mk` and no PolyKybd workflow uses it.
+- Not run here: `docs.yml` and `develop_docs.yml`, the only workflows that install it,
+  are `disabled_manually` since 2026-12-06 (`keyboards/polykybd/docs/build/ci-checks.md`
+  → *When GitHub switches Actions off for the fork*). `qmk docs` runs it only on a
+  developer's machine, on the repository's own `docs/`. The dev-server findings need a
+  browser on that machine to open a hostile page while the server runs.
+
+Do not update the lock file here: it conflicts with the next upstream merge, and upstream
+updates it itself.
+
+```bash
+cd qmk_firmware
+curl -sSL https://raw.githubusercontent.com/qmk/qmk_firmware/master/builddefs/docsgen/yarn.lock \
+  | diff -q - builddefs/docsgen/yarn.lock && echo IDENTICAL
+grep -rln docsgen .github/workflows                  # docs.yml, develop_docs.yml (+ unit_test path filter)
+gh api "repos/thpoll83/qmk_firmware/actions/workflows?per_page=100" \
+  --jq '.workflows[]|select(.path|test("docs"))|[.state,.path]|@tsv'   # disabled_manually
+```
+
+### SCAN-9 — minimatch in the VS Code packaging tool again (Dependabot, 2026-12-06)
+
+Dependabot alert 3 (low) on PolyKybdHost: `minimatch` >= 11.0.6, <= 11.0.9, fixed in
+11.0.10. The copy is `node_modules/glob/node_modules/minimatch` 11.0.9, the one SCAN-5
+brought in with the `glob` override. Not shipped and not reachable, for the reasons in
+SCAN-5. Updated anyway in host#1115 with `npm update minimatch --package-lock-only`: only
+the lock file changes, `npm audit` finds 0 vulnerabilities, `build.sh` passes, and the
+built `.vsix` has the same files with the same content as the shipped one.
 
 ### If a scan lands again, the disposition goes here — even when nothing changes
 
