@@ -676,6 +676,8 @@ control runs at once and takes no lock.
   both taken without waiting before the entry leaves the queue (`_reserve_rig()`). A
   run that is requested during a queued control is refused with `rig busy`, and a CI
   job waits. When the rig is taken again before the entry runs, the entry stays queued.
+  It also stays queued while `var/rig.lock` cannot be opened (one log line says so):
+  the UI's own lock would not keep a CI job away.
 - ⚠️ A control that runs at once holds no lock. A run or a CI job that starts during
   it is not delayed.
 

@@ -211,8 +211,12 @@ install_requirements() {
     timeout "$PIP_INSTALL_TIMEOUT_S" "$REPO_DIR/venv/bin/pip" install -q -r "$REPO_DIR/requirements.txt" \
         2>&1 | sed 's/^/[self-update]   /' || rc=$?
     if [[ $rc -eq 0 ]]; then
-        mkdir -p "$REPO_DIR/var" 2>/dev/null && printf '%s\n' "$want" > "$REQ_INSTALLED" 2>/dev/null \
-            || log "WARNING: cannot write $REQ_INSTALLED — the next run installs again"
+        # Not a success without the record: the UI refuses runs without it,
+        # and every later run would install and restart again.
+        if ! { mkdir -p "$REPO_DIR/var" 2>/dev/null && printf '%s\n' "$want" > "$REQ_INSTALLED"; } 2>/dev/null; then
+            log "pip succeeded, but $REQ_INSTALLED cannot be written — the install is not recorded. Make $REPO_DIR/var writable for the station user."
+            return 1
+        fi
     elif [[ $rc -eq 124 ]]; then
         log "pip install did not end within ${PIP_INSTALL_TIMEOUT_S} s"
     else
@@ -330,12 +334,26 @@ restart_is_pending() {
     return 0
 }
 
-# True while a manual control of the UI is at work or waits in its queue.
+# True while a manual control of the UI is at work or waits in its queue, and
+# true when the UI gave no usable answer (MANUAL_WHY says which).
+#   curl exit 7 (connection refused): the UI service does not run, so no
+#     control can run. False: the restart starts the service.
+#   any other curl failure (time limit, HTTP error): the service runs and did
+#     not answer. A control can be at work, so true.
+#   an answer without the field: a UI from before this field. False.
 manual_control_at_work() {
-    local status
-    status=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/status" 2>/dev/null || true)
+    local status rc=0
+    status=$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/status" 2>/dev/null) || rc=$?
+    if [[ $rc -eq 7 ]]; then
+        return 1
+    elif [[ $rc -ne 0 ]]; then
+        MANUAL_WHY="the station UI did not answer the /status request (curl exit $rc), so a manual control can be at work"
+        return 0
+    fi
+    MANUAL_WHY="a manual control of the station UI is at work"
     printf '%s' "$status" | grep -q '"manual_action"[[:space:]]*:[[:space:]]*true'
 }
+MANUAL_WHY=""
 
 BEHIND=0
 if [[ "$LOCAL" == "$REMOTE" ]]; then
@@ -433,7 +451,7 @@ fi
 if manual_control_at_work; then
     mkdir -p "$REPO_DIR/var" 2>/dev/null && : > "$RESTART_PENDING" 2>/dev/null \
         || log "cannot write $RESTART_PENDING"
-    log "a manual control of the station UI is at work — not restarting $SERVICE now; the next run restarts it"
+    log "$MANUAL_WHY — not restarting $SERVICE now; the next run restarts it"
     exit 0
 fi
 

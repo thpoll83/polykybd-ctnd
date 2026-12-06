@@ -1581,27 +1581,34 @@ def _submit_control(key: str, label: str, body) -> str:
 def _reserve_rig():
     """Take the rig for one queued control, without waiting: _RIG_LOCK and
     the rig lock file, as _run_exclusive() does. Returns a one-element tuple
-    with the descriptor, or None when a run uses the rig. When the lock file
-    cannot be opened, _RIG_LOCK alone is held (the descriptor is None)."""
+    with the descriptor, or None when a run uses the rig. Also None when the
+    lock file cannot be opened: _RIG_LOCK alone would not keep a CI job away,
+    so the entry stays queued (logged once, until the lock works again).
+    _run_exclusive() refuses a run in the same case. A control that runs at
+    once is different: it takes no lock at all, with or without this error."""
     if not _RIG_LOCK.acquire(blocking=False):
         return None
     try:
         fd = rig_lock.try_acquire()
-    except OSError:
-        return (None,)
-    except BaseException:
+    except BaseException as exc:
         _RIG_LOCK.release()
-        raise
+        if not isinstance(exc, OSError):
+            raise
+        if not _control_queue_state.get("lock_error"):
+            _control_queue_state["lock_error"] = True
+            emit_log(f"[ui] cannot open the rig lock ({exc}) — the queued controls wait "
+                     f"until it can be opened: check {rig_lock.LOCK_PATH}")
+        return None
     if fd is None:
         _RIG_LOCK.release()
         return None
+    _control_queue_state["lock_error"] = False
     return (fd,)
 
 
 def _release_rig(reserved) -> None:
     try:
-        if reserved[0] is not None:
-            rig_lock.release(reserved[0])
+        rig_lock.release(reserved[0])
     finally:
         _RIG_LOCK.release()
 

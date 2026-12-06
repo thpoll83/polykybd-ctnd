@@ -87,8 +87,8 @@ def installed_requirements(repo: Path) -> str:
 
 
 def _pip_install(repo: Path, blob: str, log) -> bool:
-    """Install requirements.txt into the venv. True when pip succeeded; only
-    then ``var/requirements-installed`` gets the blob id. So an install that
+    """Install requirements.txt into the venv. True when pip succeeded and
+    the record was written; only then ``var/requirements-installed`` gets the blob id. So an install that
     failed, or was cut off, is done again by the next sync (and by
     scripts/self-update.sh, which uses the same file), also when
     requirements.txt does not change again."""
@@ -126,7 +126,11 @@ def _pip_install(repo: Path, blob: str, log) -> bool:
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(blob + "\n")
     except OSError as exc:
-        log(f"WARNING: cannot write {state} ({exc}); the next sync installs again")
+        # Not a success: the UI refuses runs without the record, and the
+        # updater would install and restart again at every run.
+        log(f"ERROR: pip succeeded, but {state} cannot be written ({exc}); "
+            "the install is not recorded. Make var/ writable for the station user.")
+        return False
     return True
 
 

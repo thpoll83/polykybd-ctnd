@@ -283,17 +283,23 @@ class ControlQueueTest(unittest.TestCase):
         self.assertEqual(held[0], (7,))            # the reservation of the failed control
         self.assertFalse(app._RIG_LOCK.locked())
 
-    def test_a_queued_control_with_an_unreadable_lock_file_holds_the_ui_lock(self):
+    def test_a_queued_control_waits_while_the_lock_file_cannot_be_opened(self):
+        """The UI lock alone does not keep a CI job away: the entry is not
+        executed, the log says why (once), and it runs when the lock works."""
         with app._RIG_LOCK:                        # a run of this UI
-            app._submit_control("usb_power:left", "x",
-                                lambda: self.ran.append(app._RIG_LOCK.locked()))
-        self.release.reset_mock()
+            app._submit_control("usb_power:left", "x", self.control("usb"))
         with mock.patch.object(app.rig_lock, "try_acquire", side_effect=OSError("denied")):
-            app._drain_control_queue()
-            self.settle()
-        self.assertEqual(self.ran, [True])
-        self.release.assert_not_called()
+            for _ in range(2):
+                app._drain_control_queue()
+                self.settle()
+        self.assertEqual(self.ran, [])
+        self.assertEqual(app._queued_controls(), ["x"])
         self.assertFalse(app._RIG_LOCK.locked())
+        self.assertEqual(self.text.count("cannot open the rig lock (denied) — the queued "
+                                         "controls wait"), 1)
+        app._drain_control_queue()
+        self.settle()
+        self.assertEqual(self.ran, ["usb"])
 
     def test_a_click_is_counted_before_its_check_of_the_rig(self):
         """The updater takes the rig lock first and asks /status second. A
@@ -330,8 +336,9 @@ class ControlQueueTest(unittest.TestCase):
         js = (root / "static" / "app.js").read_text()
         self.assertIn("socket.on('control_queue', ({ queued, keys }) => "
                       "showControlQueue(queued, keys));", js)
-        self.assertIn("(queuedKeys.has(key) && key in pendingToggle) ? !pendingToggle[key] "
-                      ": !shown", js)
+        self.assertIn("const waits = queuedKeys.has(key) || unconfirmed.has(key);", js)
+        self.assertIn("(waits && key in pendingToggle) ? !pendingToggle[key] : !shown", js)
+        self.assertIn("if (runBusy && !queuedKeys.has(key)) unconfirmed.add(key);", js)
         for key in ("`usb_power:${side}`", "`bootsel:${side}`", "`reset_board:${side}`"):
             self.assertIn(f"nextToggle({key},", js)
 

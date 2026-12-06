@@ -293,8 +293,18 @@ class StopRunTest(unittest.TestCase):
         runner.raw.close.assert_called_once()
 
     def test_the_stop_message_does_not_promise_an_end_at_the_time_limit(self):
-        self.start(lambda: time.sleep(0.2))
-        self.assertEqual(app.on_stop_run(), "stopping")
+        started, release = threading.Event(), threading.Event()
+
+        def body():
+            started.set()          # _run_ctl names this action from before body()
+            release.wait(5)
+
+        self.start(body)
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertEqual(app.on_stop_run(), "stopping")
+        finally:
+            release.set()
         self.wait_free()
         self.assertIn(f"gets SIGTERM after {app.T.PICOTOOL_LOAD_TIMEOUT_S} s", self.text)
         self.assertIn("sudo kill <pid>", self.text)

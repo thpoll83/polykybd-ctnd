@@ -471,6 +471,20 @@ exit $rc
     def blob(self):
         return self.git(self.repo, "rev-parse", "HEAD:requirements.txt")
 
+    def test_a_record_that_cannot_be_written_is_a_failed_install(self):
+        """pip succeeded, the record did not. No restart: with a silent
+        success every later run would install and restart again."""
+        record = self.repo / "var" / "requirements-installed"
+        self.fake_pip(f'mkdir -p "{record}"\n')       # a directory: the write fails
+        self.commit_requirements("flask\n")
+        for _ in range(2):
+            r = self.run_update()
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("the install is not recorded", r.stdout)
+            self.assertIn("not restarting", r.stdout)
+            self.assertEqual(self.restarts(), 0)
+            record.rmdir()
+
     def test_failed_pip_does_not_restart_and_is_tried_again(self):
         self.fake_pip("exit 3\n")
         new = self.commit_requirements("flask\n")
@@ -775,6 +789,45 @@ exit $rc
         r = self.run_update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.restarts(), 1)
+
+    def _second_status_request_exits(self, code):
+        count = self.repo / "curl.count"
+        (self.bin / "curl").write_text(
+            f'#!/usr/bin/env bash\nn=$(cat "{count}" 2>/dev/null || echo 0)\n'
+            f'echo $((n + 1)) > "{count}"\n'
+            f"[ \"$n\" = 0 ] || exit {code}\nprintf '%s' '{self.FREE}'\n")
+
+    def test_no_answer_before_the_restart_delays_it(self):
+        """The UI answered the first request and not the second (curl exit
+        28, its time limit): the service runs, and a control can be at work."""
+        new = self.commit("second")
+        self._second_status_request_exits(28)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(), new)
+        self.assertIn("did not answer the /status request (curl exit 28)", r.stdout)
+        self.assertIn("not restarting polykybd-ctnd.service now", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue((self.repo / "var" / "restart-pending").exists())
+
+    def test_an_http_error_before_the_restart_delays_it(self):
+        self.commit("second")
+        self._second_status_request_exits(22)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("curl exit 22", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertTrue((self.repo / "var" / "restart-pending").exists())
+
+    def test_a_refused_connection_before_the_restart_does_not_delay_it(self):
+        """curl exit 7: the UI service does not run, so no control can run.
+        The restart starts it."""
+        self.commit("second")
+        self._second_status_request_exits(7)
+        r = self.run_update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), 1)
+        self.assertFalse((self.repo / "var" / "restart-pending").exists())
 
     def test_a_pending_restart_waits_while_the_rig_lock_is_held(self):
         (self.repo / "var").mkdir(exist_ok=True)

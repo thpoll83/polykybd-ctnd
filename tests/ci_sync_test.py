@@ -451,6 +451,17 @@ class CiSyncTest(unittest.TestCase):
         self.assertEqual(self.sync(), 0)
         self.assertEqual(seen.read_text().strip(), "absent")
 
+    def test_a_record_that_cannot_be_written_fails_the_job(self):
+        """pip succeeded, the record did not: without the record the UI
+        refuses runs and the updater would install again at every run."""
+        state = self.repo / "var" / "requirements-installed"
+        self._fake_pip(f'mkdir -p "{state}"\n')       # a directory: write_text fails
+        self.commit("flask\n", name="requirements.txt")
+        self.assertEqual(self.sync(), 1)
+        self.assertIn("pip succeeded, but", self.text)
+        self.assertIn("the install is not recorded", self.text)
+        self.assertEqual(ci_sync.installed_requirements(self.repo), "")
+
     def test_slow_or_missing_pip_fails_the_job(self):
         self.commit("flask\n", name="requirements.txt")
         self.assertEqual(self.sync(), 1)                 # no venv/bin/pip

@@ -69,7 +69,10 @@ and relative links were adjusted to suit a standalone file.
     blob id of the last `pip install` that succeeded. pip runs whenever the
     checked-out file differs from it (also with no record at all). The record
     is removed before pip starts and written only after pip succeeded. A
-    failed pip exits 1, and the next sync installs again. `self-update.sh` uses
+    failed pip exits 1, and the next sync installs again. A record that
+    cannot be written after pip succeeded is a failed install too, in the sync
+    and in `self-update.sh` (the log says `the install is not recorded`): make
+    `var/` writable for the station user. `self-update.sh` uses
     the same file: it installs on a tick where the checkout is already up to
     date, and it does not restart the service after a failed install. On
     that tick it reads the record again after it took the rig lock, because
@@ -113,7 +116,13 @@ and relative links were adjusted to suit a standalone file.
     ([`HIL_SUITE_NOTES.md`](HIL_SUITE_NOTES.md) → *The rig lock*). The script
     asks `/status` a second time directly before its restart. When a control
     is at work then, it does not restart, writes `var/restart-pending`, and
-    the next run restarts (also when the checkout is up to date by then). The
+    the next run restarts (also when the checkout is up to date by then). It
+    does the same when that second request gets no usable answer (curl's time
+    limit, an HTTP error): the service runs, and a control can be at work. A
+    refused connection (curl exit 7) means the service does not run, and the
+    script restarts. ⚠️ A UI service that runs but never answers `/status` is
+    therefore not restarted by the script: `sudo systemctl restart
+    polykybd-ctnd.service`. The
     UI service removes `var/restart-pending` when it starts, so a restart by
     its own code watch is not followed by a second one. A click is counted
     from before its check of the rig lock, and the script holds the rig lock

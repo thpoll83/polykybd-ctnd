@@ -769,6 +769,14 @@ class BackgroundRecording:
         """True while the recorder thread runs."""
         return self._thread is not None and self._thread.is_alive()
 
+    def wait_ended(self) -> None:
+        """Return when the recorder thread has ended. No time limit of its
+        own: record() ends by itself (its waits for the camera locks, then the
+        recording time plus the limit of the rpicam-vid call). A join that
+        timed out would not say that the camera is free."""
+        if self._thread is not None:
+            self._thread.join()
+
     def result(self, timeout: float = 60.0) -> Recording:
         if self._thread is None:
             raise RuntimeError("recording never started")
@@ -1392,14 +1400,10 @@ def measure_now(bin_path: str, log, settings: CameraSettings = SETTINGS,
     except BaseException:
         # The staging was cut (a "Stop run" of the UI arrives as an exception
         # of a log line). The caller releases the rig next, so the camera must
-        # be free then: stop a recording that did not launch, wait for one
-        # that runs (result() has its own time limit).
+        # be free then: stop a recording that did not launch, and wait for
+        # one that runs until its thread has ended.
         rec.cancel()
-        if rec.alive():
-            try:
-                rec.result()
-            except Exception:
-                pass
+        rec.wait_ended()
         raise
     if not staged and not rec.started:
         # BEGIN never succeeded, so the camera never ran: report the staging.

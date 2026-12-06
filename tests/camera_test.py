@@ -593,6 +593,50 @@ class MeasureNowStagingFailedTest(unittest.TestCase):
             fw.stage_and_verify, camera.availability, camera.record = orig
         self.assertEqual(ended, ["recording", "returned"])
 
+    def test_a_cut_staging_waits_longer_than_the_limit_of_result(self):
+        """A recording longer than the 60 s of result(): the wait after a cut
+        staging has no limit of its own and ends with the recorder thread.
+        The 60 s are simulated: a join with a time limit counts as timed out."""
+        import threading
+        import station.fw_update as fw
+        orig = (fw.stage_and_verify, camera.availability, camera.record)
+        release, ended, joins = threading.Event(), [], []
+        real_join = threading.Thread.join
+
+        class Stop(BaseException):
+            pass
+
+        def fake_record(s=None, seconds=None, **k):
+            release.wait(5)
+            ended.append("recording")
+            return synth(0.0)
+
+        def join(thread, timeout=None):
+            joins.append(timeout)
+            if timeout is not None:
+                return                      # as after 60 s: the thread still runs
+            release.set()                   # the recording ends only now
+            real_join(thread)
+
+        def fake_stage(path, log, on_begin=None, **k):
+            on_begin()
+            raise Stop()
+
+        fw.stage_and_verify = fake_stage
+        camera.availability = lambda s=None: (True, "fake camera")
+        camera.record = fake_record
+        try:
+            from unittest import mock
+            with mock.patch.object(threading.Thread, "join", join):
+                with self.assertRaises(Stop):
+                    camera.measure_now("fw.bin", lambda m: None, CameraSettings.from_config({}))
+                ended.append("returned")
+        finally:
+            release.set()
+            fw.stage_and_verify, camera.availability, camera.record = orig
+        self.assertEqual(ended, ["recording", "returned"])
+        self.assertEqual(joins, [None])
+
     def test_a_staging_cut_before_begin_does_not_wait(self):
         import station.fw_update as fw
         orig = (fw.stage_and_verify, camera.availability, camera.record)

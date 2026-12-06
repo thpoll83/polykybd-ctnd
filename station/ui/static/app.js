@@ -35,6 +35,8 @@ socket.on('status', ({ value }) => {
      Measure Perf (testing), Measure phase (measuring). */
   const ownRun = value.startsWith('flashing') || value === 'testing' || value === 'measuring';
   controlBtns.forEach(b => b.disabled = busy && !ownRun);
+  runBusy = ownRun;
+  if (!ownRun) unconfirmed.clear();
   document.getElementById('btn-stop-run').disabled = !ownRun;
   if (!busy) resultsEnded();
 });
@@ -48,6 +50,10 @@ socket.on('log', ({ msg }) => appendLog(msg));
    queued toggle must invert the queued value instead. */
 let queuedKeys = new Set();
 const pendingToggle = {};
+/* Clicked during a run of this UI, and not yet in a control_queue event: a
+   second click can come before that event. */
+const unconfirmed = new Set();
+let runBusy = false;
 
 function showControlQueue(queued, keys) {
   const el = document.getElementById('control-queue');
@@ -55,13 +61,19 @@ function showControlQueue(queued, keys) {
   el.hidden = list.length === 0;
   el.textContent = list.length ? `Queued, runs after the current run: ${list.join(', ')}` : '';
   queuedKeys = new Set(Array.isArray(keys) ? keys : []);
-  Object.keys(pendingToggle).forEach(k => { if (!queuedKeys.has(k)) delete pendingToggle[k]; });
+  queuedKeys.forEach(k => unconfirmed.delete(k));
+  Object.keys(pendingToggle).forEach(k => {
+    if (!queuedKeys.has(k) && !unconfirmed.has(k)) delete pendingToggle[k];
+  });
 }
 
 /* The value a click on a toggle asks for. */
 function nextToggle(key, shown) {
-  const next = (queuedKeys.has(key) && key in pendingToggle) ? !pendingToggle[key] : !shown;
+  const waits = queuedKeys.has(key) || unconfirmed.has(key);
+  const next = (waits && key in pendingToggle) ? !pendingToggle[key] : !shown;
   pendingToggle[key] = next;
+  // During a run the server queues the click; its event comes later.
+  if (runBusy && !queuedKeys.has(key)) unconfirmed.add(key);
   return next;
 }
 
