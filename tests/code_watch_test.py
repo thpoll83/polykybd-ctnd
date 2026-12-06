@@ -177,6 +177,25 @@ class CodeWatchTest(unittest.TestCase):
         self.assertEqual(app._code_watch_once(), "restarted")
         self.assertIn("the dependencies were installed again", self.text)
 
+    def test_a_failed_install_restart_is_tried_again_after_the_record_is_written_again(self):
+        self.head = OLD
+        self.results = ["failed"]
+        self._install_record("r1", "r2")
+        self.assertEqual(app._code_watch_once(), "failed")
+        app.ci_sync.installed_requirements.return_value = ""      # pip runs again
+        self.assertEqual(app._code_watch_once(), "same")
+        app.ci_sync.installed_requirements.return_value = "r2"    # and succeeds
+        self.results = ["restarted"]
+        self.assertEqual(app._code_watch_once(), "restarted")
+        self.assertEqual(self.restart.call_count, 2)
+
+    def test_a_missing_record_keeps_a_failed_commit_restart(self):
+        self.results = ["failed"]
+        self._install_record("r1", "")
+        self.assertEqual(app._code_watch_once(), "failed")      # the commit changed
+        self.assertEqual(app._code_watch_once(), "failed")
+        self.restart.assert_called_once()
+
     def test_a_failed_restart_is_remembered_per_install(self):
         self.head = OLD
         self.results = ["failed"]

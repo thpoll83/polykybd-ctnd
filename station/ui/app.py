@@ -1453,7 +1453,7 @@ def _update_in_process() -> None:
         # started with (it was lost, and the script wrote the same one again):
         # an empty start value makes the code watch see the install.
         if installed:
-            _code_watch["requirements"] = ""
+            _forget_install_record()
         emit_log("[ui] the update IS applied. The station restarts itself when the "
                  "rig is free.")
 
@@ -1923,9 +1923,22 @@ def _requirements_changed() -> str:
         return ""
     now = ci_sync.installed_requirements(REPO_ROOT)
     if not now:
-        _code_watch["requirements"] = ""
+        _forget_install_record()
         return ""
     return now if now != _code_watch["requirements"] else ""
+
+
+def _forget_install_record():
+    """The install record was lost or written again: the next record is a new
+    install, also when it has the same value. Clear the start value, and the
+    announced and failed keys of an install (``<head>:<record>``), so that
+    install is announced and its restart is tried again. A key of a commit
+    alone stays: a record that stays missing must not repeat a failed
+    restart every check."""
+    _code_watch["requirements"] = ""
+    for name in ("announced", "failed"):
+        if ":" in (_code_watch.get(name) or ""):
+            _code_watch[name] = None
 
 
 def _code_changed() -> tuple[str, str, str, bool] | None:
