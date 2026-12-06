@@ -45,6 +45,12 @@ class CodeWatchTest(unittest.TestCase):
         self._patch(app, "_code_watch", {"started": OLD, "announced": None,
                                          "failed": None, "not_service": False})
         self._patch(app, "_update_state", {"state": "current"})
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Does not exist: a record that installed_requirements() reads as ""
+        # was removed. A test that needs a read error creates the file.
+        self.record = Path(tmp.name) / "requirements-installed"
+        self._patch(app, "REQ_INSTALLED", self.record)
         self._patch(app, "_git", lambda *a, **k: self.head)
         self.git_rc = self._patch(app, "_git_rc", mock.Mock(side_effect=lambda *a, **k: self.diff_rc))
         self.in_service = self._patch(app, "_in_station_service", mock.Mock(return_value=True))
@@ -176,6 +182,19 @@ class CodeWatchTest(unittest.TestCase):
         app.ci_sync.installed_requirements.return_value = "r1"
         self.assertEqual(app._code_watch_once(), "restarted")
         self.assertIn("the dependencies were installed again", self.text)
+
+    def test_a_record_that_cannot_be_read_keeps_the_start_value(self):
+        """installed_requirements() also gives "" for a read error. The file
+        exists, so pip did not remove it: the same record readable again is
+        no install."""
+        self.head = OLD
+        self.record.write_text("r1")
+        self._install_record("r1", "")
+        self.assertEqual(app._code_watch_once(), "same")
+        self.assertEqual(app._code_watch["requirements"], "r1")
+        app.ci_sync.installed_requirements.return_value = "r1"
+        self.assertEqual(app._code_watch_once(), "same")
+        self.restart.assert_not_called()
 
     def test_a_failed_install_restart_is_tried_again_after_the_record_is_written_again(self):
         self.head = OLD

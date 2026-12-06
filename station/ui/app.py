@@ -1927,7 +1927,14 @@ def _requirements_changed() -> str:
         return ""
     now = ci_sync.installed_requirements(REPO_ROOT)
     if not now:
-        _forget_install_record()
+        # Only a record that does not exist was removed by pip. A read error
+        # leaves the start value: the same record readable again is no install.
+        try:
+            os.lstat(REQ_INSTALLED)
+        except FileNotFoundError:
+            _forget_install_record()
+        except OSError:
+            pass
         return ""
     return now if now != _code_watch["requirements"] else ""
 
