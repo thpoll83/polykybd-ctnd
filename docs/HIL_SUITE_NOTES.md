@@ -691,9 +691,9 @@ and takes no lock.
 - There is one entry per control and side. A second click on the same control replaces
   the entry (for USB power the last requested state is kept) and keeps its place. The
   entries run in the order of their first click.
-- The queue is drained at the end of the UI's own action. For a foreign holder of the
-  lock the UI checks every `CODE_WATCH_INTERVAL_S` (30 s), so a queued control can
-  start up to 30 s after a CI job released the lock.
+- The queue is drained at the end of the UI's own action. For a CI job or another
+  holder of the lock the UI checks every `CODE_WATCH_INTERVAL_S` (30 s), so a queued
+  control can start up to 30 s after the CI job ended or the lock was released.
 - While a control waits or runs, `manual_action` in `GET /status` is true: the updater
   skips its tick and the UI service does not restart itself.
 - The queue is in memory. A click that still waits when the UI service stops is lost;
@@ -702,8 +702,8 @@ and takes no lock.
   run first: **Stop run** for an action of this UI (below); for a CI job, cancel it on
   GitHub; for another process that holds the lock, `sudo fuser -v var/rig.lock`, then
   end that process.
-- A CI job does not hold the lock between two of its steps. A click in such a gap runs
-  at once, as before.
+- A CI job does not hold the lock between two of its steps. A click in such a gap is
+  queued and runs after the job ended.
 
 **Stop run.** The button stops the action that this UI started: Flash, Run Tests,
 Measure Perf or Measure phase (`on_stop_run()` in `station/ui/app.py`). It is enabled

@@ -209,6 +209,12 @@ and relative links were adjusted to suit a standalone file.
     the rig before that restart, the restart is refused and nothing repeats
     it later. The log says so: restart the service by hand when the rig is
     free.
+  - A CI sync that installs the dependencies on an unchanged checkout does
+    not restart the UI service, and the code watch compares commits only.
+    The service keeps the packages it loaded until its next restart.
+  - A CI sync that is killed (SIGKILL, power loss) while git changes files
+    writes no `var/checkout-broken`. If HEAD still names the old commit,
+    the UI accepts the mixed files.
   - A CI job that starts within the few seconds of a restart is not delayed.
     The service sets the RUN and BOOTSEL pins to released when it starts. A job
     needs longer than that for its sync and artifact download before it flashes.
