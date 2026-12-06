@@ -36,7 +36,8 @@ socket.on('rig_lock', ({ error, path }) => {
   const what = error.includes(path) ? error : `${path}: ${error}`;
   banner.textContent = error
     ? `Rig lock error, the lock file cannot be opened: ${what}. Flash, Run Tests, ` +
-      'Measure Perf, the queued controls and the station restart are refused. ' +
+      'Measure Perf and the station restart are refused. A queued control is ' +
+      'dropped when it is due to run. ' +
       'Check the owner of the file and of its folder (ls -l), and the free ' +
       'space on the card (df -h). This banner goes away within 30 s after ' +
       'the file can be opened.'

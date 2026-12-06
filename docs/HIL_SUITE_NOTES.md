@@ -685,6 +685,9 @@ and takes no lock.
   take the lock sets or clears the banner, and the control queue loop opens and closes
   the file every `CODE_WATCH_INTERVAL_S` (30 s) without taking the lock
   (`rig_lock.check_open()`). So the banner goes away without a click after the repair.
+  A queued control is dropped only when it is due to run and the file still cannot be
+  opened; a control that waits behind a CI job or a run of this UI runs after the
+  repair.
 - A queued control is dropped with a log line when the checkout is marked incomplete or
   its dependencies are not installed (the conditions that refuse a new run): click
   again after the repair. A control on a free rig is not checked this way.

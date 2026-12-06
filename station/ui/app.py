@@ -1223,7 +1223,7 @@ def camera_frame(index: int):
 @socketio.on("connect")
 def on_connect(_auth=None):
     socketio.emit("status",        {"value": _status["value"]})
-    socketio.emit("rig_lock",      _rig_lock_problem_payload())
+    _emit_rig_lock_problem()
     socketio.emit("usb_state",     dict(_usb_state))
     socketio.emit("bootsel_state", dict(_bootsel_state))
     socketio.emit("run_state",     dict(_run_state))
@@ -1743,19 +1743,28 @@ _rig_lock_problem = {"error": ""}
 _rig_lock_problem_lock = threading.Lock()
 
 
-def _rig_lock_problem_payload() -> dict:
+def _emit_rig_lock_problem() -> None:
+    """Send the current state, for a browser that connects. Under the same
+    lock as a change, so this snapshot cannot overtake a newer state."""
     with _rig_lock_problem_lock:
-        return {"error": _rig_lock_problem["error"], "path": str(rig_lock.LOCK_PATH)}
+        socketio.emit("rig_lock", {"error": _rig_lock_problem["error"],
+                                   "path": str(rig_lock.LOCK_PATH)})
 
 
 def _set_rig_lock_problem(error: str) -> None:
     """Show the banner with ``error`` (the OSError text), or hide it with "".
-    Emits only when the value changes."""
-    with _rig_lock_problem_lock:
-        if _rig_lock_problem["error"] == error:
-            return
-        _rig_lock_problem["error"] = error
-    socketio.emit("rig_lock", _rig_lock_problem_payload())
+    Emits only when the value changes. The change and its emit are under one
+    lock, so the browser gets the changes in the order they were made. Never
+    raises: a caller can hold the rig lock descriptor, and an error here
+    must not keep it from being released or replace the caller's OSError."""
+    try:
+        with _rig_lock_problem_lock:
+            if _rig_lock_problem["error"] == error:
+                return
+            _rig_lock_problem["error"] = error
+            socketio.emit("rig_lock", {"error": error, "path": str(rig_lock.LOCK_PATH)})
+    except Exception:
+        _log.warning("could not send the rig lock state", exc_info=True)
 
 
 def _try_rig_lock():

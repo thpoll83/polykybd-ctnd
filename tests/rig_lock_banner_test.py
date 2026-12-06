@@ -110,6 +110,28 @@ class BannerTest(unittest.TestCase):
             self.assertIsNone(app._reserve_rig())
         self.assertIn("Read-only file system", self.banner_events()[0]["error"])
 
+    def test_a_failed_send_does_not_lose_the_lock_descriptor(self):
+        self.emit.side_effect = RuntimeError("socket down")
+        app._rig_lock_problem["error"] = "old error"     # the success path sends a change
+        with mock.patch.object(app.rig_lock, "try_acquire", return_value=7):
+            self.assertEqual(app._try_rig_lock(), 7)
+
+    def test_a_failed_send_keeps_the_original_oserror(self):
+        self.emit.side_effect = RuntimeError("socket down")
+        with mock.patch.object(app.rig_lock, "try_acquire",
+                               side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(PermissionError):
+                app._try_rig_lock()
+
+    def test_the_state_is_sent_under_the_state_lock(self):
+        held = []
+        self.emit.side_effect = lambda event, *a, **k: (
+            held.append(app._rig_lock_problem_lock.locked()) if event == "rig_lock" else None)
+        app._set_rig_lock_problem("Permission denied")
+        with mock.patch.object(app, "GITHUB_REPO", ""):
+            app.on_connect()
+        self.assertEqual(held, [True, True])
+
     def test_a_new_browser_gets_the_banner_state(self):
         app._set_rig_lock_problem("Permission denied")
         self.emit.reset_mock()
