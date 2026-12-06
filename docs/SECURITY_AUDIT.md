@@ -13,7 +13,7 @@ them. That scan also reached a **fifth** repo the ID scheme did not cover
 finding was in an accidentally-committed build directory rather than in our code.
 
 **2026-12-06**: SCAN-8, ten Dependabot alerts on upstream QMK's docs generator in
-qmk_firmware (not in CI or the firmware; the `vite` alerts apply to a local `qmk docs` run), and SCAN-9, a low
+qmk_firmware (not in CI or the firmware; the `vite` alerts apply only to a local `qmk docs` run, accepted), and SCAN-9, a low
 Dependabot alert on `minimatch` in the VS Code extension's packaging tool (dev-only,
 lock file updated in host#1115). **2026-12-03**: SCAN-7, a Sourcery `defusedxml` finding on the rig-hat fab export
 (ctnd#197): inert, the input is our own kicad-cli netlist. **2026-11-24**: FW-13, found by code review while choosing new fuzz targets (after
@@ -84,7 +84,7 @@ signing the firmware image alone was not enough.**
 | SCAN-6 | 2026-11-23 Aikido on PolyKybdHost: two `yaml.load` calls flagged as unsafe (B506), already `CSafeLoader`/`SafeLoader` on our own specs | host | ✅ checked, not vulnerable; changed to `yaml.safe_load` anyway, host [#1016](https://github.com/thpoll83/PolyKybdHost/pull/1016) (`0bdb99e`) |
 | HOST-8 | 2026-11-23 Aikido on PolyKybdHost: Pillow 12.x CVEs (58 listed). Floor is 13.0.0 on Python 3.11+; Python 3.10 cannot install Pillow 13 | host | 🟡 3.11+ fixed once bootstrap's pip install succeeds (a failed install keeps 12.x until a later launch); 3.10 stays on 12.x, accepted and logged at startup. 🔲 `zerofish` pin (12.2.0) not touched |
 | HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 41 tools and 34 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned; no line break or tab in an assistant's macro) |
-| SCAN-8 | 2026-12-06 Dependabot on qmk_firmware: 10 alerts (2 high) on `vite`, `@vue/server-renderer` and `esbuild` in `builddefs/docsgen/yarn.lock` — upstream QMK's docs site generator, never part of the firmware | qmk | ✅ not vulnerable in CI and the firmware; 🔲 the `vite` dev-server alerts apply to a local `qmk docs` run (maintainer to decide) |
+| SCAN-8 | 2026-12-06 Dependabot on qmk_firmware: 10 alerts (2 high) on `vite`, `@vue/server-renderer` and `esbuild` in `builddefs/docsgen/yarn.lock` — upstream QMK's docs site generator, never part of the firmware | qmk | ✅ not vulnerable in CI and the firmware; ✅ accepted for a local `qmk docs` run (the maintainer does not use it, 2026-12-06); alerts to be dismissed as not used |
 | SCAN-9 | 2026-12-06 Dependabot on PolyKybdHost (alert 3, low): `minimatch` 11.0.9 under `@vscode/vsce` > `glob` in the VS Code extension's `package-lock.json` — dev-only packaging tool, not in the `.vsix` (as SCAN-5) | host | ✅ checked, not vulnerable; lock file updated to 11.0.10 in host#1115 |
 
 ---
@@ -1003,7 +1003,7 @@ it, are `disabled_manually` since 2026-12-06 (`keyboards/polykybd/docs/build/ci-
 → *When GitHub switches Actions off for the fork*). The PolyKybd documentation is built
 by `polykybd-docs` (Astro), not by this generator.
 
-**A local `qmk docs` run: open for the `vite` alerts.** `lib/python/qmk/cli/docs.py`
+**A local `qmk docs` run: accepted for the `vite` alerts.** `lib/python/qmk/cli/docs.py`
 runs `yarn docs:dev`, which is `vitepress dev --host 0.0.0.0`. The dev server listens on
 every interface, not only on localhost. Per package:
 
@@ -1021,7 +1021,12 @@ every interface, not only on localhost. Per package:
 
 Nothing in this project runs `qmk docs`. A developer who runs it is exposed until upstream
 updates the lock file. Do not update the lock file here: it conflicts with the next
-upstream merge. The maintainer decides whether this stays accepted.
+upstream merge.
+
+**Disposition (2026-12-06): accepted.** The maintainer has never run `qmk docs`. The 10
+alerts are dismissed in the GitHub UI as "Vulnerable code is not actually used". A
+developer who starts `qmk docs` on a shared network takes on the `vite` exposure above.
+Read this entry again when upstream updates `builddefs/docsgen/yarn.lock`.
 
 ```bash
 cd qmk_firmware
