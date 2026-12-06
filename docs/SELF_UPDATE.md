@@ -204,6 +204,11 @@ and relative links were adjusted to suit a standalone file.
   - A UI service that started before this feature was installed has no code
     watch. The first update that brings the feature must restart the service:
     the timer path does that; after a CI sync alone, restart it once by hand.
+  - The Update button of the UI installs the dependencies on an unchanged
+    checkout and then restarts the service. If a run or a CI job has taken
+    the rig before that restart, the restart is refused and nothing repeats
+    it later. The log says so: restart the service by hand when the rig is
+    free.
   - A CI job that starts within the few seconds of a restart is not delayed.
     The service sets the RUN and BOOTSEL pins to released when it starts. A job
     needs longer than that for its sync and artifact download before it flashes.
