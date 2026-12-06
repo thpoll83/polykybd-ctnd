@@ -232,7 +232,8 @@ and relative links were adjusted to suit a standalone file.
   is just the *carrier*; `scripts/self-update.sh` is the actuator, so `update_now`
   now falls back to running it in-process (`--no-restart`, then a separate
   `systemctl restart` — the script's own restart would tear down the UI's cgroup
-  mid-pull) and `_diagnose_unit_start_failure()` distinguishes a missing unit from
+  mid-pull; the restart follows a moved HEAD, and also an install of the
+  dependencies on an unchanged checkout) and `_diagnose_unit_start_failure()` distinguishes a missing unit from
   a missing sudoers grant, which need opposite fixes. Recovery is
   **`sudo bash ./scripts/setup.sh --units-only`** (`bash …`, not `./…`: an older
   checkout lacks the execute bit, and with no `x` bit set *even root* gets

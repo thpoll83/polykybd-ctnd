@@ -1400,6 +1400,7 @@ def _update_in_process() -> None:
 
     emit_log("[ui] falling back to running scripts/self-update.sh directly.")
     head_before = _git("rev-parse", "HEAD")
+    record_before = ci_sync.installed_requirements(REPO_ROOT)
     try:
         rc = _stream_script(["bash", str(UPDATE_SCRIPT), "--no-restart"],
                             T.UPDATE_SCRIPT_TIMEOUT_S)
@@ -1417,8 +1418,16 @@ def _update_in_process() -> None:
     # Exit 0 also means "up to date" or "deferred": the script does not update
     # while a CI job runs or holds the rig lock. Only a moved HEAD is an applied
     # update, and only that needs a restart.
+    # The same holds for an install on an unchanged checkout (the script
+    # repaired the dependencies): this process still has the old packages
+    # loaded, and the code watch compares commits only.
     head_after = _git("rev-parse", "HEAD")
-    if head_before is not None and head_after == head_before:
+    record_after = ci_sync.installed_requirements(REPO_ROOT)
+    installed = bool(record_after) and record_after != record_before
+    if head_before is not None and head_after == head_before and installed:
+        emit_log("[ui] the script installed the dependencies of this checkout — "
+                 "restarting to load them.")
+    elif head_before is not None and head_after == head_before:
         emit_log("[ui] the script applied no update (see its lines above) — no restart. "
                  "If it deferred, press Update again when the run has finished.")
         return
@@ -1427,8 +1436,9 @@ def _update_in_process() -> None:
     if result == "busy":
         # The script applied the update and another process took the rig
         # before the restart. _code_watch_once() restarts when the rig is free.
-        emit_log("[ui] the code IS updated. If it changed station code, the station "
-                 "restarts itself when the rig is free.")
+        emit_log("[ui] the update IS applied. If it changed station code, the station "
+                 "restarts itself when the rig is free. After an install of the "
+                 "dependencies alone it does not: restart by hand.")
         emit_log(f"[ui] to restart by hand:  sudo systemctl restart {CTND_SERVICE}")
 
 
@@ -1642,6 +1652,19 @@ def _drain_control_queue() -> bool:
                         if not _control_queue:
                             break
                         _key, (label, body) = _control_queue.popitem(last=False)
+                    # The gate of a run (_run_exclusive()), read with the rig
+                    # lock: a CI sync that held the rig can have failed. The
+                    # entry is dropped like a refused run, not kept: a waiting
+                    # entry would make the updater defer the repair.
+                    try:
+                        why = _checkout_incomplete() or _dependencies_missing()
+                    except Exception as exc:
+                        why = f"the check of the checkout failed ({exc})"
+                    if why:
+                        emit_log(f"[ui] the queued control {label} is dropped: {why}. "
+                                 "Click again when the next CI job or update has "
+                                 "repaired it.")
+                        continue
                     emit_log(f"[ui] running the queued control: {label}")
                     try:
                         body()

@@ -678,6 +678,9 @@ control runs at once and takes no lock.
   job waits. When the rig is taken again before the entry runs, the entry stays queued.
   It also stays queued while `var/rig.lock` cannot be opened (one log line says so):
   the UI's own lock would not keep a CI job away.
+- A queued control is dropped with a log line when the checkout is marked incomplete or
+  its dependencies are not installed (the conditions that refuse a new run): click
+  again after the repair. A control on a free rig is not checked this way.
 - ⚠️ A control that runs at once holds no lock. A run or a CI job that starts during
   it is not delayed.
 

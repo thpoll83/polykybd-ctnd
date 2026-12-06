@@ -372,6 +372,28 @@ class ControlQueueTest(unittest.TestCase):
         self.assertIn('RESTART_PENDING="$REPO_DIR/var/restart-pending"', script)
         self.assertEqual(app.RESTART_PENDING, app.REPO_ROOT / "var" / "restart-pending")
 
+    def test_a_queued_control_is_dropped_on_an_incomplete_checkout(self):
+        """A CI sync held the rig, failed, and released it. The gate of a new
+        run applies to the queued controls too: they are dropped with a log
+        line, and the rig is released."""
+        for gate, why in (("_checkout_incomplete", "the checkout is incomplete"),
+                          ("_dependencies_missing", "the dependencies are not installed")):
+            with self.subTest(gate=gate):
+                self.foreign = "789 station.ci_sync"
+                app._submit_control("usb_power:left", "USB power left off", self.control("usb"))
+                app._submit_control("bootsel:left", "BOOTSEL left asserted", self.control("boot"))
+                self.foreign = None
+                with mock.patch.object(app, gate, return_value=why):
+                    app._drain_control_queue()
+                    self.settle()
+                self.assertEqual(self.ran, [])
+                self.assertEqual(app._queued_controls(), [])
+                self.assertIn(f"the queued control USB power left off is dropped: {why}", self.text)
+                self.assertIn(f"the queued control BOOTSEL left asserted is dropped: {why}", self.text)
+                self.assertFalse(app._RIG_LOCK.locked())
+                self.assertEqual(app._manual_action_running(), "")
+                self.logs.clear()
+
     def test_an_unreadable_lock_file_runs_the_control_as_before(self):
         with mock.patch.object(app.rig_lock, "try_acquire", side_effect=OSError("denied")):
             self.assertEqual(app._submit_control("usb_power:left", "x", self.control("usb")),

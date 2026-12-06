@@ -88,6 +88,28 @@ class UpdateFallbackTest(unittest.TestCase):
         env.try_acquire.assert_not_called()
         self.assertIn("applied no update", env.text)
 
+    def test_an_install_on_an_unchanged_checkout_restarts(self):
+        """The script repaired the dependencies (the record changed) and HEAD
+        did not move. The process must restart to load the new packages; the
+        code watch compares commits and would not."""
+        env = _Env(self, heads=("aaa", "aaa"))
+        with mock.patch.object(app.ci_sync, "installed_requirements",
+                               side_effect=["", "blob1"]):
+            app._update_in_process()
+        env.restart.assert_called_once()
+        self.assertIn("installed the dependencies of this checkout", env.text)
+        self.assertNotIn("applied no update", env.text)
+
+    def test_no_restart_when_the_record_did_not_change_or_is_missing(self):
+        for records in (["blob1", "blob1"], ["blob1", ""], ["", ""]):
+            with self.subTest(records=records):
+                env = _Env(self, heads=("aaa", "aaa"))
+                with mock.patch.object(app.ci_sync, "installed_requirements",
+                                       side_effect=records):
+                    app._update_in_process()
+                env.restart.assert_not_called()
+                self.assertIn("applied no update", env.text)
+
     def test_an_applied_update_with_the_lock_held_waits_for_the_free_rig(self):
         # The script moved HEAD, then another process took the lock.
         env = _Env(self, lock=None)
@@ -95,7 +117,7 @@ class UpdateFallbackTest(unittest.TestCase):
         env.restart.assert_not_called()
         env.release.assert_called_once_with(None)
         self.assertIn("the rig is in use (123 test_runner)", env.text)
-        self.assertIn("the code IS updated", env.text)
+        self.assertIn("the update IS applied", env.text)
         self.assertIn("restarts itself when the rig is free", env.text)
         self.assertIn(f"sudo systemctl restart {app.CTND_SERVICE}", env.text)
 
