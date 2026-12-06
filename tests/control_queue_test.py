@@ -338,9 +338,18 @@ class ControlQueueTest(unittest.TestCase):
                       "showControlQueue(queued, keys));", js)
         self.assertIn("const waits = queuedKeys.has(key) || unconfirmed.has(key);", js)
         self.assertIn("(waits && key in pendingToggle) ? !pendingToggle[key] : !shown", js)
-        self.assertIn("if (runBusy && !queuedKeys.has(key)) unconfirmed.add(key);", js)
+        self.assertIn("if (!queuedKeys.has(key)) unconfirmed.add(key);", js)
+        self.assertIn("if (result === 'queued' || result === 'replaced') return;", js)
         for key in ("`usb_power:${side}`", "`bootsel:${side}`", "`reset_board:${side}`"):
             self.assertIn(f"nextToggle({key},", js)
+            self.assertIn(f"', {key}, {{ side, ", js)          # sendToggle with the same key
+
+    def test_the_handlers_answer_the_page_with_the_result(self):
+        with mock.patch.object(app, "_submit_control", return_value="queued"):
+            self.assertEqual(app.on_usb_power({"side": "left", "on": False}), "queued")
+            self.assertEqual(app.on_bootsel({"side": "left", "asserted": True}), "queued")
+            self.assertEqual(app.on_reset_board({"side": "right", "asserted": False}), "queued")
+            self.assertEqual(app.on_set_handedness({"master_is_left": True}), "queued")
 
     def test_the_start_removes_the_pending_restart_file(self):
         import tempfile

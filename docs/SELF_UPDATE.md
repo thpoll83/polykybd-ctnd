@@ -122,7 +122,8 @@ and relative links were adjusted to suit a standalone file.
     refused connection (curl exit 7) means the service does not run, and the
     script restarts. ⚠️ A UI service that runs but never answers `/status` is
     therefore not restarted by the script: `sudo systemctl restart
-    polykybd-ctnd.service`. The
+    polykybd-ctnd.service`. When `var/restart-pending` cannot be written, the
+    script exits 1 and logs the same command: no later run would restart. The
     UI service removes `var/restart-pending` when it starts, so a restart by
     its own code watch is not followed by a second one. A click is counted
     from before its check of the rig lock, and the script holds the rig lock

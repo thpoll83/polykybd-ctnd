@@ -449,8 +449,12 @@ fi
 # can take minutes, and a manual control can have started since the first
 # request. The restart is then left to the next run (RESTART_PENDING).
 if manual_control_at_work; then
-    mkdir -p "$REPO_DIR/var" 2>/dev/null && : > "$RESTART_PENDING" 2>/dev/null \
-        || log "cannot write $RESTART_PENDING"
+    if ! { mkdir -p "$REPO_DIR/var" 2>/dev/null && : > "$RESTART_PENDING"; } 2>/dev/null; then
+        # Without the file a later run on an up-to-date checkout has nothing
+        # to do, and the service would keep the old code.
+        log "$MANUAL_WHY — not restarting $SERVICE now, and $RESTART_PENDING cannot be written: no later run restarts it. Restart by hand when the control has ended: sudo systemctl restart $SERVICE"
+        exit 1
+    fi
     log "$MANUAL_WHY — not restarting $SERVICE now; the next run restarts it"
     exit 0
 fi

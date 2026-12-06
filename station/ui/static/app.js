@@ -35,8 +35,6 @@ socket.on('status', ({ value }) => {
      Measure Perf (testing), Measure phase (measuring). */
   const ownRun = value.startsWith('flashing') || value === 'testing' || value === 'measuring';
   controlBtns.forEach(b => b.disabled = busy && !ownRun);
-  runBusy = ownRun;
-  if (!ownRun) unconfirmed.clear();
   document.getElementById('btn-stop-run').disabled = !ownRun;
   if (!busy) resultsEnded();
 });
@@ -50,10 +48,9 @@ socket.on('log', ({ msg }) => appendLog(msg));
    queued toggle must invert the queued value instead. */
 let queuedKeys = new Set();
 const pendingToggle = {};
-/* Clicked during a run of this UI, and not yet in a control_queue event: a
-   second click can come before that event. */
+/* Clicked, and the server has not said yet whether the click runs at once or
+   is queued: a second click can come before that answer. */
 const unconfirmed = new Set();
-let runBusy = false;
 
 function showControlQueue(queued, keys) {
   const el = document.getElementById('control-queue');
@@ -72,13 +69,22 @@ function nextToggle(key, shown) {
   const waits = queuedKeys.has(key) || unconfirmed.has(key);
   const next = (waits && key in pendingToggle) ? !pendingToggle[key] : !shown;
   pendingToggle[key] = next;
-  // During a run the server queues the click; its event comes later.
-  if (runBusy && !queuedKeys.has(key)) unconfirmed.add(key);
+  if (!queuedKeys.has(key)) unconfirmed.add(key);
   return next;
+}
+
+/* Send a toggle. The server answers "started", "queued" or "replaced". */
+function sendToggle(event, key, data) {
+  socket.emit(event, data, result => {
+    if (result === 'queued' || result === 'replaced') return;   // the control_queue event follows
+    unconfirmed.delete(key);
+    if (!queuedKeys.has(key)) delete pendingToggle[key];
+  });
 }
 
 socket.on('control_queue', ({ queued, keys }) => showControlQueue(queued, keys));
 socket.on('connect', () => {
+  unconfirmed.clear();   // an answer that was lost with the connection
   fetch('/status').then(r => r.json()).then(s => showControlQueue(s.queued_controls, s.queued_keys)).catch(() => {});
 });
 
@@ -378,13 +384,13 @@ function updateRunBtn(side, asserted) {
 function toggleBootsel(side) {
   const btn      = document.getElementById(`btn-bootsel-${side}`);
   const asserted = nextToggle(`bootsel:${side}`, btn.dataset.state === 'asserted');
-  socket.emit('bootsel', { side, asserted });
+  sendToggle('bootsel', `bootsel:${side}`, { side, asserted });
 }
 
 function toggleRun(side) {
   const btn      = document.getElementById(`btn-reset-${side}`);
   const asserted = nextToggle(`reset_board:${side}`, btn.dataset.state === 'asserted');
-  socket.emit('reset_board', { side, asserted });
+  sendToggle('reset_board', `reset_board:${side}`, { side, asserted });
 }
 
 function updateUsbBtn(side, state) {
@@ -399,7 +405,7 @@ function toggleUsb(side) {
   const btn = document.getElementById(`btn-usb-${side}`);
   // unknown → treat as off → turn on
   const on = nextToggle(`usb_power:${side}`, btn.dataset.state === 'on');
-  socket.emit('usb_power', { side, on });
+  sendToggle('usb_power', `usb_power:${side}`, { side, on });
 }
 
 /* Set the keyboard's handedness (EE_HANDS) so a half displays the correct side.

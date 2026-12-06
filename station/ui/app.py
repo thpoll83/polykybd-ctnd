@@ -2215,7 +2215,8 @@ def on_usb_power(data):
         finally:
             fc.cleanup()
 
-    _submit_control(f"usb_power:{side}", f"USB power {side} {'on' if on else 'off'}", _do)
+    # The result is the answer to the page (nextToggle() in app.js).
+    return _submit_control(f"usb_power:{side}", f"USB power {side} {'on' if on else 'off'}", _do)
 
 
 @socketio.on("bootsel")
@@ -2237,7 +2238,8 @@ def on_bootsel(data):
         finally:
             fc.cleanup()
 
-    _submit_control(f"bootsel:{side}",
+    # The result is the answer to the page (nextToggle() in app.js).
+    return _submit_control(f"bootsel:{side}",
                     f"BOOTSEL {side} {'asserted' if asserted else 'released'}", _do)
 
 
@@ -2260,7 +2262,8 @@ def on_reset_board(data):
         finally:
             fc.cleanup()
 
-    _submit_control(f"reset_board:{side}",
+    # The result is the answer to the page (nextToggle() in app.js).
+    return _submit_control(f"reset_board:{side}",
                     f"reset {side} {'asserted' if asserted else 'released'}", _do)
 
 
@@ -2280,7 +2283,8 @@ def on_set_handedness(data):
         except Exception as exc:
             emit_log(f"[ui] set-handedness error: {exc}")
 
-    _submit_control("set_handedness",
+    # The result is the answer to the page (nextToggle() in app.js).
+    return _submit_control("set_handedness",
                     f"handedness: USB half = {'left' if master_is_left else 'right'}", _do)
 
 

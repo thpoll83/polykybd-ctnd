@@ -297,7 +297,7 @@ class StopRunTest(unittest.TestCase):
 
         def body():
             started.set()          # _run_ctl names this action from before body()
-            release.wait(5)
+            release.wait()         # no limit: the finally below sets it
 
         self.start(body)
         try:

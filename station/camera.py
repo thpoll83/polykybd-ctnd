@@ -1412,6 +1412,10 @@ def measure_now(bin_path: str, log, settings: CameraSettings = SETTINGS,
                           "reason": f"the HID staging failed before the flash cue: {why}"},
                          "ui", fw=image_fw(bin_path))
     try:
+        # First until the recorder thread has ended: result() stops waiting
+        # after its time limit, and the caller would release the rig while
+        # the camera still records.
+        rec.wait_ended()
         recording = rec.result()
         res, master, slave = analyse_traces(recording, settings)
     except Exception as exc:

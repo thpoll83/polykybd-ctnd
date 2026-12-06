@@ -829,6 +829,25 @@ exit $rc
         self.assertEqual(self.restarts(), 1)
         self.assertFalse((self.repo / "var" / "restart-pending").exists())
 
+    def test_a_restart_that_cannot_be_recorded_is_reported(self):
+        """The restart is delayed and var/restart-pending cannot be written:
+        exit 1 and the command for the restart by hand, not "the next run"."""
+        self.commit("second")
+        self._status_answers(self.FREE, self.BUSY)
+        (self.repo / "var").mkdir(exist_ok=True)
+        # A directory at the path: the write fails. It is made after the
+        # script has looked for a pending restart (by the second request).
+        pending = self.repo / "var" / "restart-pending"
+        curl = self.bin / "curl"
+        curl.write_text(curl.read_text().replace(
+            "case $n in", f'[ "$n" = 0 ] || mkdir -p "{pending}"\ncase $n in'))
+        r = self.run_update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cannot be written: no later run restarts it", r.stdout)
+        self.assertIn("sudo systemctl restart polykybd-ctnd.service", r.stdout)
+        self.assertNotIn("the next run restarts it", r.stdout)
+        self.assertEqual(self.restarts(), 0)
+
     def test_a_pending_restart_waits_while_the_rig_lock_is_held(self):
         (self.repo / "var").mkdir(exist_ok=True)
         (self.repo / "var" / "restart-pending").write_text("")

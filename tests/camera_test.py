@@ -509,6 +509,7 @@ class MeasureNowSettingsCopyTest(unittest.TestCase):
             def __init__(self, settings, seconds=None):
                 seen["settings"] = settings
             def start(self): pass
+            def wait_ended(self): pass
             def result(self, timeout=60.0): return synth(0.0)
 
         def fake_stage(path, log, on_begin=None, **k):
@@ -636,6 +637,53 @@ class MeasureNowStagingFailedTest(unittest.TestCase):
             fw.stage_and_verify, camera.availability, camera.record = orig
         self.assertEqual(ended, ["recording", "returned"])
         self.assertEqual(joins, [None])
+
+    def test_a_recording_longer_than_the_limit_of_result_is_waited_for(self):
+        """The staging ended, the recording runs longer than the 60 s of
+        result(). measure_now() returns only when the recorder has ended.
+        The 60 s are simulated: a join with a time limit counts as timed out."""
+        import tempfile
+        import threading
+        from pathlib import Path
+        from unittest import mock
+        import station.fw_update as fw
+        orig = (fw.stage_and_verify, camera.availability, camera.record, camera.LAST_RESULT_PATH)
+        release, ended, joins = threading.Event(), [], []
+        real_join = threading.Thread.join
+
+        def fake_record(s=None, seconds=None, **k):
+            release.wait(5)
+            ended.append("recording")
+            return synth(0.0)
+
+        def join(thread, timeout=None):
+            joins.append(timeout)
+            if joins == [None]:
+                release.set()               # the recording ends only now
+            if timeout is None or release.is_set():
+                real_join(thread)
+
+        def fake_stage(path, log, on_begin=None, **k):
+            on_begin()
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fw.stage_and_verify = fake_stage
+            camera.availability = lambda s=None: (True, "fake camera")
+            camera.record = fake_record
+            camera.LAST_RESULT_PATH = Path(tmp) / "last.json"
+            try:
+                with mock.patch.object(threading.Thread, "join", join):
+                    out = camera.measure_now("fw.bin", lambda m: None,
+                                             CameraSettings.from_config({}))
+                ended.append("returned")
+            finally:
+                release.set()
+                (fw.stage_and_verify, camera.availability, camera.record,
+                 camera.LAST_RESULT_PATH) = orig
+        self.assertEqual(ended, ["recording", "returned"])
+        self.assertIsNone(joins[0])                     # the wait without a limit comes first
+        self.assertNotIn("recording did not finish", out.get("reason", ""))
 
     def test_a_staging_cut_before_begin_does_not_wait(self):
         import station.fw_update as fw
