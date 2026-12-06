@@ -1122,7 +1122,7 @@ def list_firmware_bins():
     else:
         rig_fd = None
         try:
-            rig_fd = rig_lock.try_acquire()
+            rig_fd = _try_rig_lock()
             if rig_fd is None:
                 note = "a CI job is running on the rig"
             else:
@@ -1223,6 +1223,7 @@ def camera_frame(index: int):
 @socketio.on("connect")
 def on_connect(_auth=None):
     socketio.emit("status",        {"value": _status["value"]})
+    _emit_rig_lock_problem()
     socketio.emit("usb_state",     dict(_usb_state))
     socketio.emit("bootsel_state", dict(_bootsel_state))
     socketio.emit("run_state",     dict(_run_state))
@@ -1559,7 +1560,7 @@ def _rig_used_by_a_run() -> str:
         return "an action of this UI"
     try:
         try:
-            fd = rig_lock.try_acquire()
+            fd = _try_rig_lock()
         except OSError:
             return ""
         if fd is None:
@@ -1637,7 +1638,7 @@ def _reserve_rig():
     if not _RIG_LOCK.acquire(blocking=False):
         return None
     try:
-        fd = rig_lock.try_acquire()
+        fd = _try_rig_lock()
     except BaseException as exc:
         _RIG_LOCK.release()
         if not isinstance(exc, OSError):
@@ -1729,11 +1730,70 @@ def _drain_control_queue() -> bool:
     return True
 
 
+# ── The rig lock file cannot be opened ────────────────────────────────────────
+# Flash, Run Tests, Measure Perf, the queued controls and the self-restart all
+# need var/rig.lock. When the file cannot be opened (an owner other than the
+# service user, a full or read-only card), each refusal writes one log line,
+# and the next line replaces it in the closed log drawer. So the UI also shows
+# a red banner above the tabs (app.js, 'rig_lock'). Every attempt to take the
+# lock sets or clears it, and _control_queue_loop() checks the file every
+# CODE_WATCH_INTERVAL_S, so the banner goes away without a click once the file
+# opens again.
+_rig_lock_problem = {"error": ""}
+_rig_lock_problem_lock = threading.Lock()
+
+
+def _emit_rig_lock_problem() -> None:
+    """Send the current state, for a browser that connects. Under the same
+    lock as a change, so this snapshot cannot overtake a newer state."""
+    with _rig_lock_problem_lock:
+        socketio.emit("rig_lock", {"error": _rig_lock_problem["error"],
+                                   "path": str(rig_lock.LOCK_PATH)})
+
+
+def _set_rig_lock_problem(error: str) -> None:
+    """Show the banner with ``error`` (the OSError text), or hide it with "".
+    Emits only when the value changes. The change and its emit are under one
+    lock, so the browser gets the changes in the order they were made. Never
+    raises: a caller can hold the rig lock descriptor, and an error here
+    must not keep it from being released or replace the caller's OSError."""
+    try:
+        with _rig_lock_problem_lock:
+            if _rig_lock_problem["error"] == error:
+                return
+            _rig_lock_problem["error"] = error
+            socketio.emit("rig_lock", {"error": error, "path": str(rig_lock.LOCK_PATH)})
+    except Exception:
+        _log.warning("could not send the rig lock state", exc_info=True)
+
+
+def _try_rig_lock():
+    """rig_lock.try_acquire(), which also sets or clears the banner. Raises
+    the OSError of a lock file that cannot be opened, as try_acquire() does."""
+    try:
+        fd = rig_lock.try_acquire()
+    except OSError as exc:
+        _set_rig_lock_problem(str(exc) or type(exc).__name__)
+        raise
+    _set_rig_lock_problem("")
+    return fd
+
+
+def _check_rig_lock_file() -> None:
+    """Open and close the lock file without taking the lock, and set or clear
+    the banner."""
+    _set_rig_lock_problem(rig_lock.check_open())
+
+
 def _control_queue_loop():
     """The check for a foreign holder: nothing in this process says when a CI
     job has released the rig lock. The same interval as the code watch."""
     while True:
         time.sleep(T.CODE_WATCH_INTERVAL_S)
+        try:
+            _check_rig_lock_file()
+        except Exception:
+            _log.warning("rig lock file check failed", exc_info=True)
         try:
             _drain_control_queue()
         except Exception:
@@ -1809,7 +1869,7 @@ def _restart_station(busy_log=None) -> str:
     keep_locks = False
     try:
         try:
-            rig_fd = rig_lock.try_acquire()
+            rig_fd = _try_rig_lock()
         except OSError as exc:
             # Not "failed": the code watch remembers a failed restart and does
             # not try again. Once the lock file can be opened, it restarts.
@@ -2172,7 +2232,7 @@ def _run_exclusive(what: str, busy_status: str, body) -> bool:
         return False
     # The cross-process lock: a CI job that starts now waits for it.
     try:
-        rig_fd = rig_lock.try_acquire()
+        rig_fd = _try_rig_lock()
     except OSError as exc:
         _RIG_LOCK.release()
         emit_log(f"[ui] cannot open the rig lock ({exc}) — {what} ignored")

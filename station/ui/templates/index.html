@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1024, initial-scale=1.0">
   <title>PolyKybd CTND</title>
-  <link rel="stylesheet" href="/static/style.css?v=23">
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body data-status="idle">
   <header>
@@ -22,6 +22,9 @@
           onclick="updateStation()">UPDATE</span>
     <span class="clock" id="clock"></span>
   </header>
+
+  <!-- Shown while var/rig.lock cannot be opened (app.js, 'rig_lock'). -->
+  <div id="lock-banner" role="alert" hidden></div>
 
   <!-- One tab per mode. showTab() in app.js switches the sections below and
        remembers the last tab in localStorage. -->
@@ -204,6 +207,6 @@
   <div id="wake-overlay" hidden><span class="hint">Touch to wake</span></div>
 
   <script src="/static/socket.io.min.js"></script>
-  <script src="/static/app.js?v=37"></script>
+  <script src="/static/app.js?v=38"></script>
 </body>
 </html>

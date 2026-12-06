@@ -680,6 +680,14 @@ and takes no lock.
   job waits. When the rig is taken again before the entry runs, the entry stays queued.
   When `var/rig.lock` cannot be opened, every queued entry is dropped, with one log line
   that names them: the UI's own lock would not keep a CI job away.
+- While `var/rig.lock` cannot be opened, the UI shows a red banner above the tabs with
+  the OSError, and the log lines `cannot open the rig lock` are red. Each attempt to
+  take the lock sets or clears the banner, and the control queue loop opens and closes
+  the file every `CODE_WATCH_INTERVAL_S` (30 s) without taking the lock
+  (`rig_lock.check_open()`). So the banner goes away without a click after the repair.
+  A queued control is dropped only when it is due to run and the file still cannot be
+  opened; a control that waits behind a CI job or a run of this UI runs after the
+  repair.
 - A queued control is dropped with a log line when the checkout is marked incomplete or
   its dependencies are not installed (the conditions that refuse a new run): click
   again after the repair. A control on a free rig is not checked this way.

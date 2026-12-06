@@ -26,6 +26,25 @@ setInterval(tick, 1000);
 socket.on('connect',    () => appendLog('[ws] connected'));
 socket.on('disconnect', () => appendLog('[ws] disconnected'));
 
+/* The rig lock file cannot be opened (app.py, _set_rig_lock_problem): every
+   rig action is refused, so a red banner stays above the tabs until the
+   station can open the file again. */
+socket.on('rig_lock', ({ error, path }) => {
+  const banner = document.getElementById('lock-banner');
+  banner.hidden = !error;
+  /* The OSError text names the path in most cases. */
+  const what = error.includes(path) ? error : `${path}: ${error}`;
+  banner.textContent = error
+    ? `Rig lock error, the lock file cannot be opened: ${what}. Flash, Run Tests, ` +
+      'Measure Perf and the station restart are refused. A queued control is ' +
+      'dropped when it is due to run. ' +
+      'Check the owner of the file and of its folder (ls -l), and the free ' +
+      'space on the card (df -h). This banner goes away within 30 s after ' +
+      'the file can be opened.'
+    : '';
+  placeCameraOverlay();   // the banner moves the camera image
+});
+
 socket.on('status', ({ value }) => {
   document.body.dataset.status = value;
   statusEl.textContent = value;
@@ -346,7 +365,9 @@ function toggleLog() { setLogOpen(document.getElementById('log-drawer').dataset.
 
 function clearLog() {
   logEl.textContent = '';
-  document.getElementById('log-last').textContent = '—';
+  const lastEl = document.getElementById('log-last');
+  lastEl.textContent = '—';
+  lastEl.classList.remove('log-error');
 }
 
 function copyLog() {
@@ -1601,10 +1622,22 @@ wakeLayer.addEventListener('click', () => { wakeLayer.hidden = true; armIdle(); 
 armIdle();
 
 /* ── Helpers ── */
+/* A log line about a rig lock file that cannot be opened is shown in red
+   (app.py: "cannot open the rig lock"). */
+const LOG_ERROR_RE = /cannot open the rig lock/;
+
 function appendLog(msg) {
-  logEl.textContent += msg + '\n';
+  const line = document.createElement('span');
+  line.textContent = msg + '\n';
+  const error = LOG_ERROR_RE.test(msg);
+  if (error) line.className = 'log-error';
+  logEl.appendChild(line);
   const last = msg.trim();
-  if (last) document.getElementById('log-last').textContent = last;
+  if (last) {
+    const lastEl = document.getElementById('log-last');
+    lastEl.textContent = last;
+    lastEl.classList.toggle('log-error', error);
+  }
   const panel = logEl.parentElement;
   panel.scrollTop = panel.scrollHeight;
 }
