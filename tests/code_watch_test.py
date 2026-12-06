@@ -135,6 +135,49 @@ class CodeWatchTest(unittest.TestCase):
         with mock.patch.object(app, "_update_unit_running", return_value=False):
             self.assertEqual(app._code_watch_once(), "restarted")
 
+    # ── a pip install on an unchanged checkout ────────────────────────────────
+
+    def _install_record(self, start, now):
+        app._code_watch["requirements"] = start
+        self._patch(app.ci_sync, "installed_requirements", mock.Mock(return_value=now))
+
+    def test_an_install_on_the_same_commit_restarts(self):
+        """A CI sync or the Update button installed the dependencies again on
+        an unchanged checkout: this process still has the old packages."""
+        self.head = OLD
+        app._code_watch["started"] = OLD
+        self._install_record("r1", "r2")
+        self.assertEqual(app._code_watch_once(), "restarted")
+        self.assertIn("the dependencies were installed again; the station restarts "
+                      "itself when the rig is free", self.text)
+        self.git_rc.assert_not_called()
+
+    def test_an_install_without_a_code_change_restarts(self):
+        self.diff_rc = 0                            # HEAD moved, station code did not
+        self._install_record("r1", "r2")
+        self.assertEqual(app._code_watch_once(), "restarted")
+        self.assertIn("the dependencies were installed again", self.text)
+
+    def test_the_same_or_a_missing_record_does_nothing(self):
+        self.head = OLD
+        for now in ("r1", ""):
+            with self.subTest(now=now):
+                self._install_record("r1", now)
+                self.assertEqual(app._code_watch_once(), "same")
+        self.restart.assert_not_called()
+
+    def test_a_failed_restart_is_remembered_per_install(self):
+        self.head = OLD
+        self.results = ["failed"]
+        self._install_record("r1", "r2")
+        self.assertEqual(app._code_watch_once(), "failed")
+        self.assertEqual(app._code_watch_once(), "failed")
+        self.restart.assert_called_once()
+        # A newer install is tried again.
+        self._install_record("r1", "r3")
+        self.results = ["restarted"]
+        self.assertEqual(app._code_watch_once(), "restarted")
+
     # ── no start commit (git gave none when the process started) ─────────────
 
     def test_without_a_start_commit_an_unmoved_head_becomes_the_baseline(self):
@@ -176,7 +219,10 @@ class StartCodeWatchTest(unittest.TestCase):
                         src.index("from station import"))
         self.assertLess(src.index("_LOADED_HEAD = _head_at_load()"),
                         src.index("from flask import"))
-        self.assertIn('_code_watch = {"started": _LOADED_HEAD,', src)
+        self.assertIn('_code_watch = {"started": _LOADED_HEAD, '
+                      '"requirements": _LOADED_REQUIREMENTS,', src)
+        self.assertLess(src.index("_LOADED_REQUIREMENTS = _requirements_at_load()"),
+                        src.index("from station import"))
         if (app.REPO_ROOT / ".git").exists():
             self.assertRegex(app._LOADED_HEAD, r"^[0-9a-f]{40}$")
 

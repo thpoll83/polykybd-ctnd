@@ -119,7 +119,8 @@ class UpdateFallbackTest(unittest.TestCase):
         self.assertIn("the rig is in use (123 test_runner)", env.text)
         self.assertIn("the update IS applied", env.text)
         self.assertIn("restarts itself when the rig is free", env.text)
-        self.assertIn(f"sudo systemctl restart {app.CTND_SERVICE}", env.text)
+        # The code watch also restarts after an install alone: no hand restart.
+        self.assertNotIn("restart by hand", env.text)
 
     def test_no_restart_during_a_ci_job(self):
         env = _Env(self, ci_job=True)

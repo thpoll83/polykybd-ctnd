@@ -283,21 +283,24 @@ class ControlQueueTest(unittest.TestCase):
         self.assertEqual(held[0], (7,))            # the reservation of the failed control
         self.assertFalse(app._RIG_LOCK.locked())
 
-    def test_a_queued_control_waits_while_the_lock_file_cannot_be_opened(self):
-        """The UI lock alone does not keep a CI job away: the entry is not
-        executed, the log says why (once), and it runs when the lock works."""
+    def test_queued_controls_are_dropped_when_the_lock_file_cannot_be_opened(self):
+        """The UI lock alone does not keep a CI job away: no entry is executed,
+        every entry leaves the queue, and one log line names them."""
         with app._RIG_LOCK:                        # a run of this UI
             app._submit_control("usb_power:left", "x", self.control("usb"))
+            app._submit_control("bootsel:left", "y", self.control("bootsel"))
         with mock.patch.object(app.rig_lock, "try_acquire", side_effect=OSError("denied")):
-            for _ in range(2):
-                app._drain_control_queue()
-                self.settle()
+            app._drain_control_queue()
+            self.settle()
+            app._drain_control_queue()             # nothing left: no second line
+            self.settle()
         self.assertEqual(self.ran, [])
-        self.assertEqual(app._queued_controls(), ["x"])
+        self.assertEqual(app._queued_controls(), [])
         self.assertFalse(app._RIG_LOCK.locked())
         self.assertEqual(self.text.count("cannot open the rig lock (denied) — the queued "
-                                         "controls wait"), 1)
-        app._drain_control_queue()
+                                         "controls are dropped: x, y."), 1)
+        # A new click after the lock works again runs.
+        app._submit_control("usb_power:left", "x", self.control("usb"))
         self.settle()
         self.assertEqual(self.ran, ["usb"])
 
