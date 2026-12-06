@@ -147,6 +147,12 @@ class UpdateFallbackTest(unittest.TestCase):
         env.restart.assert_not_called()
         self.assertIn("cannot open the rig lock", env.text)
 
+    def test_a_lock_that_cannot_be_opened_is_busy_not_failed(self):
+        """The code watch remembers "failed" and does not try again; after
+        "busy" it restarts once the lock file can be opened."""
+        _Env(self, lock=OSError("denied"))
+        self.assertEqual(app._restart_station(), "busy")
+
     def test_script_failure_does_not_restart(self):
         env = _Env(self, script_rc=1)
         app._update_in_process()

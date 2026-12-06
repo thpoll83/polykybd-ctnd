@@ -136,7 +136,8 @@ and relative links were adjusted to suit a standalone file.
     the queue. Such a click is lost at the restart (the service log names it).
     When the script could not open the lock file, a control that starts after
     the second request can still be cut off,
-  - it gets the rig lock without waiting,
+  - it gets the rig lock without waiting (a lock file it cannot open counts as
+    a rig in use: it tries again at the next check),
   - `var/checkout-broken` does not exist,
   - `var/requirements-installed` matches the checked-out `requirements.txt`.
 

@@ -1777,7 +1777,8 @@ def _restart_station(busy_log=None) -> str:
     ``busy_log`` receives the line that says why the rig is in use (default:
     the log panel).
 
-    Returns "busy" (nothing done, the rig is in use), "failed" (the restart
+    Returns "busy" (nothing done: the rig is in use, or the rig lock file
+    cannot be opened), "failed" (the restart
     command did not work), "timeout" (the command ran into its time limit;
     both locks stay held until systemd has no job for the unit, and a later
     call may try again), or "restarted" (the command returned; systemd
@@ -1797,8 +1798,11 @@ def _restart_station(busy_log=None) -> str:
         try:
             rig_fd = rig_lock.try_acquire()
         except OSError as exc:
-            log(f"[ui] cannot open the rig lock ({exc}) — not restarting {CTND_SERVICE}.")
-            return "failed"
+            # Not "failed": the code watch remembers a failed restart and does
+            # not try again. Once the lock file can be opened, it restarts.
+            busy_log(f"[ui] cannot open the rig lock ({exc}) — not restarting "
+                     f"{CTND_SERVICE} until {rig_lock.LOCK_PATH} can be opened.")
+            return "busy"
         if rig_fd is None:
             busy_log(f"[ui] the rig is in use ({rig_lock.holder() or 'holder unknown'}) — "
                 f"not restarting {CTND_SERVICE} now.")
