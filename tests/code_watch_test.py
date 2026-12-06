@@ -166,6 +166,17 @@ class CodeWatchTest(unittest.TestCase):
                 self.assertEqual(app._code_watch_once(), "same")
         self.restart.assert_not_called()
 
+    def test_a_lost_record_written_again_with_the_same_value_restarts(self):
+        """pip removes the record before it starts. A failed pip may have
+        changed packages; the next install writes the start value again."""
+        self.head = OLD
+        self._install_record("r1", "")
+        self.assertEqual(app._code_watch_once(), "same")
+        self.assertEqual(app._code_watch["requirements"], "")
+        app.ci_sync.installed_requirements.return_value = "r1"
+        self.assertEqual(app._code_watch_once(), "restarted")
+        self.assertIn("the dependencies were installed again", self.text)
+
     def test_a_failed_restart_is_remembered_per_install(self):
         self.head = OLD
         self.results = ["failed"]

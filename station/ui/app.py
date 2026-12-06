@@ -1915,11 +1915,17 @@ def _head_moved_since_start(reflog: Path | None = None) -> bool:
 def _requirements_changed() -> str:
     """The record of the last pip install when it differs from the one this
     process started with, else "". A record that is now missing is no
-    change: only a pip install that succeeded writes it."""
+    change: only a pip install that succeeded writes it. A missing record
+    also clears the start value: pip removes the record before it starts, so
+    a failed pip may have changed packages, and the next install that writes
+    the same record again must count as a change."""
     if "requirements" not in _code_watch:
         return ""
     now = ci_sync.installed_requirements(REPO_ROOT)
-    return now if now and now != _code_watch["requirements"] else ""
+    if not now:
+        _code_watch["requirements"] = ""
+        return ""
+    return now if now != _code_watch["requirements"] else ""
 
 
 def _code_changed() -> tuple[str, str, str, bool] | None:
