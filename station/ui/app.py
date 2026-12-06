@@ -35,13 +35,14 @@ def _head_at_load():
 def _read_install_record(path):
     """(record, missing) for var/requirements-installed. ``missing`` is True
     only when the read itself found no file: pip removes the record before it
-    starts. A read error, or a file that is not UTF-8, gives ("", False)."""
+    starts. An empty file gives ("", False). A read error, or a file that is
+    not UTF-8, gives (None, False)."""
     try:
         return path.read_text().strip(), False
     except FileNotFoundError:
         return "", True
     except (OSError, ValueError):
-        return "", False
+        return None, False
 
 
 def _requirements_at_load():
@@ -50,9 +51,9 @@ def _requirements_at_load():
     then. A later install changes the record, and the code watch sees it.
     None when the file exists but cannot be read: the code watch takes the
     first record it can read as the start value."""
-    record, missing = _read_install_record(
+    record, _missing = _read_install_record(
         Path(__file__).resolve().parents[2] / "var" / "requirements-installed")
-    return record if record or missing else None
+    return record
 
 
 _PROCESS_START = time.time()
@@ -1942,8 +1943,8 @@ def _requirements_changed() -> str:
         _forget_install_record()
         return ""
     if not now:
-        # A read error leaves the start value: the same record readable again
-        # is no install.
+        # A read error (None) leaves the start value: the same record readable
+        # again is no install. An empty file is a record being written.
         return ""
     if _code_watch["requirements"] is None:
         # The record could not be read at the start: take this one.

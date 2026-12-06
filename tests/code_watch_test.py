@@ -188,7 +188,7 @@ class CodeWatchTest(unittest.TestCase):
         is no install."""
         self.head = OLD
         self._install_record("r1", "")
-        self._set_record("", missing=False)
+        self._set_record(None, missing=False)
         self.assertEqual(app._code_watch_once(), "same")
         self.assertEqual(app._code_watch["requirements"], "r1")
         self._set_record("r1")
@@ -203,14 +203,23 @@ class CodeWatchTest(unittest.TestCase):
         self._set_record("r2")
         self.assertEqual(app._code_watch_once(), "restarted")
 
+    def test_only_a_read_error_at_the_start_gives_no_start_value(self):
+        for read, start in ((("", False), ""), (("", True), ""),
+                            ((None, False), None), (("r1", False), "r1")):
+            with self.subTest(read=read):
+                with mock.patch.object(app, "_read_install_record", return_value=read):
+                    self.assertEqual(app._requirements_at_load(), start)
+
     def test_the_read_reports_a_missing_record(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "requirements-installed"
             self.assertEqual(app._read_install_record(path), ("", True))
             path.write_text("r1\n")
             self.assertEqual(app._read_install_record(path), ("r1", False))
-            path.write_bytes(b"\xff")
+            path.write_text("")
             self.assertEqual(app._read_install_record(path), ("", False))
+            path.write_bytes(b"\xff")
+            self.assertEqual(app._read_install_record(path), (None, False))
 
     def test_a_failed_install_restart_is_tried_again_after_the_record_is_written_again(self):
         self.head = OLD
