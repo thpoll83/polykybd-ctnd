@@ -24,6 +24,18 @@ def _open(path: Path) -> int:
     return os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
 
 
+def check_open(path: Path = LOCK_PATH) -> str:
+    """"" when the lock file can be opened, else the text of the OSError.
+    Opens and closes the file without taking the lock. Closing this descriptor
+    does not release a lock that another descriptor holds: an flock belongs to
+    the open file description, not to the process."""
+    try:
+        os.close(_open(path))
+    except OSError as exc:
+        return str(exc) or type(exc).__name__
+    return ""
+
+
 def _mark_holder(fd: int) -> None:
     """Write who holds the lock into the file, for holder() (best effort)."""
     try:

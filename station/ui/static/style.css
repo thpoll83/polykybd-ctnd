@@ -325,6 +325,22 @@ main {
 
 /* ── Footer ── */
 /* ── Tabs ── */
+#lock-banner {
+  flex-shrink: 0;
+  padding: 10px 20px;
+  background: #5a1010;
+  color: #ffdada;
+  border-bottom: 2px solid #f44336;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  user-select: text;
+}
+#lock-banner[hidden] { display: none; }
+
+#log-output .log-error,
+#log-last.log-error { color: #ff6b6b; font-weight: 700; }
+
 #tabs {
   display: flex;
   gap: 4px;
