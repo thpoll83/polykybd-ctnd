@@ -32,15 +32,27 @@ def _head_at_load():
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else None
 
 
+def _read_install_record(path):
+    """(record, missing) for var/requirements-installed. ``missing`` is True
+    only when the read itself found no file: pip removes the record before it
+    starts. A read error, or a file that is not UTF-8, gives ("", False)."""
+    try:
+        return path.read_text().strip(), False
+    except FileNotFoundError:
+        return "", True
+    except (OSError, ValueError):
+        return "", False
+
+
 def _requirements_at_load():
     """The record of the last pip install (var/requirements-installed) when this
     process starts. The packages this process imports are the ones installed by
-    then. A later install changes the record, and the code watch sees it."""
-    path = Path(__file__).resolve().parents[2] / "var" / "requirements-installed"
-    try:
-        return path.read_text().strip()
-    except (OSError, ValueError):
-        return ""
+    then. A later install changes the record, and the code watch sees it.
+    None when the file exists but cannot be read: the code watch takes the
+    first record it can read as the start value."""
+    record, missing = _read_install_record(
+        Path(__file__).resolve().parents[2] / "var" / "requirements-installed")
+    return record if record or missing else None
 
 
 _PROCESS_START = time.time()
@@ -1925,16 +1937,17 @@ def _requirements_changed() -> str:
     the same record again must count as a change."""
     if "requirements" not in _code_watch:
         return ""
-    now = ci_sync.installed_requirements(REPO_ROOT)
+    now, missing = _read_install_record(REQ_INSTALLED)
+    if missing:
+        _forget_install_record()
+        return ""
     if not now:
-        # Only a record that does not exist was removed by pip. A read error
-        # leaves the start value: the same record readable again is no install.
-        try:
-            os.lstat(REQ_INSTALLED)
-        except FileNotFoundError:
-            _forget_install_record()
-        except OSError:
-            pass
+        # A read error leaves the start value: the same record readable again
+        # is no install.
+        return ""
+    if _code_watch["requirements"] is None:
+        # The record could not be read at the start: take this one.
+        _code_watch["requirements"] = now
         return ""
     return now if now != _code_watch["requirements"] else ""
 

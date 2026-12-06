@@ -104,8 +104,8 @@ and relative links were adjusted to suit a standalone file.
   value it read at its start, so a pip install on an unchanged checkout (by a CI
   sync or the Update button) restarts it too. pip removes the record before it
   starts, so a record file that does not exist clears the start value (a file
-  it cannot read does not): the next install counts
-  as a change, also when it writes the same value, and a restart that failed
+  it cannot read does not; a record it cannot read at its start is replaced
+  by the first one it can read): the next install counts as a change, also when it writes the same value, and a restart that failed
   for the earlier install is tried again. When the commits differ in
   `station/` or `requirements.txt`, or the install record changed, it runs `sudo -n systemctl restart polykybd-ctnd.service`, but only when all
   of these hold:

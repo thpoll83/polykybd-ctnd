@@ -45,12 +45,6 @@ class CodeWatchTest(unittest.TestCase):
         self._patch(app, "_code_watch", {"started": OLD, "announced": None,
                                          "failed": None, "not_service": False})
         self._patch(app, "_update_state", {"state": "current"})
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        # Does not exist: a record that installed_requirements() reads as ""
-        # was removed. A test that needs a read error creates the file.
-        self.record = Path(tmp.name) / "requirements-installed"
-        self._patch(app, "REQ_INSTALLED", self.record)
         self._patch(app, "_git", lambda *a, **k: self.head)
         self.git_rc = self._patch(app, "_git_rc", mock.Mock(side_effect=lambda *a, **k: self.diff_rc))
         self.in_service = self._patch(app, "_in_station_service", mock.Mock(return_value=True))
@@ -145,7 +139,13 @@ class CodeWatchTest(unittest.TestCase):
 
     def _install_record(self, start, now):
         app._code_watch["requirements"] = start
-        self._patch(app.ci_sync, "installed_requirements", mock.Mock(return_value=now))
+        self._set_record(now)
+
+    def _set_record(self, now, missing=None):
+        """What the read of var/requirements-installed gives. By default ""
+        is a file that does not exist; missing=False makes it a read error."""
+        self._patch(app, "_read_install_record", mock.Mock(
+            return_value=(now, now == "" if missing is None else missing)))
 
     def test_an_install_on_the_same_commit_restarts(self):
         """A CI sync or the Update button installed the dependencies again on
@@ -179,31 +179,47 @@ class CodeWatchTest(unittest.TestCase):
         self._install_record("r1", "")
         self.assertEqual(app._code_watch_once(), "same")
         self.assertEqual(app._code_watch["requirements"], "")
-        app.ci_sync.installed_requirements.return_value = "r1"
+        self._set_record("r1")
         self.assertEqual(app._code_watch_once(), "restarted")
         self.assertIn("the dependencies were installed again", self.text)
 
     def test_a_record_that_cannot_be_read_keeps_the_start_value(self):
-        """installed_requirements() also gives "" for a read error. The file
-        exists, so pip did not remove it: the same record readable again is
-        no install."""
+        """A read error is no removal by pip: the same record readable again
+        is no install."""
         self.head = OLD
-        self.record.write_text("r1")
         self._install_record("r1", "")
+        self._set_record("", missing=False)
         self.assertEqual(app._code_watch_once(), "same")
         self.assertEqual(app._code_watch["requirements"], "r1")
-        app.ci_sync.installed_requirements.return_value = "r1"
+        self._set_record("r1")
         self.assertEqual(app._code_watch_once(), "same")
         self.restart.assert_not_called()
+
+    def test_a_record_unreadable_at_the_start_takes_the_first_readable_one(self):
+        self.head = OLD
+        self._install_record(None, "r1")
+        self.assertEqual(app._code_watch_once(), "same")
+        self.assertEqual(app._code_watch["requirements"], "r1")
+        self._set_record("r2")
+        self.assertEqual(app._code_watch_once(), "restarted")
+
+    def test_the_read_reports_a_missing_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "requirements-installed"
+            self.assertEqual(app._read_install_record(path), ("", True))
+            path.write_text("r1\n")
+            self.assertEqual(app._read_install_record(path), ("r1", False))
+            path.write_bytes(b"\xff")
+            self.assertEqual(app._read_install_record(path), ("", False))
 
     def test_a_failed_install_restart_is_tried_again_after_the_record_is_written_again(self):
         self.head = OLD
         self.results = ["failed"]
         self._install_record("r1", "r2")
         self.assertEqual(app._code_watch_once(), "failed")
-        app.ci_sync.installed_requirements.return_value = ""      # pip runs again
+        self._set_record("")      # pip runs again
         self.assertEqual(app._code_watch_once(), "same")
-        app.ci_sync.installed_requirements.return_value = "r2"    # and succeeds
+        self._set_record("r2")    # and succeeds
         self.results = ["restarted"]
         self.assertEqual(app._code_watch_once(), "restarted")
         self.assertEqual(self.restart.call_count, 2)

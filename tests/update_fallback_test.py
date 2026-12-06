@@ -98,6 +98,8 @@ class UpdateFallbackTest(unittest.TestCase):
                 app._update_in_process()
                 env.restart.assert_not_called()
                 self.assertIn("restarts itself when the rig is free", env.text)
+            with mock.patch.object(app, "_read_install_record",
+                                   return_value=("blob1", False)):
                 self.assertEqual(app._requirements_changed(), "blob1")
 
     def test_an_install_on_an_unchanged_checkout_restarts(self):
