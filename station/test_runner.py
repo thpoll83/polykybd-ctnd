@@ -13,6 +13,7 @@ from . import camera
 from . import status_watch
 from . import apply_cue
 from . import cue_checks
+from . import stop_points
 from .fw_update import stage_and_verify, apply_staged, caps_from_image
 from .uf2 import uf2_file_to_bin, Uf2Error
 from .hil_tests import (begin_session, parse_device_caps, skip_reason, measure_split_link,
@@ -561,7 +562,8 @@ class TestRunner:
             except Exception:
                 pass
             finally:
-                self._apply_cue_release(rec_bg, pause)
+                with stop_points.held():
+                    self._apply_cue_release(rec_bg, pause)
             return
         try:
             rec = rec_bg.result(timeout=apply_cue.RECORDER_MAX_S + 10)
@@ -571,7 +573,8 @@ class TestRunner:
             self.log(f"[apply-cue] recording failed: {exc}")
             return
         finally:
-            self._apply_cue_release(rec_bg, pause)
+            with stop_points.held():
+                self._apply_cue_release(rec_bg, pause)
         # Times against FW_UP_APPLY are measured from this recording's first
         # frame, seen within 10 ms of its write.
         t_rel = (t_apply - t_first) * 1000.0
@@ -669,14 +672,15 @@ class TestRunner:
                     self._raw.send(bytes([POLY_CHANNEL, 0x2B]), attempts=1)   # reboot
                     rec = rec_bg.result(timeout=apply_cue.RECORDER_MAX_S + 10)
                 finally:
-                    # Every way out, inside the pause: wait (bounded) for a recorder
-                    # that still runs, then stop the watch if it outlived the wait.
-                    if rec_bg.alive():
-                        try:
-                            rec_bg.result(timeout=apply_cue.RECORDER_MAX_S + 10)
-                        except Exception:
-                            pass
-                    self._stop_watch_if_recording(rec_bg)
+                    with stop_points.held():
+                        # Every way out, inside the pause: wait (bounded) for a recorder
+                        # that still runs, then stop the watch if it outlived the wait.
+                        if rec_bg.alive():
+                            try:
+                                rec_bg.result(timeout=apply_cue.RECORDER_MAX_S + 10)
+                            except Exception:
+                                pass
+                        self._stop_watch_if_recording(rec_bg)
         except Exception as exc:
             self.log(f"[test] SKIP: {name} — {exc}")
             self.wait_for_master_ready()
@@ -890,7 +894,8 @@ class TestRunner:
                 time.sleep(5)
                 self.wait_for_master_ready()
             finally:
-                self._apply_cue_report(cue, t_apply)   # releases the status watch
+                with stop_points.held():
+                    self._apply_cue_report(cue, t_apply)   # releases the status watch
             # Reattach BEFORE the banner and link checks below — both read the
             # console, and it has been stopped since before BEGIN.
             console_live = self._reattach_console() if console else False
@@ -1394,36 +1399,37 @@ class TestRunner:
             return {"name": "reboot persistence (EEPROM survives a power cycle)",
                     "status": "fail", "error": str(exc)}
         finally:
-            # Put the rig back the way it was, whichever branch we left by — and
-            # flush again, or the restore itself would only live in RAM.
-            if self._idle_style() != original:
-                restored = self._set_idle_style(original) and self._save_eeprom()
-                self.log(f"[runner] restore idle style {original}: "
-                         + ("ok" if restored else "FAILED — the rig keeps the test "
-                            "value until someone sets it back"))
-            if place0 is not None and self._glyph_placement() != place0:
-                restored = self._set_glyph_placement(place0) and self._save_eeprom()
-                self.log(f"[runner] restore glyph-script placement {place0}: "
-                         + ("ok" if restored else "FAILED — the rig keeps the test "
-                            "value until someone sets it back"))
-            if terms0 is not None and self._tap_terms() != terms0:
-                restored = self._set_tap_terms(*terms0) and self._save_eeprom()
-                self.log(f"[runner] restore tap terms {terms0}: "
-                         + ("ok" if restored else "FAILED — the rig keeps the test "
-                            "value until someone sets it back"))
-            # Whenever this run wrote the slot, not only when RAM differs: a board
-            # that drops the records at reset can show the original in RAM while
-            # the test record is still in flash.
-            if combo_written:
-                restored = self._set_combo_slot(combo0, need_other_half)
-                self.log(f"[runner] restore combo {combo0}: "
-                         + ("ok" if restored else "FAILED — the rig keeps the test "
-                            "value until someone sets it back"))
-            if as0 is not None and self._auto_shift() != as0:
-                restored = self._set_auto_shift(*as0) and self._save_eeprom()
-                self.log(f"[runner] restore auto shift {as0}: "
-                         + ("ok" if restored else "FAILED — the rig keeps the test "
-                            "value until someone sets it back"))
+            with stop_points.held():
+                # Put the rig back the way it was, whichever branch we left by — and
+                # flush again, or the restore itself would only live in RAM.
+                if self._idle_style() != original:
+                    restored = self._set_idle_style(original) and self._save_eeprom()
+                    self.log(f"[runner] restore idle style {original}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
+                if place0 is not None and self._glyph_placement() != place0:
+                    restored = self._set_glyph_placement(place0) and self._save_eeprom()
+                    self.log(f"[runner] restore glyph-script placement {place0}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
+                if terms0 is not None and self._tap_terms() != terms0:
+                    restored = self._set_tap_terms(*terms0) and self._save_eeprom()
+                    self.log(f"[runner] restore tap terms {terms0}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
+                # Whenever this run wrote the slot, not only when RAM differs: a board
+                # that drops the records at reset can show the original in RAM while
+                # the test record is still in flash.
+                if combo_written:
+                    restored = self._set_combo_slot(combo0, need_other_half)
+                    self.log(f"[runner] restore combo {combo0}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
+                if as0 is not None and self._auto_shift() != as0:
+                    restored = self._set_auto_shift(*as0) and self._save_eeprom()
+                    self.log(f"[runner] restore auto shift {as0}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
 
     def suspend_wake_eden(self) -> dict:
         """USB-suspend the master while Eden runs on core1, wake it, and check that
@@ -1561,37 +1567,38 @@ class TestRunner:
             self.log(f"[test] FAIL: {name}: {exc}")
             return {"name": name, "status": "fail", "error": str(exc)}
         finally:
-            if suspender is not None:
+            with stop_points.held():
+                if suspender is not None:
+                    try:
+                        suspender.resume()
+                    except Exception as exc:
+                        self.log(f"[runner] suspend/wake: resume FAILED ({exc}); the "
+                                 "master may stay suspended until it is replugged")
                 try:
-                    suspender.resume()
-                except Exception as exc:
-                    self.log(f"[runner] suspend/wake: resume FAILED ({exc}); the "
-                             "master may stay suspended until it is replugged")
-            try:
-                self._raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]))
-            except Exception:
-                pass
-            if os_state is not None:
-                # Pin the original active OS first: auto mode keeps whatever pin
-                # is stored, which would otherwise stay the test's last one.
-                os_value, os_auto = os_state
-                try:
-                    os_ok = pin_os(self._raw, os_value) and (
-                        not os_auto or engage_os_auto(self._raw))
-                except Exception as exc:
-                    os_ok = False
-                    self.log(f"[runner] restore OS setting raised: {exc}")
-                self.log(f"[runner] restore OS setting {os_value}"
-                         + (" (auto)" if os_auto else " (pinned)") + ": "
-                         + ("ok" if os_ok else "FAILED — the rig keeps a pinned test "
-                            "OS until someone sets it back"))
-            # Restore whenever the park ran: EEPROM then holds style 0 whatever the
-            # RAM style reads, so comparing RAM alone could skip a needed restore.
-            if parked or self._idle_style() != original:
-                restored = self._set_idle_style(original) and self._save_eeprom()
-                self.log(f"[runner] restore idle style {original}: "
-                         + ("ok" if restored else "FAILED — the rig keeps the test "
-                            "value until someone sets it back"))
+                    self._raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]))
+                except Exception:
+                    pass
+                if os_state is not None:
+                    # Pin the original active OS first: auto mode keeps whatever pin
+                    # is stored, which would otherwise stay the test's last one.
+                    os_value, os_auto = os_state
+                    try:
+                        os_ok = pin_os(self._raw, os_value) and (
+                            not os_auto or engage_os_auto(self._raw))
+                    except Exception as exc:
+                        os_ok = False
+                        self.log(f"[runner] restore OS setting raised: {exc}")
+                    self.log(f"[runner] restore OS setting {os_value}"
+                             + (" (auto)" if os_auto else " (pinned)") + ": "
+                             + ("ok" if os_ok else "FAILED — the rig keeps a pinned test "
+                                "OS until someone sets it back"))
+                # Restore whenever the park ran: EEPROM then holds style 0 whatever the
+                # RAM style reads, so comparing RAM alone could skip a needed restore.
+                if parked or self._idle_style() != original:
+                    restored = self._set_idle_style(original) and self._save_eeprom()
+                    self.log(f"[runner] restore idle style {original}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
 
     def _suspend_round(self, n: int, suspender) -> None:
         """One idle-Eden → suspend → wake round. Raises on a failed round."""

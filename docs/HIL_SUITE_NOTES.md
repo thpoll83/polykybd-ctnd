@@ -657,6 +657,85 @@ UI refuses its rig actions (Flash, Run Tests, Measure Perf) and skips the runnin
 query. On 2026-11-26 a UI action during a HIL job left a staging session open, which failed
 the combos and FW_CHUNK tests.
 
+The CI sync (`python -m station.ci_sync`) changes the code that all of these run. The
+firmware workflow calls it after a follow-up change in `qmk_firmware`; until then the
+workflow's sync step runs without the lock. It
+takes the same lock, waits for it at most 15 min, and fails the job when the lock is still
+held. `scripts/self-update.sh` takes the lock without waiting and also skips its run while
+a `Runner.Worker` process exists. The UI service restarts itself after the sync changed its
+code, when the rig is free. Detail: [`SELF_UPDATE.md`](SELF_UPDATE.md).
+
+**Manual controls during a run are queued.** A click on USB power, BOOTSEL, reset or
+handedness while a run uses the rig is stored and executed
+after the run, not at once and not refused (`_submit_control()` in `station/ui/app.py`).
+"A run uses the rig" means: this UI runs Flash, Run Tests or Measure Perf, or another
+process holds `var/rig.lock` (a CI job, the CI sync, the updater), or a CI job runs on
+the rig. A CI job counts from its start to its end (`_ci_job_on_rig()`), also between
+two of its steps, when nothing holds the lock. On a free rig the control runs at once
+and takes no lock.
+
+- A queued control holds the rig while it runs: the UI's own lock and `var/rig.lock`,
+  both taken without waiting before the entry leaves the queue (`_reserve_rig()`). A
+  run that is requested during a queued control is refused with `rig busy`, and a CI
+  job waits. When the rig is taken again before the entry runs, the entry stays queued.
+  It also stays queued while `var/rig.lock` cannot be opened (one log line says so):
+  the UI's own lock would not keep a CI job away.
+- A queued control is dropped with a log line when the checkout is marked incomplete or
+  its dependencies are not installed (the conditions that refuse a new run): click
+  again after the repair. A control on a free rig is not checked this way.
+- ⚠️ A control that runs at once holds no lock. A run or a CI job that starts during
+  it is not delayed.
+
+- The log says `queued: <control> runs after the current run`, and `GET /status` lists
+  the waiting controls in `queued_controls`.
+- There is one entry per control and side. A second click on the same control replaces
+  the entry (for USB power the last requested state is kept) and keeps its place. The
+  entries run in the order of their first click.
+- The queue is drained at the end of the UI's own action. For a CI job or another
+  holder of the lock the UI checks every `CODE_WATCH_INTERVAL_S` (30 s), so a queued
+  control can start up to 30 s after the CI job ended or the lock was released.
+- While a control waits or runs, `manual_action` in `GET /status` is true: the updater
+  skips its tick and the UI service does not restart itself.
+- The queue is in memory. A click that still waits when the UI service stops is lost;
+  the service log names it.
+- ⚠️ A queued control cannot recover a run that hangs: it waits for that run. Stop the
+  run first: **Stop run** for an action of this UI (below); for a CI job, cancel it on
+  GitHub; for another process that holds the lock, `sudo fuser -v var/rig.lock`, then
+  end that process.
+- A CI job does not hold the lock between two of its steps. A click in such a gap is
+  queued and runs after the job ended.
+
+**Stop run.** The button stops the action that this UI started: Flash, Run Tests,
+Measure Perf or Measure phase (`on_stop_run()` in `station/ui/app.py`). It is enabled
+while such an action runs.
+
+- These actions run inside the UI process, on one worker thread. The stop is delivered
+  at the worker's next log line, not in the middle of a call. Then the action's own
+  cleanup runs, the status goes back to `idle` with the line `stopped by the user`, the
+  locks are released, and the queued controls run.
+- A command that runs at the moment of the click is waited for, and the rig stays
+  locked until it has ended (the rule of `station/timeouts.py`). A firmware load that
+  still runs after `PICOTOOL_LOAD_TIMEOUT_S` (300 s) gets SIGTERM at that point; the
+  wait after that has no limit. When the command does not end on SIGTERM, the log
+  names it with the line `To end it by hand: sudo kill <pid>`. Stop run does not end
+  that wait.
+- The restore code of a test is not cut: a stop that arrives while a test puts a
+  setting back (the `finally` blocks in `station/hil_tests.py` and
+  `station/test_runner.py`, wrapped in `stop_points.held()`) is delivered at the first
+  log line after it. `tests/stop_run_test.py` fails for a `finally` block in these two
+  files that logs and is not wrapped.
+- A stopped Measure phase waits for a camera recording that has started (at most the
+  recording's own limit) before the rig is released.
+- A step that writes no log line cannot be stopped before it ends. Measure phase does
+  its work on the camera thread, so it stops only at its end.
+- After a stopped Flash the half can be in BOOTSEL mode or without complete firmware:
+  flash it again. After a stopped Run Tests or Measure Perf the keyboard can be in the
+  state of the step that was cut: flash both halves, or reset them. The log line says
+  this.
+- A second click while the action stops is ignored with a log line.
+- The UI cannot stop a run of another process (a CI job, the updater). The answer names
+  the holder; cancel a CI run on GitHub. The UI ends no foreign process.
+
 The lock file holds the holder's PID and program; a refusal names it. If no CI job runs
 and the UI still reports the rig held, `sudo fuser -v var/rig.lock` shows the process.
 

@@ -125,12 +125,34 @@ class LsusbFailureTest(unittest.TestCase):
 class PicotoolCallTest(unittest.TestCase):
     def test_load_and_reboot_both_target_the_device(self):
         calls = []
-        with mock.patch.object(subprocess, "run", side_effect=lambda cmd, **k: calls.append(cmd)):
+        limits = []
+
+        def fake(cmd, timeout, **k):
+            calls.append(cmd)
+            limits.append(timeout)
+
+        with mock.patch.object(flash, "run_bounded", side_effect=fake):
             flash.FlashController()._flash_with_picotool("fw.uf2", lambda *_: None, (1, 18))
+        self.assertEqual(limits, [flash.PICOTOOL_LOAD_TIMEOUT_S,
+                                  flash.PICOTOOL_REBOOT_TIMEOUT_S])
         self.assertEqual(calls, [
             ["sudo", "picotool", "load", "fw.uf2", "--update", "--bus", "1", "--address", "18"],
             ["sudo", "picotool", "reboot", "--bus", "1", "--address", "18"],
         ])
+
+    def test_a_picotool_that_does_not_end_is_a_flash_error(self):
+        with mock.patch.object(flash, "run_bounded",
+                               side_effect=subprocess.TimeoutExpired("picotool", 1)):
+            with self.assertRaisesRegex(RuntimeError, "picotool load did not end"):
+                flash.FlashController()._flash_with_picotool("fw.uf2", lambda *_: None)
+
+    def test_a_uhubctl_that_does_not_answer(self):
+        f = flash.FlashController()
+        with mock.patch.object(flash, "run_bounded",
+                               side_effect=subprocess.TimeoutExpired("uhubctl", 1)):
+            with self.assertRaisesRegex(RuntimeError, "uhubctl gave no answer"):
+                f.usb_power("left", True, log=lambda *_: None)
+            self.assertIsNone(f.query_usb_state("left"))
 
     def test_flash_passes_the_device_it_waited_for(self):
         f = FakeFlasher([{(1, 14)}, {(1, 14), (1, 18)}])

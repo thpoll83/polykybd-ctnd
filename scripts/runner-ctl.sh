@@ -59,7 +59,11 @@ esac
 # Discover the unit rather than accepting one. Same query register-runner.sh's
 # find_runner_unit() uses, so both agree on which unit is "the" runner. A rig
 # only ever has one registered.
-unit="$(systemctl list-units --all --no-legend --plain --type=service \
+# The query has a time limit too (SYSTEMCTL_QUERY_TIMEOUT_S in
+# station/timeouts.py). Without an answer no unit is found and the script ends
+# with the message below.
+readonly SYSTEMCTL_QUERY_TIMEOUT_S=10
+unit="$(timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl list-units --all --no-legend --plain --type=service \
             'actions.runner.*' 2>/dev/null | awk 'NR==1{print $1}' || true)"
 
 if [[ -z "$unit" ]]; then
@@ -76,4 +80,12 @@ if [[ ! "$unit" =~ ^actions\.runner\.[A-Za-z0-9_.@-]+\.service$ ]]; then
     exit 1
 fi
 
-exec systemctl "$action" "$unit"
+# A time limit, so a systemctl that hangs cannot block the caller without end.
+# It is set here because this script runs as root: the station user cannot kill
+# a root process, so a limit on the caller's side would not stop it. systemd
+# waits up to 90 s (its default stop timeout) for the old process. The same
+# value as SERVICE_RESTART_TIMEOUT_S in station/timeouts.py
+# (tests/timeouts_test.py compares them). Exit code 124 means the limit was reached.
+readonly SERVICE_RESTART_TIMEOUT_S=120
+
+exec timeout "$SERVICE_RESTART_TIMEOUT_S" systemctl "$action" "$unit"

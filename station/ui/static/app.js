@@ -7,10 +7,14 @@ const statusEl  = document.getElementById('status-text');
 const clockEl   = document.getElementById('clock');
 const actionBtns = [
   'btn-flash-left', 'btn-flash-right', 'btn-run', 'btn-reregister', 'btn-restart',
+  'btn-perf',         'btn-measure-phase',
+].map(id => document.getElementById(id));
+/* The manual controls. During a flash or a test run they stay enabled: the
+   station queues the click and runs it after the run (app.py, _submit_control). */
+const controlBtns = [
   'btn-usb-left',     'btn-bootsel-left',  'btn-reset-left',
   'btn-usb-right',    'btn-bootsel-right', 'btn-reset-right',
   'btn-hand-left',    'btn-hand-right',
-  'btn-perf',         'btn-measure-phase',
 ].map(id => document.getElementById(id));
 
 /* ── Clock ── */
@@ -27,10 +31,68 @@ socket.on('status', ({ value }) => {
   statusEl.textContent = value;
   const busy = value !== 'idle' && value !== 'error';
   actionBtns.forEach(b => b.disabled = busy);
+  /* An action of this UI: Flash (flashing-left, flashing-right), Run Tests and
+     Measure Perf (testing), Measure phase (measuring). */
+  const ownRun = value.startsWith('flashing') || value === 'testing' || value === 'measuring';
+  controlBtns.forEach(b => b.disabled = busy && !ownRun);
+  document.getElementById('btn-stop-run').disabled = !ownRun;
   if (!busy) resultsEnded();
 });
 
 socket.on('log', ({ msg }) => appendLog(msg));
+
+/* The manual controls that were clicked during a run and wait for its end. */
+/* The controls that wait in the server's queue (keys like "usb_power:left"),
+   and the value each one was last clicked to. A toggle reads the displayed
+   state, and that only changes when the control has run: a second click on a
+   queued toggle must invert the queued value instead. */
+let queuedKeys = new Set();
+const pendingToggle = {};
+/* Clicked, and the server has not said yet whether the click runs at once or
+   is queued: a second click can come before that answer. */
+const unconfirmed = new Set();
+/* Per control: the clicks that were sent and have no answer yet. */
+const awaited = {};
+
+function showControlQueue(queued, keys) {
+  const el = document.getElementById('control-queue');
+  const list = Array.isArray(queued) ? queued : [];
+  el.hidden = list.length === 0;
+  el.textContent = list.length ? `Queued, runs after the current run: ${list.join(', ')}` : '';
+  queuedKeys = new Set(Array.isArray(keys) ? keys : []);
+  queuedKeys.forEach(k => unconfirmed.delete(k));
+  Object.keys(pendingToggle).forEach(k => {
+    if (!queuedKeys.has(k) && !unconfirmed.has(k)) delete pendingToggle[k];
+  });
+}
+
+/* The value a click on a toggle asks for. */
+function nextToggle(key, shown) {
+  const waits = queuedKeys.has(key) || unconfirmed.has(key);
+  const next = (waits && key in pendingToggle) ? !pendingToggle[key] : !shown;
+  pendingToggle[key] = next;
+  if (!queuedKeys.has(key)) unconfirmed.add(key);
+  return next;
+}
+
+/* Send a toggle. The server answers "started", "queued" or "replaced". */
+function sendToggle(event, key, data) {
+  awaited[key] = (awaited[key] || 0) + 1;
+  socket.emit(event, data, result => {
+    awaited[key] = Math.max(0, (awaited[key] || 0) - 1);
+    if (result === 'queued' || result === 'replaced') return;   // the control_queue event follows
+    if (awaited[key] > 0) return;   // a later click on this control still waits for its answer
+    unconfirmed.delete(key);
+    if (!queuedKeys.has(key)) delete pendingToggle[key];
+  });
+}
+
+socket.on('control_queue', ({ queued, keys }) => showControlQueue(queued, keys));
+socket.on('connect', () => {
+  unconfirmed.clear();   // an answer that was lost with the connection
+  Object.keys(awaited).forEach(k => delete awaited[k]);
+  fetch('/status').then(r => r.json()).then(s => showControlQueue(s.queued_controls, s.queued_keys)).catch(() => {});
+});
 
 socket.on('ci_status', ({ running, url }) => {
   const badge = document.getElementById('ci-badge');
@@ -166,6 +228,13 @@ function flashSide(side) {
 /* The Extended toggle adds the slow tier (animation, idle engage + Eden
    screensaver, split-link soak, reboot power cycle) — roughly a minute more, for
    a release or a change big enough to want it. Off by default, like CI. */
+/* Stop the action this UI started. The station stops it at its next step and
+   waits for a command that runs (app.py, on_stop_run). */
+function stopRun() {
+  openLog();
+  socket.emit('stop_run', {});
+}
+
 function runTests() {
   const left  = document.getElementById('left-fw').value;
   const right = document.getElementById('right-fw').value;
@@ -320,14 +389,14 @@ function updateRunBtn(side, asserted) {
 
 function toggleBootsel(side) {
   const btn      = document.getElementById(`btn-bootsel-${side}`);
-  const asserted = btn.dataset.state !== 'asserted';
-  socket.emit('bootsel', { side, asserted });
+  const asserted = nextToggle(`bootsel:${side}`, btn.dataset.state === 'asserted');
+  sendToggle('bootsel', `bootsel:${side}`, { side, asserted });
 }
 
 function toggleRun(side) {
   const btn      = document.getElementById(`btn-reset-${side}`);
-  const asserted = btn.dataset.state !== 'asserted';
-  socket.emit('reset_board', { side, asserted });
+  const asserted = nextToggle(`reset_board:${side}`, btn.dataset.state === 'asserted');
+  sendToggle('reset_board', `reset_board:${side}`, { side, asserted });
 }
 
 function updateUsbBtn(side, state) {
@@ -340,8 +409,9 @@ function updateUsbBtn(side, state) {
 
 function toggleUsb(side) {
   const btn = document.getElementById(`btn-usb-${side}`);
-  const on = btn.dataset.state !== 'on';  // unknown → treat as off → turn on
-  socket.emit('usb_power', { side, on });
+  // unknown → treat as off → turn on
+  const on = nextToggle(`usb_power:${side}`, btn.dataset.state === 'on');
+  sendToggle('usb_power', `usb_power:${side}`, { side, on });
 }
 
 /* Set the keyboard's handedness (EE_HANDS) so a half displays the correct side.

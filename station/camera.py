@@ -769,6 +769,14 @@ class BackgroundRecording:
         """True while the recorder thread runs."""
         return self._thread is not None and self._thread.is_alive()
 
+    def wait_ended(self) -> None:
+        """Return when the recorder thread has ended. No time limit of its
+        own: record() ends by itself (its waits for the camera locks, then the
+        recording time plus the limit of the rpicam-vid call). A join that
+        timed out would not say that the camera is free."""
+        if self._thread is not None:
+            self._thread.join()
+
     def result(self, timeout: float = 60.0) -> Recording:
         if self._thread is None:
             raise RuntimeError("recording never started")
@@ -1387,7 +1395,16 @@ def measure_now(bin_path: str, log, settings: CameraSettings = SETTINGS,
             fails.append(line.split("FAIL:", 1)[1].strip())
         log(line)
 
-    staged = stage_and_verify(bin_path, _log, on_begin=rec.start, require_identity=True)
+    try:
+        staged = stage_and_verify(bin_path, _log, on_begin=rec.start, require_identity=True)
+    except BaseException:
+        # The staging was cut (a "Stop run" of the UI arrives as an exception
+        # of a log line). The caller releases the rig next, so the camera must
+        # be free then: stop a recording that did not launch, and wait for
+        # one that runs until its thread has ended.
+        rec.cancel()
+        rec.wait_ended()
+        raise
     if not staged and not rec.started:
         # BEGIN never succeeded, so the camera never ran: report the staging.
         why = fails[0] if fails else "see the log"
@@ -1395,6 +1412,10 @@ def measure_now(bin_path: str, log, settings: CameraSettings = SETTINGS,
                           "reason": f"the HID staging failed before the flash cue: {why}"},
                          "ui", fw=image_fw(bin_path))
     try:
+        # First until the recorder thread has ended: result() stops waiting
+        # after its time limit, and the caller would release the rig while
+        # the camera still records.
+        rec.wait_ended()
         recording = rec.result()
         res, master, slave = analyse_traces(recording, settings)
     except Exception as exc:

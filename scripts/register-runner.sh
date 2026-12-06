@@ -60,13 +60,21 @@ if $NO_REINSTALL && $RESTART_ONLY; then
     exit 1
 fi
 
+# Time limits in seconds. The same values as station/timeouts.py, which has
+# the reason for each; tests/timeouts_test.py compares the two files. The
+# start/stop/restart of the runner service has its limit inside the root-owned
+# wrapper (scripts/runner-ctl.sh): this user cannot kill a root process.
+SYSTEMCTL_QUERY_TIMEOUT_S=10
+HTTP_REQUEST_TIMEOUT_S=30
+RUNNER_CONFIG_TIMEOUT_S=180
+
 # ── Locate the installed runner systemd unit (read-only, no sudo) ─────────────
 # Must never return non-zero: it is used in `UNIT="$(find_runner_unit)"` under
 # `set -e`/`pipefail`, where a failing systemctl would otherwise abort the script
 # before the friendly "no unit found" message.
 find_runner_unit() {
     command -v systemctl >/dev/null 2>&1 || return 0
-    systemctl list-units --all --no-legend --plain --type=service \
+    timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl list-units --all --no-legend --plain --type=service \
         'actions.runner.*' 2>/dev/null | awk 'NR==1{print $1}' || true
 }
 
@@ -88,7 +96,12 @@ RUNNER_CTL_BIN=/usr/local/sbin/polykybd-runner-ctl
 runner_ctl() {
     local action="$1" unit="$2"
     if [[ -x "$RUNNER_CTL_BIN" ]]; then
-        sudo "$RUNNER_CTL_BIN" "$action"
+        local rc=0
+        sudo "$RUNNER_CTL_BIN" "$action" || rc=$?
+        if [[ $rc -eq 124 ]]; then
+            echo "Error: systemctl $action $unit reached the time limit in $RUNNER_CTL_BIN and was stopped." >&2
+        fi
+        return "$rc"
     else
         sudo systemctl "$action" "$unit"
     fi
@@ -100,7 +113,7 @@ start_and_verify() {
     echo "Starting $unit …"
     runner_ctl start "$unit"
     sleep 2
-    if systemctl is-active --quiet "$unit"; then
+    if timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl is-active --quiet "$unit"; then
         echo "Done. $unit is active (running)."
     else
         echo "Warning: $unit did not stay active — check 'journalctl -u $unit'." >&2
@@ -122,7 +135,7 @@ if $RESTART_ONLY; then
     echo "Restarting $UNIT …"
     runner_ctl restart "$UNIT"
     sleep 2
-    if systemctl is-active --quiet "$UNIT"; then
+    if timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl is-active --quiet "$UNIT"; then
         echo "Done. $UNIT is active (running)."
         exit 0
     fi
@@ -192,7 +205,7 @@ mint_token() {  # $1 = PAT → echoes a registration token, or nothing on failur
         return 1
     fi
     if command -v curl >/dev/null 2>&1; then
-        resp=$(curl -fsSL -X POST \
+        resp=$(curl -fsSL --max-time "$HTTP_REQUEST_TIMEOUT_S" -X POST \
             -H "Authorization: Bearer ${pat}" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
@@ -207,7 +220,7 @@ req = urllib.request.Request(api, method="POST", headers={
     "User-Agent": "polykybd-ctnd-register/1.0",
 })
 try:
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=30) as r:  # HTTP_REQUEST_TIMEOUT_S
         print(r.read().decode())
 except Exception:
     pass
@@ -253,7 +266,7 @@ CTND_HOME=$(getent passwd "$CTND_USER" | cut -d: -f6)
 if [[ -z "$RUNNER_DIR" ]]; then
     _unit="$(find_runner_unit)"
     if [[ -n "$_unit" ]] && command -v systemctl >/dev/null 2>&1; then
-        _wd="$(systemctl show -p WorkingDirectory --value "$_unit" 2>/dev/null || true)"
+        _wd="$(timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl show -p WorkingDirectory --value "$_unit" 2>/dev/null || true)"
         if [[ -n "$_wd" && -f "$_wd/config.sh" ]]; then
             RUNNER_DIR="$_wd"
         fi
@@ -305,7 +318,25 @@ RUNNER_UNIT="$(find_runner_unit)"
 if $NO_REINSTALL; then
     if [[ -n "$RUNNER_UNIT" ]]; then
         echo "Stopping $RUNNER_UNIT …"
-        runner_ctl stop "$RUNNER_UNIT" 2>/dev/null || true
+        stop_rc=0
+        runner_ctl stop "$RUNNER_UNIT" 2>/dev/null || stop_rc=$?
+        # Other errors are ignored as before (the unit can be stopped already).
+        # 124 is the time limit of the wrapper: the stop can still be running,
+        # so the credentials are not removed under a runner that may be alive.
+        # The credentials are removed only when systemd says the unit is not
+        # active: is-active exits 3 for that. 0 is active. Anything else (124
+        # is the time limit of the query) means the state is not known.
+        active_rc=0
+        timeout "$SYSTEMCTL_QUERY_TIMEOUT_S" systemctl is-active --quiet "$RUNNER_UNIT" || active_rc=$?
+        if [[ $stop_rc -eq 124 || $active_rc -eq 0 ]]; then
+            echo "Error: $RUNNER_UNIT did not stop (exit $stop_rc). The registration is unchanged." >&2
+            echo "Check 'systemctl status $RUNNER_UNIT' and run this again." >&2
+            exit 1
+        elif [[ $active_rc -ne 3 ]]; then
+            echo "Error: could not read the state of $RUNNER_UNIT (systemctl is-active: exit $active_rc). The registration is unchanged." >&2
+            echo "Check 'systemctl status $RUNNER_UNIT' and run this again." >&2
+            exit 1
+        fi
     else
         echo "Error: no installed actions.runner unit found." >&2
         echo "Run once over SSH without --no-reinstall to install the service first." >&2
@@ -332,13 +363,22 @@ fi
 # --replace makes this idempotent: if a runner with the same name still exists
 # on GitHub (e.g. showing offline), it is replaced instead of erroring out.
 echo "Configuring runner …"
-run_as_ctnd ./config.sh \
+config_rc=0
+run_as_ctnd timeout "$RUNNER_CONFIG_TIMEOUT_S" ./config.sh \
     --url "$REPO_URL" \
     --token "$TOKEN" \
     --name "$RUNNER_NAME" \
     --labels polykybd-ctnd \
     --replace \
-    --unattended
+    --unattended || config_rc=$?
+if [[ $config_rc -eq 124 ]]; then
+    echo "Error: config.sh did not end within ${RUNNER_CONFIG_TIMEOUT_S} s and was stopped." >&2
+    echo "Check the network (api.github.com) and run this again." >&2
+    exit 1
+elif [[ $config_rc -ne 0 ]]; then
+    echo "Error: config.sh failed (exit $config_rc)." >&2
+    exit "$config_rc"
+fi
 
 # ── (Re)install and start the service ────────────────────────────────────────
 if $NO_REINSTALL; then

@@ -50,6 +50,7 @@
           <input type="checkbox" id="extended-tests"> Extended
         </label>
         <button class="btn btn-teal"  id="btn-perf"        onclick="runPerf()" title="Flash the selected PROFILING firmware pair and measure main-loop timing, overlay cost and HID latency">Measure Perf</button>
+        <button class="btn btn-red"   id="btn-stop-run"    onclick="stopRun()" disabled title="Stop the flash, test run or measurement that this UI started. It stops at its next step; a firmware load that runs is waited for. A CI job cannot be stopped here: cancel it on GitHub.">Stop run</button>
       </div>
       <div id="results"><p class="placeholder">No test run yet. Results appear here, one row per test.</p></div>
     </section>
@@ -74,6 +75,7 @@
         <button class="btn btn-gray" id="btn-hand-left"  onclick="setHandedness(true)"  title="Tell the USB/master half it is the LEFT half (slave = right); keyboard reboots">Handedness: USB = Left</button>
         <button class="btn btn-gray" id="btn-hand-right" onclick="setHandedness(false)" title="Tell the USB/master half it is the RIGHT half (slave = left); keyboard reboots">Handedness: USB = Right</button>
       </div>
+      <p class="placeholder" id="control-queue" hidden></p>
     </section>
 
     <!-- ── Camera: live view, last phase result, measure now ── -->
@@ -202,6 +204,6 @@
   <div id="wake-overlay" hidden><span class="hint">Touch to wake</span></div>
 
   <script src="/static/socket.io.min.js"></script>
-  <script src="/static/app.js?v=33"></script>
+  <script src="/static/app.js?v=37"></script>
 </body>
 </html>
