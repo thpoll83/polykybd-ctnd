@@ -106,3 +106,38 @@ UPDATE_BRANCH = _c.get("update", {}).get("branch") or "main"
 # unchanged, so a wrong value (camera: false, camera: []) reaches the validation
 # and disables the camera with the reason; a missing or empty block is None.
 CAMERA = _c.get("camera")
+
+# Rig HAT (hardware/rig-hat, optional): station/rig_hat.py. The CLI refuses to drive
+# the HAT's pins unless it is enabled. max_keys limits the keys held at once: each
+# key's optocoupler LED draws about 6 mA from the Pi's 3.3 V.
+_hat = _c.get("hat") or {}
+if not isinstance(_hat, dict):     # e.g. "hat: true": warn, do not stop the import
+    logging.getLogger("polykybd-ctnd").warning(
+        "hat: in config.yaml is not a mapping (%r); the rig HAT stays disabled.", _hat)
+    _hat = {}
+HAT_ENABLED = _as_bool(_hat.get("enabled", False))
+_HAT_MAX_KEYS_DEFAULT = 10
+
+
+def _max_keys(v):
+    """hat.max_keys as a positive int. An empty or wrong value must not stop the
+    station from starting (config is imported everywhere): warn, use the default."""
+    if v is None:
+        return _HAT_MAX_KEYS_DEFAULT
+    if isinstance(v, int) and not isinstance(v, bool):
+        n = v
+    elif isinstance(v, str) and v.strip().isascii() and v.strip().isdigit():
+        try:                    # ASCII only: "²".isdigit() is True, int("²") raises
+            n = int(v)
+        except ValueError:      # more digits than sys.get_int_max_str_digits()
+            n = 0
+    else:                       # a float (3.7, .inf, .nan), a list, a bool, other text
+        n = 0
+    if n < 1:
+        logging.getLogger("polykybd-ctnd").warning(
+            "hat.max_keys=%r is not a positive number; using %d.", v, _HAT_MAX_KEYS_DEFAULT)
+        return _HAT_MAX_KEYS_DEFAULT
+    return n
+
+
+HAT_MAX_KEYS = _max_keys(_hat.get("max_keys"))
