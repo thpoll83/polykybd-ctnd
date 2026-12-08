@@ -1,0 +1,62 @@
+# Builds the code index (symbols, calls by name, imports) of station/, tests/,
+# scripts/, perf/ and hardware/, and force-pushes it as one commit to the
+# `code-index` branch. Claude sessions read it with
+# polykybd-claude/scripts/code_index/pkx.py instead of reading the source.
+# Generator and file format: polykybd-claude/docs/code-index.md.
+name: Code index
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'station/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'perf/**'
+      - 'hardware/**'
+      - '.github/workflows/code-index.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: code-index
+  cancel-in-progress: true
+
+jobs:
+  index:
+    # A dispatch on another branch would publish that branch's index as the
+    # default branch's.
+    if: github.ref == 'refs/heads/main'
+    # GitHub's runner, not the rig: the rig runs only the HIL jobs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: thpoll83/polykybd-claude
+          path: .pkclaude
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+
+      - name: Build the index
+        run: |
+          python3 .pkclaude/scripts/code_index/build_index.py \
+            --repo polykybd-ctnd --src "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/index"
+
+      - name: Push to the code-index branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/index"
+          git init -q -b code-index
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Code index of ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" code-index
