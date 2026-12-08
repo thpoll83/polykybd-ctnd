@@ -21,7 +21,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: code-index
+  # Keyed by ref: a dispatch on another branch must not cancel a main run.
+  group: code-index-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
