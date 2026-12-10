@@ -2743,8 +2743,12 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         deadline = time.monotonic() + 10.0
         synced = False
         while time.monotonic() < deadline:
-            got = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
-            if got and got["other_half"]:
+            # One attempt that waits at most for the time left: a reply after the
+            # 10 s window does not count.
+            left_ms = int((deadline - time.monotonic()) * 1000)
+            got = user_lang.parse_info(raw.send(user_lang.info_request(slot),
+                                                timeout_ms=max(100, left_ms), attempts=1))
+            if got and got["other_half"] and time.monotonic() <= deadline:
                 synced = True
                 break
             time.sleep(0.25)
