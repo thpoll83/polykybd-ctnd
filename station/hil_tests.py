@@ -2769,21 +2769,25 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
                 ok = False
     finally:
         with stop_points.held():
-            if original_slot:
-                code, iso, override, legends = original_slot
-                st = store(code, legends, override, iso=iso)
-                log(f"  restored the slot ({code}) -> {st}")
-            else:
-                st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
-                log(f"  cleared the slot -> {st}")
-            if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
-                log("  FAIL: the slot was not restored")
-                ok = False
-            req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original_lang.encode("ascii")
-            resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
-            if not _resp_ok(resp, CMD_CHANGE_LANG, log):
-                log(f"  FAIL: the language was not restored to {original_lang}")
-                ok = False
+            # The language is restored even when the slot restore raises; the raise
+            # then fails the test.
+            try:
+                if original_slot:
+                    code, iso, override, legends = original_slot
+                    st = store(code, legends, override, iso=iso)
+                    log(f"  restored the slot ({code}) -> {st}")
+                else:
+                    st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
+                    log(f"  cleared the slot -> {st}")
+                if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+                    log("  FAIL: the slot was not restored")
+                    ok = False
+            finally:
+                req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original_lang.encode("ascii")
+                resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
+                if not _resp_ok(resp, CMD_CHANGE_LANG, log):
+                    log(f"  FAIL: the language was not restored to {original_lang}")
+                    ok = False
     return ok
 
 
