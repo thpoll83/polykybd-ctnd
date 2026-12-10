@@ -2692,10 +2692,6 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         log("  FAIL: could not read the current language")
         return False
     original_lang = _reply_text(cur)
-    before = _read_packed_lang_codes(raw, log)
-    if not before:
-        log("  FAIL: could not read the packed language list before the test")
-        return False
 
     def store(code, cells, override=False, iso=None):
         st = user_lang.parse_status(raw.send(user_lang.begin_request(
@@ -2712,6 +2708,18 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
     cells = user_lang.cells_for({0x04: ("\u00e1", "\u00c1", "", "@"), 0x14: ("q", "Q", "", "")})
     ok = True
     try:
+        # The baseline is the list with the test slot empty: a language already in
+        # it would be replaced, not appended. `finally` puts it back.
+        if original_slot:
+            st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
+            log(f"  cleared the slot for the test -> {st}")
+            if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+                log("  FAIL: could not empty the slot before the test")
+                return False
+        before = _read_packed_lang_codes(raw, log)
+        if not before:
+            log("  FAIL: could not read the packed language list before the test")
+            return False
         st = store(new_code, cells)
         log(f"  store {new_code} -> {st}")
         if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
