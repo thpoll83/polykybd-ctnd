@@ -2718,7 +2718,7 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
             log("  FAIL: the slot was not stored")
             return False
         codes = _read_packed_lang_codes(raw, log) or []
-        if new_code not in codes or len(codes) != len(before) + 1:
+        if not codes or codes[-1] != new_code or len(codes) != len(before) + 1:
             log(f"  FAIL: {new_code} is not appended to the packed list ({len(before)} -> {len(codes)})")
             ok = False
         back = [user_lang.parse_read(raw.send(r)) for r in user_lang.read_requests(slot)]
@@ -2728,7 +2728,8 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + new_code.encode("ascii")
         resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
         now = _send_with_retry(raw, bytes([POLY_CHANNEL, CMD_GET_LANG]), CMD_GET_LANG, log)
-        if not _resp_ok(resp, CMD_CHANGE_LANG, log) or _reply_text(now) != new_code:
+        if not _resp_ok(resp, CMD_CHANGE_LANG, log) or not _resp_ok(now, CMD_GET_LANG, log) \
+                or _reply_text(now) != new_code:
             log(f"  FAIL: switching to {new_code} did not read back")
             ok = False
         deadline = time.monotonic() + 10.0
@@ -2767,21 +2768,22 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
                 log("  FAIL: the override did not replace the built-in in the list")
                 ok = False
     finally:
-        if original_slot:
-            code, iso, override, legends = original_slot
-            st = store(code, legends, override, iso=iso)
-            log(f"  restored the slot ({code}) -> {st}")
-        else:
-            st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
-            log(f"  cleared the slot -> {st}")
-        if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
-            log("  FAIL: the slot was not restored")
-            ok = False
-        req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original_lang.encode("ascii")
-        resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
-        if not _resp_ok(resp, CMD_CHANGE_LANG, log):
-            log(f"  FAIL: the language was not restored to {original_lang}")
-            ok = False
+        with stop_points.held():
+            if original_slot:
+                code, iso, override, legends = original_slot
+                st = store(code, legends, override, iso=iso)
+                log(f"  restored the slot ({code}) -> {st}")
+            else:
+                st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
+                log(f"  cleared the slot -> {st}")
+            if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+                log("  FAIL: the slot was not restored")
+                ok = False
+            req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original_lang.encode("ascii")
+            resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
+            if not _resp_ok(resp, CMD_CHANGE_LANG, log):
+                log(f"  FAIL: the language was not restored to {original_lang}")
+                ok = False
     return ok
 
 
