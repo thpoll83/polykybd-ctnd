@@ -5237,8 +5237,6 @@ TESTS = [
      "min_protocol": tap_terms.AUTO_SHIFT_MIN_PROTOCOL},
     {"name": "combos / tap dance round-trip + NACKs + commit (v33 cmd 48)", "fn": test_combos_round_trip,
      "min_protocol": combos.COMBOS_MIN_PROTOCOL},
-    {"name": "user language slot: store, list, switch, other half, refusals (v41 cmd 51)",
-     "fn": test_user_lang_slots, "min_protocol": user_lang.USER_LANG_MIN_PROTOCOL},
     {"name": "agent keys query/set/events + range NACKs (v31 cmd 45)",
      "fn": test_agent_keys_commands, "min_protocol": agent_keys.AGENT_KEYS_MIN_PROTOCOL},
     {"name": "agent card upload + range NACKs (v31 cmd 46)",
@@ -5272,6 +5270,10 @@ TESTS = [
      "needs_console": True, "tier": TIER_EXTENDED},
     # picks a second language from the packed list (cmd 27) — protocol v2+ only.
     {"name": "language round-trip",             "fn": test_language_round_trip, "min_protocol": 2},
+    # Writes a user language slot to flash and switches the language: after the plain
+    # language round-trip, with the other tests that change the language.
+    {"name": "user language slot: store, list, switch, other half, refusals (v41 cmd 51)",
+     "fn": test_user_lang_slots, "min_protocol": user_lang.USER_LANG_MIN_PROTOCOL},
     # Every layout, one after another: the demo-mode crash (hy-AM, 2026-10-01) was
     # one layout's legend drawing a glyph no font had. v16 for the cmd 39 crash
     # records it compares; EXTENDED for the ~160 switches.
