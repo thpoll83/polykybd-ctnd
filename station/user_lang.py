@@ -15,6 +15,7 @@ Mirrors qmk_firmware keyboards/polykybd/keys_com/user_lang.c and base/user_lang_
 
 import struct
 import zlib
+from typing import Iterator, Optional, Tuple
 
 CMD_USER_LANG = 51
 USER_LANG_MIN_PROTOCOL = 41
@@ -39,7 +40,7 @@ def begin_request(slot: int, code: str, iso: bytes, override: bool = False) -> b
             + code.encode("ascii") + bytes(iso))
 
 
-def data_requests(slot: int, cells: bytes):
+def data_requests(slot: int, cells: bytes) -> Iterator[bytes]:
     for off in range(0, len(cells), MAX_CHUNK):
         chunk = cells[off:off + MAX_CHUNK]
         yield bytes([POLY_CHANNEL, CMD_USER_LANG, OP_DATA, slot, off & 0xFF, off >> 8, len(chunk)]) + chunk
@@ -53,7 +54,7 @@ def clear_request(slot: int) -> bytes:
     return bytes([POLY_CHANNEL, CMD_USER_LANG, OP_CLEAR, slot])
 
 
-def read_requests(slot: int):
+def read_requests(slot: int) -> Iterator[bytes]:
     for off in range(0, CELLS_BYTES, MAX_CHUNK):
         n = min(MAX_CHUNK, CELLS_BYTES - off)
         yield bytes([POLY_CHANNEL, CMD_USER_LANG, OP_READ, slot, off & 0xFF, off >> 8, n])
@@ -79,14 +80,14 @@ def _is_reply(resp, n) -> bool:
     return bool(resp) and len(resp) >= n and resp[0] == POLY_CHANNEL and resp[1] == CMD_USER_LANG
 
 
-def parse_status(resp):
+def parse_status(resp) -> Optional[Tuple[int, int, int]]:
     """(ack byte, status, slot), or None."""
     if not _is_reply(resp, 5):
         return None
     return resp[2], resp[3], resp[4]
 
 
-def parse_info(resp):
+def parse_info(resp) -> Optional[dict]:
     """{"available", "filled", "override", "other_half", "code", "iso", "lang_number"},
     or None."""
     if not _is_reply(resp, 22) or resp[3] != ST_OK:
@@ -98,7 +99,7 @@ def parse_info(resp):
             "lang_number": resp[21], "slots": resp[5]}
 
 
-def parse_read(resp):
+def parse_read(resp) -> Optional[bytes]:
     """The bytes of one READ reply, or None."""
     if not _is_reply(resp, 8) or resp[3] != ST_OK:
         return None

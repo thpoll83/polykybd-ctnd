@@ -2692,11 +2692,14 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         log("  FAIL: could not read the current language")
         return False
     original_lang = _reply_text(cur)
-    before = _read_packed_lang_codes(raw, log) or []
+    before = _read_packed_lang_codes(raw, log)
+    if not before:
+        log("  FAIL: could not read the packed language list before the test")
+        return False
 
-    def store(code, cells, override=False):
+    def store(code, cells, override=False, iso=None):
         st = user_lang.parse_status(raw.send(user_lang.begin_request(
-            slot, code, encode_pair(code), override)))
+            slot, code, encode_pair(code) if iso is None else iso, override)))
         if st is None or st[1] != user_lang.ST_OK:
             return st
         for req in user_lang.data_requests(slot, cells):
@@ -2766,16 +2769,19 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
     finally:
         if original_slot:
             code, iso, override, legends = original_slot
-            st = user_lang.parse_status(raw.send(user_lang.begin_request(slot, code, iso, override)))
-            for req in user_lang.data_requests(slot, legends):
-                raw.send(req)
-            st = user_lang.parse_status(raw.send(user_lang.commit_request(slot, legends)))
+            st = store(code, legends, override, iso=iso)
             log(f"  restored the slot ({code}) -> {st}")
         else:
             st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
             log(f"  cleared the slot -> {st}")
+        if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+            log("  FAIL: the slot was not restored")
+            ok = False
         req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original_lang.encode("ascii")
-        _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
+        resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
+        if not _resp_ok(resp, CMD_CHANGE_LANG, log):
+            log(f"  FAIL: the language was not restored to {original_lang}")
+            ok = False
     return ok
 
 
