@@ -298,11 +298,98 @@ def missing_keyboard_hint(vid: int = QMK_VENDOR_ID, pid: int = QMK_PRODUCT_ID,
             "(Hardware tab), or reset the left half")
 
 
+def _sign_and_commit(link: _FwLink, log: Callable[[str], None], bin_path: str,
+                     require_signed: bool) -> bool:
+    """FW_UP_SIGNATURE (when a .sig is beside the image), then FW_UP_COMMIT.
+    Returns what stage_and_verify returns. Split out so the caller can open a
+    console window around exactly this part."""
+    # -- FW_UP_SIGNATURE (FW-2): send it when the build shipped one. --
+    # Mirrors PolyKybdHost: a detached <bin>.sig next to the image, 64 raw
+    # Ed25519 bytes, in two 32-byte halves (64 don't fit one report).
+    signed = False
+    sig_path = bin_path + ".sig"
+    if os.path.exists(sig_path):
+        with open(sig_path, "rb") as fh:
+            sig = fh.read()
+        if len(sig) == FW_SIG_LEN:
+            half = FW_SIG_LEN // 2
+            answers = []
+            for part in (0, 1):
+                reply, skipped = link.xfer_cmd(
+                    bytes([HID_POLYKYBD, CMD_FW_UP_SIGNATURE, part])
+                    + sig[part * half:part * half + half], timeout_ms=2000)
+                answers.append(_status_text(reply)
+                               + (f" after {skipped} other report(s)" if skipped else ""))
+            signed = True
+            log("  signature sent (detached .sig found beside the image): "
+                f"part 0 {answers[0]}, part 1 {answers[1]}")
+        else:
+            log(f"  ignoring {os.path.basename(sig_path)} — "
+                f"expected {FW_SIG_LEN} bytes, got {len(sig)}")
+    else:
+        log("  no .sig beside the image — staging UNSIGNED")
+
+    # -- COMMIT: verify the keyboard's accumulated CRC32. No apply/reboot. --
+    sent = time.monotonic()
+    reply, skipped = link.xfer_cmd(bytes([HID_POLYKYBD, CMD_FW_UP_COMMIT]),
+                                   timeout_ms=COMMIT_TIMEOUT_MS)
+    if skipped:
+        log(f"  COMMIT: skipped {skipped} report(s) for other commands before its reply")
+    if reply is None or len(reply) < 3:
+        log("  FAIL: FW_UP_COMMIT — no reply")
+        _diagnose_commit_silence(link, log, sent)
+        return False
+
+    if reply[2] == ACK:
+        log("  COMMIT ok — staged image CRC verified on the keyboard (not applied)")
+        return True
+
+    # ⚠️ A non-ACK here is NOT necessarily a CRC failure, and saying so sent a
+    # real investigation the wrong way (2026-08-05). Since FW-2 enforcement
+    # (qmk #184) an image that is not validly signed is handled separately:
+    # the keyboard puts an ACCEPT/REJECT prompt on its own keycaps and answers
+    # AWAITING_CONFIRM ('?') until someone presses a key. The rig has no
+    # fingers, so it CANCELS the prompt (a COMMIT with the 'x' marker) rather
+    # than leaving the board modal for the whole 60 s window — the firmware
+    # then answers REFUSED_UNSIGNED ('S').
+    if reply[2] == AWAITING_CONFIRM:
+        log("  COMMIT: keyboard is asking for physical ACCEPT/REJECT (unsigned "
+            "image) — cancelling the prompt, the rig cannot press a key")
+        reply = link.xfer(bytes([HID_POLYKYBD, CMD_FW_UP_COMMIT, ord('x')]),
+                          timeout_ms=8000)
+        if reply is None or len(reply) < 3:
+            log("  FAIL: FW_UP_COMMIT (cancel) — no reply")
+            return False
+
+    # CI builds are unsigned (signing happens in the release workflow, which
+    # holds the key), so on an enforcing firmware a refusal is the CORRECT
+    # outcome and must not fail the run. Everything this test exists to cover
+    # — BEGIN, every CHUNK, the resync/rewind path and the split link — has
+    # already happened by the time COMMIT is answered.
+    if not signed:
+        if require_signed:
+            log(f"  FAIL: COMMIT refused (status {reply[2]:#04x}) — this image is "
+                "UNSIGNED and the keyboard enforces FW_REQUIRE_SIGNATURE, so it can "
+                "never be applied. The apply test needs an image signed with an "
+                "ephemeral key (the build-doom pattern), not the production key.")
+            return False
+        log(f"  COMMIT refused (status {reply[2]:#04x}) — expected for an UNSIGNED "
+            "image on a firmware built with FW_REQUIRE_SIGNATURE. Staging path "
+            "itself is verified: all chunks delivered and the keyboard answered.")
+        return True
+
+    log(f"  FAIL: FW_UP_COMMIT NACK (status {reply[2]:#04x}) — a SIGNED image was "
+        "refused, so this is a real staged-CRC or signature-verification failure")
+    return False
+
+
 def stage_and_verify(bin_path: str, log: Callable[[str], None],
                      vid: int = QMK_VENDOR_ID, pid: int = QMK_PRODUCT_ID,
                      require_signed: bool = False,
                      on_begin: Callable[[], None] | None = None,
-                     require_identity: bool = False) -> bool:
+                     require_identity: bool = False,
+                     before_commit: Callable[[], None] | None = None,
+                     after_commit: Callable[[], None] | None = None) -> bool:
     """Run BEGIN -> CHUNK* -> COMMIT for ``bin_path`` against the live keyboard.
 
     Returns True iff COMMIT ACKs (the keyboard's accumulated CRC matched the
@@ -321,6 +408,13 @@ def stage_and_verify(bin_path: str, log: Callable[[str], None],
     ``on_begin`` runs once BEGIN has succeeded, when both halves show the flash
     cue (the runner starts the camera recording there). An exception in it is
     logged and does not stop the staging.
+
+    ``before_commit`` runs once every chunk is delivered, before the signature
+    and COMMIT, and ``after_commit`` after COMMIT whatever its result. USB is
+    back by then (only BEGIN's erase tears it down), so the runner opens the
+    firmware console for this window: COMMIT has failed with no reply 9 times
+    (docs/RIG_INCIDENTS.md) while the console was off. Exceptions in either are
+    logged and change nothing.
     """
     try:
         with open(bin_path, "rb") as f:
@@ -514,84 +608,19 @@ def stage_and_verify(bin_path: str, log: Callable[[str], None],
         log(f"  all {fw_size} bytes delivered "
             f"({rewinds} HID resync rewind(s)) — verifying CRC…")
 
-        # -- FW_UP_SIGNATURE (FW-2): send it when the build shipped one. --
-        # Mirrors PolyKybdHost: a detached <bin>.sig next to the image, 64 raw
-        # Ed25519 bytes, in two 32-byte halves (64 don't fit one report).
-        signed = False
-        sig_path = bin_path + ".sig"
-        if os.path.exists(sig_path):
-            with open(sig_path, "rb") as fh:
-                sig = fh.read()
-            if len(sig) == FW_SIG_LEN:
-                half = FW_SIG_LEN // 2
-                answers = []
-                for part in (0, 1):
-                    reply, skipped = link.xfer_cmd(
-                        bytes([HID_POLYKYBD, CMD_FW_UP_SIGNATURE, part])
-                        + sig[part * half:part * half + half], timeout_ms=2000)
-                    answers.append(_status_text(reply)
-                                   + (f" after {skipped} other report(s)" if skipped else ""))
-                signed = True
-                log("  signature sent (detached .sig found beside the image): "
-                    f"part 0 {answers[0]}, part 1 {answers[1]}")
-            else:
-                log(f"  ignoring {os.path.basename(sig_path)} — "
-                    f"expected {FW_SIG_LEN} bytes, got {len(sig)}")
-        else:
-            log("  no .sig beside the image — staging UNSIGNED")
-
-        # -- COMMIT: verify the keyboard's accumulated CRC32. No apply/reboot. --
-        sent = time.monotonic()
-        reply, skipped = link.xfer_cmd(bytes([HID_POLYKYBD, CMD_FW_UP_COMMIT]),
-                                       timeout_ms=COMMIT_TIMEOUT_MS)
-        if skipped:
-            log(f"  COMMIT: skipped {skipped} report(s) for other commands before its reply")
-        if reply is None or len(reply) < 3:
-            log("  FAIL: FW_UP_COMMIT — no reply")
-            _diagnose_commit_silence(link, log, sent)
-            return False
-
-        if reply[2] == ACK:
-            log("  COMMIT ok — staged image CRC verified on the keyboard (not applied)")
-            return True
-
-        # ⚠️ A non-ACK here is NOT necessarily a CRC failure, and saying so sent a
-        # real investigation the wrong way (2026-08-05). Since FW-2 enforcement
-        # (qmk #184) an image that is not validly signed is handled separately:
-        # the keyboard puts an ACCEPT/REJECT prompt on its own keycaps and answers
-        # AWAITING_CONFIRM ('?') until someone presses a key. The rig has no
-        # fingers, so it CANCELS the prompt (a COMMIT with the 'x' marker) rather
-        # than leaving the board modal for the whole 60 s window — the firmware
-        # then answers REFUSED_UNSIGNED ('S').
-        if reply[2] == AWAITING_CONFIRM:
-            log("  COMMIT: keyboard is asking for physical ACCEPT/REJECT (unsigned "
-                "image) — cancelling the prompt, the rig cannot press a key")
-            reply = link.xfer(bytes([HID_POLYKYBD, CMD_FW_UP_COMMIT, ord('x')]),
-                              timeout_ms=8000)
-            if reply is None or len(reply) < 3:
-                log("  FAIL: FW_UP_COMMIT (cancel) — no reply")
-                return False
-
-        # CI builds are unsigned (signing happens in the release workflow, which
-        # holds the key), so on an enforcing firmware a refusal is the CORRECT
-        # outcome and must not fail the run. Everything this test exists to cover
-        # — BEGIN, every CHUNK, the resync/rewind path and the split link — has
-        # already happened by the time COMMIT is answered.
-        if not signed:
-            if require_signed:
-                log(f"  FAIL: COMMIT refused (status {reply[2]:#04x}) — this image is "
-                    "UNSIGNED and the keyboard enforces FW_REQUIRE_SIGNATURE, so it can "
-                    "never be applied. The apply test needs an image signed with an "
-                    "ephemeral key (the build-doom pattern), not the production key.")
-                return False
-            log(f"  COMMIT refused (status {reply[2]:#04x}) — expected for an UNSIGNED "
-                "image on a firmware built with FW_REQUIRE_SIGNATURE. Staging path "
-                "itself is verified: all chunks delivered and the keyboard answered.")
-            return True
-
-        log(f"  FAIL: FW_UP_COMMIT NACK (status {reply[2]:#04x}) — a SIGNED image was "
-            "refused, so this is a real staged-CRC or signature-verification failure")
-        return False
+        if before_commit is not None:
+            try:
+                before_commit()
+            except Exception as exc:  # noqa: BLE001 — diagnostics must not stop the staging
+                log(f"  before_commit hook failed (continuing): {exc}")
+        try:
+            return _sign_and_commit(link, log, bin_path, require_signed)
+        finally:
+            if after_commit is not None:
+                try:
+                    after_commit()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"  after_commit hook failed: {exc}")
     finally:
         link.close()
 

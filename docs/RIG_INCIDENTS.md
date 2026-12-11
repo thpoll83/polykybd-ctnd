@@ -58,8 +58,10 @@ window: 25 graded HIL or apply jobs failed, 22 of them for a rig or unexplained 
   20 s more (and its status), or FW_UP_GET_VERSION answering (the master is alive and the
   reply was lost) or not (the master stopped answering). Every passing COMMIT on
   2026-12-11 answered in 0.95 s.
-- **Next step:** keep the console open across COMMIT, to see what the master does in
-  those 10 s.
+- **Console across COMMIT since ctnd#209:** the runner reopens the firmware console
+  after the last chunk and keeps it open through the signature and COMMIT, so the next
+  occurrence shows the master's own lines (`FW_UP_COMMIT: slave_ack=…`, the other-half
+  refusal line, and the `USB watch` lines of HIL images).
 - **Cost:** a red merge commit each time. 11-06 held the 1.10.2 release gate together with
   the PRC entry below. 11-13 left firmware 1.13.4 published with no files for about 45 min.
   11-18 held the 1.13.11 release gate until the re-run passed. 12-02 did not hold the

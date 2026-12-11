@@ -987,3 +987,36 @@ class UsbSuspendCtlTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CommitConsoleTest(unittest.TestCase):
+    """The runner's console window around the firmware-staging COMMIT."""
+
+    def _runner(self):
+        runner = tr.TestRunner.__new__(tr.TestRunner)   # no hardware set-up
+        runner.lines = []
+        runner.log = runner.lines.append
+        calls = []
+        runner._console = types.SimpleNamespace(
+            stop=lambda: calls.append("stop"),
+            start=lambda cb: calls.append("start"))
+        return runner, calls
+
+    def test_no_console_means_no_hooks(self):
+        runner, _calls = self._runner()
+        self.assertEqual(runner._commit_console(False), {})
+
+    def test_the_hooks_reopen_then_stop_the_console(self):
+        runner, calls = self._runner()
+        flushed = []
+        saved = tr.TAP
+        tr.TAP = types.SimpleNamespace(flush=lambda: flushed.append(True))
+        self.addCleanup(setattr, tr, "TAP", saved)
+        hooks = runner._commit_console(True)
+        hooks["before_commit"]()
+        self.assertEqual(calls, ["stop", "start"])     # _reattach_console: stop, start
+        self.assertTrue(any("console open for the signature and COMMIT" in line
+                            for line in runner.lines), runner.lines)
+        hooks["after_commit"]()
+        self.assertEqual(calls[-1], "stop")
+        self.assertEqual(flushed, [True])

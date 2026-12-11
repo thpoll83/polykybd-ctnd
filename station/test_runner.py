@@ -366,7 +366,8 @@ class TestRunner:
                         fw_ok = stage_and_verify(
                             bin_path, self.log,
                             on_begin=(lambda: self._start_and_wait(cam_rec))
-                            if cam_rec else None)
+                            if cam_rec else None,
+                            **self._commit_console(console_started))
                 except Exception as exc:
                     fw_ok = False
                     self.log(f"[runner] firmware update ERROR: {exc}")
@@ -774,6 +775,30 @@ class TestRunner:
             time.sleep(self._MASTERS_SPACING)
         return last if last is not None else 1
 
+    def _commit_console(self, enabled: bool) -> dict:
+        """``stage_and_verify`` keyword arguments that open the firmware console for
+        the signature and COMMIT, and stop it again after. Empty when ``enabled`` is
+        false (the console never started, so there is nothing to reopen).
+
+        COMMIT has failed with no reply 9 times (docs/RIG_INCIDENTS.md), and the
+        console is off for the whole firmware-update section, so the log had nothing
+        from the keyboard for those seconds. USB is back by the time the last chunk
+        is delivered: only BEGIN's erase tears it down."""
+        if not enabled:
+            return {}
+
+        def before_commit():
+            if self._reattach_console():
+                self.log("[runner] firmware console open for the signature and COMMIT")
+
+        def after_commit():
+            try:
+                self._console.stop()
+            finally:
+                TAP.flush()
+
+        return {"before_commit": before_commit, "after_commit": after_commit}
+
     def _reattach_console(self) -> bool:
         """Re-open the firmware console after a flash, for the checks that need it.
 
@@ -879,7 +904,8 @@ class TestRunner:
                  f"({want.get('fw', 'unknown version')}) and APPLYING it")
 
         try:
-            if not stage_and_verify(apply_bin, self.log, require_signed=True):
+            if not stage_and_verify(apply_bin, self.log, require_signed=True,
+                                    **self._commit_console(console)):
                 raise RuntimeError("staging the signed image did not reach a clean COMMIT")
 
             mark = TAP.mark()
