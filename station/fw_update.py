@@ -250,7 +250,8 @@ def _diagnose_commit_silence(link: _FwLink, log: Callable[[str], None],
             "does not answer raw HID")
     else:
         log(f"  COMMIT diagnosis: FW_UP_GET_VERSION answered {_status_text(ver)}: "
-            "the master answers raw HID, so the COMMIT reply was lost or never sent")
+            "the master answers raw HID"
+            + (", so the COMMIT reply was lost or never sent" if late is None else ""))
 
 
 def _get_version(link: _FwLink, log: Callable[[str], None]) -> dict | None:

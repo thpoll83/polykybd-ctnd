@@ -250,6 +250,8 @@ class CommitSilenceDiagnosisTest(unittest.TestCase):
         text = self._diagnose(dev)
         self.assertIn("a late reply came", text)
         self.assertIn(": ACK", text)
+        self.assertIn("the master answers raw HID", text)
+        self.assertNotIn("lost or never sent", text)   # the reply came, late
 
     def test_a_lost_reply_from_a_live_master(self):
         import station.fw_update as fw
