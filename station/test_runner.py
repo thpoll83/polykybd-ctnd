@@ -1520,6 +1520,9 @@ class TestRunner:
                 # pinned OS each round gives every suspend flush a real flash write
                 # while Eden runs, which is the condition the bug needs.
                 pin = SUSPEND_OS_PINS[(n - 1) % len(SUSPEND_OS_PINS)]
+                # What cmd 29 held before this pin: the start state, then the last pin.
+                held = tuple(os_state) if n == 1 else \
+                    (SUSPEND_OS_PINS[(n - 2) % len(SUSPEND_OS_PINS)], False)
                 counts = self._reply_counts()
                 outcome = pin_os_outcome(self._raw, pin)
                 if outcome != "ACK":
@@ -1527,7 +1530,7 @@ class TestRunner:
                         f"after the wake of round {n - 1}"
                     raise RuntimeError(
                         f"round {n}: pinning OS {pin} (cmd 29) {where} got {outcome}; "
-                        + self._diagnose_reply(counts, pin))
+                        + self._diagnose_reply(counts, pin, held))
                 self._suspend_round(n, suspender)
 
             for which, side in ((0, "master"), (1, "slave")):
@@ -1611,9 +1614,10 @@ class TestRunner:
         return tuple(getattr(raw, k, 0) for k in
                      ("lost_replies", "stale_replies", "timeouts_failed", "handle_opens"))
 
-    def _diagnose_reply(self, before: tuple, pin: int) -> str:
+    def _diagnose_reply(self, before: tuple, pin: int, held: tuple) -> str:
         """Why a cmd 29 pin got no ACK: the handle's counters since ``before``, a
-        single-attempt GET_ID, and whether the keyboard took the pin anyway.
+        single-attempt GET_ID, and the OS state now against ``held``, the (active
+        OS, auto) it had before the pin.
 
         Run 48733539491 logged "Set OS to 2" three times while the rig saw no
         reply, so a lost reply and a refusal need telling apart."""
@@ -1630,9 +1634,15 @@ class TestRunner:
         if state is None:
             parts.append("OS state unreadable")
         else:
-            parts.append(f"active OS now {state[0]} "
-                         + ("(the pin was applied)" if state[0] == pin
-                            else "(the pin was NOT applied)"))
+            now = (state[0], bool(state[1]))
+            if now == (pin, False) and tuple(held) != now:
+                verdict = "the pin was applied"
+            elif now == (pin, False):
+                verdict = "it held this before the pin, so this does not show whether the pin was applied"
+            else:
+                verdict = "the pin was NOT applied"
+            parts.append(f"OS now {now[0]} {'auto' if now[1] else 'pinned'}, "
+                         f"before the pin {held[0]} {'auto' if held[1] else 'pinned'}: {verdict}")
         message = "; ".join(parts)
         self.log(f"[runner] suspend/wake: reply diagnosis: {message}")
         return message
