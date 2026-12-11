@@ -72,6 +72,7 @@ from . import via_values
 from . import camera
 from . import status_watch
 from . import combos
+from . import user_lang
 from . import agent_keys
 from . import key_attention
 from . import host_tutorial
@@ -2662,6 +2663,146 @@ def test_overlay_flags_round_trip(raw: RawHID, log: Callable[[str], None]) -> bo
     return True
 
 
+def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """USER LANGUAGE SLOTS (cmd 51, protocol v41+): store a language with a new code in
+    the last slot, find it in the packed list, switch to it, read its legends back and
+    wait until the other half holds the same slot. Then the refusals: a built-in code
+    without override, a legend with a placement code. Then an override of a built-in,
+    which must not add a list entry. Restores the slot and the language at the end.
+
+    The rig cannot read the keycaps, so this checks the stored slot and the language
+    switch, not the drawing.
+    """
+    from .iso_lang_country import encode_pair
+    slot = user_lang.SLOTS - 1
+    info = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
+    log(f"user lang info -> {info}")
+    if info is None or not info["available"] or info["slots"] != user_lang.SLOTS:
+        log("  FAIL: no valid cmd 51 info reply, or the build has no user language slots")
+        return False
+    original_slot = None
+    if info["filled"]:
+        got = [user_lang.parse_read(raw.send(r)) for r in user_lang.read_requests(slot)]
+        if any(g is None for g in got):
+            log("  FAIL: could not read the slot's legends to restore them later")
+            return False
+        original_slot = (info["code"], info["iso"], info["override"], b"".join(got))
+    cur = _send_with_retry(raw, bytes([POLY_CHANNEL, CMD_GET_LANG]), CMD_GET_LANG, log)
+    if not _resp_ok(cur, CMD_GET_LANG, log):
+        log("  FAIL: could not read the current language")
+        return False
+    original_lang = _reply_text(cur)
+
+    def store(code, cells, override=False, iso=None):
+        st = user_lang.parse_status(raw.send(user_lang.begin_request(
+            slot, code, encode_pair(code) if iso is None else iso, override)))
+        if st is None or st[1] != user_lang.ST_OK:
+            return st
+        for req in user_lang.data_requests(slot, cells):
+            st = user_lang.parse_status(raw.send(req))
+            if st is None or st[1] != user_lang.ST_OK:
+                return st
+        return user_lang.parse_status(raw.send(user_lang.commit_request(slot, cells)))
+
+    new_code = "kwGB"                       # Cornish: no built-in language has it
+    cells = user_lang.cells_for({0x04: ("\u00e1", "\u00c1", "", "@"), 0x14: ("q", "Q", "", "")})
+    ok = True
+    try:
+        # The baseline is the list with the test slot empty: a language already in
+        # it would be replaced, not appended. `finally` puts it back.
+        if original_slot:
+            st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
+            log(f"  cleared the slot for the test -> {st}")
+            if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+                log("  FAIL: could not empty the slot before the test")
+                return False
+        before = _read_packed_lang_codes(raw, log)
+        if not before:
+            log("  FAIL: could not read the packed language list before the test")
+            return False
+        st = store(new_code, cells)
+        log(f"  store {new_code} -> {st}")
+        if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+            log("  FAIL: the slot was not stored")
+            return False
+        codes = _read_packed_lang_codes(raw, log) or []
+        if not codes or codes[-1] != new_code or len(codes) != len(before) + 1:
+            log(f"  FAIL: {new_code} is not appended to the packed list ({len(before)} -> {len(codes)})")
+            ok = False
+        back = [user_lang.parse_read(raw.send(r)) for r in user_lang.read_requests(slot)]
+        if any(b is None for b in back) or b"".join(back) != cells:
+            log("  FAIL: the legends read back differ")
+            ok = False
+        req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + new_code.encode("ascii")
+        resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
+        now = _send_with_retry(raw, bytes([POLY_CHANNEL, CMD_GET_LANG]), CMD_GET_LANG, log)
+        if not _resp_ok(resp, CMD_CHANGE_LANG, log) or not _resp_ok(now, CMD_GET_LANG, log) \
+                or _reply_text(now) != new_code:
+            log(f"  FAIL: switching to {new_code} did not read back")
+            ok = False
+        deadline = time.monotonic() + 10.0
+        synced = False
+        while time.monotonic() < deadline:
+            # One attempt that waits at most for the time left: a reply after the
+            # 10 s window does not count.
+            left_ms = int((deadline - time.monotonic()) * 1000)
+            got = user_lang.parse_info(raw.send(user_lang.info_request(slot),
+                                                timeout_ms=max(100, left_ms), attempts=1))
+            if got and got["other_half"] and time.monotonic() <= deadline:
+                synced = True
+                break
+            time.sleep(0.25)
+        log(f"  other half holds the slot: {synced}")
+        if not synced:
+            log("  FAIL: the other half did not report the same slot within 10 s")
+            ok = False
+        # Refusals: a built-in code without override, a placement code as a legend.
+        st = store("enUS", cells)
+        log(f"  store enUS without override -> {st}")
+        if st is None or st[0] != NACK or st[1] != user_lang.ST_TAKEN:
+            log("  FAIL: a built-in code without override was not refused")
+            ok = False
+        bad = bytearray(cells)
+        bad[0:4] = (0x08).to_bytes(4, "little")
+        st = store(new_code, bytes(bad))
+        log(f"  store a placement code -> {st}")
+        if st is None or st[0] != NACK or st[1] != user_lang.ST_CELL:
+            log("  FAIL: a legend with a placement code was not refused")
+            ok = False
+        # An override takes the built-in's place: no extra list entry.
+        target = next((c for c in before if c not in (original_lang, "enUS")), None)
+        if target:
+            st = store(target, cells, override=True)
+            log(f"  override {target} -> {st}")
+            codes = _read_packed_lang_codes(raw, log) or []
+            if st is None or st[1] != user_lang.ST_OK or codes.count(target) != 1 \
+                    or len(codes) != len(before):
+                log("  FAIL: the override did not replace the built-in in the list")
+                ok = False
+    finally:
+        with stop_points.held():
+            # The language is restored even when the slot restore raises; the raise
+            # then fails the test.
+            try:
+                if original_slot:
+                    code, iso, override, legends = original_slot
+                    st = store(code, legends, override, iso=iso)
+                    log(f"  restored the slot ({code}) -> {st}")
+                else:
+                    st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
+                    log(f"  cleared the slot -> {st}")
+                if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+                    log("  FAIL: the slot was not restored")
+                    ok = False
+            finally:
+                req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + original_lang.encode("ascii")
+                resp = _send_with_retry(raw, req, CMD_CHANGE_LANG, log, expect_status=ACK)
+                if not _resp_ok(resp, CMD_CHANGE_LANG, log):
+                    log(f"  FAIL: the language was not restored to {original_lang}")
+                    ok = False
+    return ok
+
+
 def test_language_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """CHANGE_LANG (cmd 9) switches language, reads it back, then restores it.
 
@@ -5141,6 +5282,10 @@ TESTS = [
      "needs_console": True, "tier": TIER_EXTENDED},
     # picks a second language from the packed list (cmd 27) — protocol v2+ only.
     {"name": "language round-trip",             "fn": test_language_round_trip, "min_protocol": 2},
+    # Writes a user language slot to flash and switches the language: after the plain
+    # language round-trip, with the other tests that change the language.
+    {"name": "user language slot: store, list, switch, other half, refusals (v41 cmd 51)",
+     "fn": test_user_lang_slots, "min_protocol": user_lang.USER_LANG_MIN_PROTOCOL},
     # Every layout, one after another: the demo-mode crash (hy-AM, 2026-10-01) was
     # one layout's legend drawing a glyph no font had. v16 for the cmd 39 crash
     # records it compares; EXTENDED for the ~160 switches.

@@ -99,6 +99,17 @@ and relative links were adjusted to suit a standalone file.
     requires the other-half bit. Requiring it there failed the apply job on every
     v33+ commit and kept the release gate shut for firmware 1.13.4. The rig cannot
     press keys, so neither checks that a combo or a tap dance fires.
+  - The **`user language slot: store, list, switch, other half, refusals (v41 cmd 51)`**
+    test (`test_user_lang_slots`, `min_protocol: 41`; packer and parser
+    `station/user_lang.py`) uses the last slot. It stores `kwGB` (Cornish, no built-in
+    language has it), requires it at the end of the packed list (cmd 27), reads the
+    legends back, switches to it with cmd 9 and reads it with cmd 7, and waits up to
+    10 s for the info bit that the other half holds the same slot (the copy runs in the
+    master's housekeeping, not in the commit). Then it requires two refusals with
+    their status: a built-in code without override (8) and a legend with a placement
+    code (5). Last, an override of a built-in must leave the list length unchanged. It
+    restores the slot (or clears it) and the language. The rig cannot read the
+    keycaps, so the drawing is not checked.
   - Three **agent key** tests (cmd 45 AI, cmd 46 AI_CARD, `min_protocol: 31`;
     packer and parser `station/agent_keys.py`). The rig cannot press keys, so AI
     mode, the key events and the cards on the keycaps are not observable; these
