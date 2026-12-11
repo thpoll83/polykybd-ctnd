@@ -83,7 +83,7 @@ signing the firmware image alone was not enough.**
 | HOST-7 | Game bind-file reader (`game_assets/key_files.py`, TF2 and Apex): the bind-line regex backtracked exponentially on a line of backslashes, stalling the game-art build thread | host | ✅ fixed in host [#916](https://github.com/thpoll83/PolyKybdHost/pull/916) before merge |
 | SCAN-6 | 2026-11-23 Aikido on PolyKybdHost: two `yaml.load` calls flagged as unsafe (B506), already `CSafeLoader`/`SafeLoader` on our own specs | host | ✅ checked, not vulnerable; changed to `yaml.safe_load` anyway, host [#1016](https://github.com/thpoll83/PolyKybdHost/pull/1016) (`0bdb99e`) |
 | HOST-8 | 2026-11-23 Aikido on PolyKybdHost: Pillow 12.x CVEs (58 listed). Floor is 13.0.0 on Python 3.11+; Python 3.10 cannot install Pillow 13 | host | 🟡 3.11+ fixed once bootstrap's pip install succeeds (a failed install keeps 12.x until a later launch); 3.10 stays on 12.x, accepted and logged at startup. 🔲 `zerofish` pin (12.2.0) not touched |
-| HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 41 tools and 34 control methods, checked by the MCP server and again by the host; no firmware, flash or network method; no settings write, and `settings.get` for `brightness_set_daylight_dependent` only; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned; no line break or tab in an assistant's macro) |
+| HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 51 tools and 47 control methods, checked by the MCP server and again by the host; no firmware, font-pack or network method, and the only flash write is a user language slot (3 sectors, logged for undo); no `settings.set`, and `settings.get` for `brightness_set_daylight_dependent` only; the keyboard settings it can set are language, brightness, idle style and timeout, glyph script, legend size and placement, tap terms and Auto Shift, lighting and the overlay switch, through their own methods, not logged for undo; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned; no line break or tab in an assistant's macro) |
 | SCAN-8 | 2026-12-06 Dependabot on qmk_firmware: 10 alerts (2 high) on `vite`, `@vue/server-renderer` and `esbuild` in `builddefs/docsgen/yarn.lock` — upstream QMK's docs site generator, never part of the firmware | qmk | ✅ not vulnerable in CI and the firmware; ✅ accepted for a local `qmk docs` run (the maintainer does not use it, 2026-12-06); alerts dismissed as not used |
 | SCAN-9 | 2026-12-06 Dependabot on PolyKybdHost (alert 3, low): `minimatch` 11.0.9 under `@vscode/vsce` > `glob` in the VS Code extension's `package-lock.json` — dev-only packaging tool, not in the `.vsix` (as SCAN-5) | host | ✅ checked, not vulnerable; lock file updated to 11.0.10 in host#1115 |
 
@@ -271,7 +271,8 @@ not move: the server can do only what the same user can already do with `polyctl
   `tutorial_step` and `tutorial_status`. The worst case is a changed language,
   brightness, idle style, glyph script, overlay switch, one keycode, an unwanted
   picture on keys, a ringing key or a tutorial on the keyboard; each one can be set back
-  or stopped. `set_key` returns the previous keycode, and the tray dialog *Made by AI
+  or stopped. Since the user language slots (below), it also includes wear of a slot's
+  flash sector by repeated `define_language` calls, which nothing reverts. `set_key` returns the previous keycode, and the tray dialog *Made by AI
   assistants…* removes a picture set or a tutorial without the assistant.
 - **Files it makes the host write (version 2a).** The host, not the MCP server, writes
   `user_overlays/<app>/set.yaml` and the overlay PNGs in the config directory
@@ -317,7 +318,26 @@ not move: the server can do only what the same user can already do with `polyctl
   assistant wrote, its text and the keys that play it, with Remove; that text comes
   from `assistant.macro.review`, which is not on the MCP allow-list. A notification
   on each such write is planned with the notification area.
-- **Methods it can reach:** `tools.TOOL_METHODS` names 34 control methods. `HostLink.call()`
+- **User language slots (2026-12-10, host #1121).** `list_language_slots`,
+  `define_language` and `clear_language_slot` reach `user_lang.get`,
+  `assistant.user_lang.define` and `assistant.user_lang.clear`. These are the only MCP
+  tools that write the keyboard's flash: one 4 KB sector per slot, 3 slots, staged and
+  checked by the firmware (HID cmd 51, CRC over the legends, every legend checked,
+  a code that breaks the code rules refused before the erase). The host checks the
+  legends and the code first and logs each define and clear for `undo`. The new risk:
+  an injected prompt can replace a built-in language with an override slot, or wear a
+  sector by defining it over and over; `list_changes`, `undo` and `clear_language_slot`
+  revert the first, and the second needs many thousands of calls (NOR flash erase
+  endurance) that each take seconds.
+- **Settings and legends (2026-12-11, host #1125).** `get_settings`, `get_legends` and
+  `find_character` read only (`find_character` takes at most 32 characters).
+  `set_idle_timeout`, `set_legend_size`, `set_legend_placement` and `set_tap_terms` set
+  values the tray and `polyctl` already set, each from a closed list or a number the
+  firmware range-checks, and return the previous value; they are not logged for undo,
+  like the other settings. The new risk: an injected prompt can change the tapping term
+  or turn Auto Shift on, which changes how typing behaves; the result names the
+  previous values. The host OS and the Unicode mode are read only.
+- **Methods it can reach:** `tools.TOOL_METHODS` names 47 control methods. `HostLink.call()`
   refuses every other method before it sends anything, and `settings.get` only for
   `brightness_set_daylight_dependent`. It never reaches `fw.*`, `fontpack.*`, `doom.*`,
   `update.install`, `host.shutdown`, `keymap.reset`, `commands.execute`, `settings.set`,
