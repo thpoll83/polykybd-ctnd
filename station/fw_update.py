@@ -122,7 +122,7 @@ class _FwLink:
             self.close()
         return drained
 
-    def read_reply(self, cmd: int, timeout_ms: int) -> tuple:
+    def read_reply(self, cmd: int, timeout_ms: int) -> tuple[bytes | None, int]:
         """(the next 'P' reply to ``cmd``, how many other reports came first).
 
         The reply is None after ``timeout_ms``. A report for another command is a
@@ -148,7 +148,7 @@ class _FwLink:
             self.close()
             return None, skipped
 
-    def xfer_cmd(self, payload: bytes, timeout_ms: int) -> tuple:
+    def xfer_cmd(self, payload: bytes, timeout_ms: int) -> tuple[bytes | None, int]:
         """Write one report, then :meth:`read_reply` for its command byte."""
         if self._dev is None:
             return None, 0
