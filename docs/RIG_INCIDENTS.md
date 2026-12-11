@@ -29,8 +29,12 @@ window: 25 graded HIL or apply jobs failed, 22 of them for a rig or unexplained 
 
 ## Open
 
-### FW_UP_COMMIT gets no reply after a complete staging (7 times)
+### FW_UP_COMMIT gets no reply after a complete staging (9 times)
 - **Runs:**
+  - 2026-12-11: 48739795626 a1 (qmk#505 PR 657eb8e, firmware 1.15.0 image), with
+    `pipe: NACK, keyboard cursor 510232 (resync 1)`. Attempt a2 passed with a
+    `(resync 1)` too, and its COMMIT answered in 0.96 s.
+  - 2026-12-05: 47494566038 a1 (qmk#497 merge), with `(resync 1)` and `(resync 2)`.
   - 2026-12-02: 46970217517 a1 (qmk#496 merge a98a9de2, firmware 1.14.0 image)
   - 2026-11-27: 46076564993 a1 (qmk#492 merge f819c95a, firmware 1.13.41 image)
   - 2026-11-18: 44313791801 a1 (qmk#445 merge, firmware 1.13.10 image)
@@ -49,12 +53,32 @@ window: 25 graded HIL or apply jobs failed, 22 of them for a rig or unexplained 
 - **Each time the next apply run on the same firmware passed:** 10-23, the 11-07 08:37
   dispatch, 11-09, 43394412385 on 11-13, attempt a2 of 44313791801 on 11-18,
   46143149474 on 11-28 and attempt a2 of 46970217517 on 12-02.
-- **Next step:** a debug probe that keeps the console open across COMMIT, to see what the
-  master does in those 10 s.
+- **Diagnosis in the log since ctnd#208:** the signature line names each part's answer,
+  and a COMMIT without a reply is followed by `COMMIT diagnosis:` lines: a late reply within
+  20 s more (and its status), or FW_UP_GET_VERSION answering (the master is alive and the
+  reply was lost) or not (the master stopped answering). Every passing COMMIT on
+  2026-12-11 answered in 0.95 s.
+- **Next step:** keep the console open across COMMIT, to see what the master does in
+  those 10 s.
 - **Cost:** a red merge commit each time. 11-06 held the 1.10.2 release gate together with
   the PRC entry below. 11-13 left firmware 1.13.4 published with no files for about 45 min.
   11-18 held the 1.13.11 release gate until the re-run passed. 12-02 did not hold the
   1.14.0 release: the gate passed with qmk#493's green apply run.
+
+### 2026-12-11: cmd 29 replies lost after a USB wake
+- **Run:** 48733539491 a1 (qmk#504 merge e9734c1e), Firmware apply round-trip.
+- **Symptom:** `[test] FAIL: USB suspend with Eden on core1 (flush + wake): round 2: pinning OS 2 (cmd 29) was refused`.
+  The console shows `Set OS to 2 (pin=1), active=2.` three times, 3 s apart: the
+  keyboard ran each of `RawHID.send()`'s three attempts, and no reply reached the rig.
+  Replies worked seconds before (the wake probe) and after (the cleanup).
+- **Class:** unexplained. Attempt a2 passed, and so did the suspend check in the three
+  apply runs of qmk#505 the same day.
+- **Diagnosis in the log since ctnd#207 and qmk#505:** the runner names the answer (`no
+  reply`, `NACK`, another reply) and logs a `reply diagnosis` line (lost and stale reply
+  counts, a single-attempt GET_ID, the OS state before and after the pin). HIL images
+  print `USB watch` lines when the USB driver state or the raw IN endpoint's `timed_out`
+  flag changes, and when the reply endpoint stays busy for 200 ms.
+- **Cost:** a red merge commit until the re-run.
 
 ### 2026-11-10: master reset by its RUN pin during the language sweep
 - **Run:** 42829271627 a1 (47d00071), Firmware apply round-trip.
