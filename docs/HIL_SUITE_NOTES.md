@@ -784,6 +784,15 @@ runner user cannot write means a rig provisioned before the dialout/udev step of
   `all N bytes staged over the bulk pipe (...) in T s (R KB/s, 236-byte frames)`,
   else `chunks over HID (<reason>)`. A pipe that stops mid-image hands the rest to
   HID from the keyboard's cursor.
+  - **The signature and COMMIT replies are matched by command byte**
+    (`_FwLink.xfer_cmd`); a report for another command is skipped and counted. The
+    signature line logs each part's answer. A COMMIT that gets no reply within 8 s
+    is followed by up to 20 s more of listening for a late reply, then one
+    FW_UP_GET_VERSION: the log then says whether the reply was late, or lost while
+    the master still answers, or whether the master stopped answering. COMMIT is
+    not sent again, as that would run the other half's finalize again. A passing
+    COMMIT answers in about 1 s; runs 47494566038 (2026-12-05) and 48739795626
+    (2026-12-11) got no reply at all.
 - **`resource slot staged over the bulk pipe (pipe v2)`** stages a 96 KB WHX stub
   into the DOOMWAD pseudo bundle with the chunks over FW_CHUNK frames: BEGIN and
   COMMIT over HID, every data byte over the pipe. COMMIT must ACK, which verifies

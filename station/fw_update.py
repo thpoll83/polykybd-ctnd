@@ -122,6 +122,43 @@ class _FwLink:
             self.close()
         return drained
 
+    def read_reply(self, cmd: int, timeout_ms: int) -> tuple:
+        """(the next 'P' reply to ``cmd``, how many other reports came first).
+
+        The reply is None after ``timeout_ms``. A report for another command is a
+        late reply to an earlier request: it is counted and skipped, never returned
+        as this command's answer."""
+        if self._dev is None:
+            return None, 0
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        skipped = 0
+        try:
+            while True:
+                left_ms = int((deadline - time.monotonic()) * 1000)
+                if left_ms <= 0:
+                    return None, skipped
+                chunk = self._dev.read(64, timeout=left_ms)
+                if not chunk:
+                    return None, skipped
+                reply = bytes(chunk)
+                if len(reply) >= 2 and reply[0] == HID_POLYKYBD and reply[1] == cmd:
+                    return reply, skipped
+                skipped += 1
+        except Exception:
+            self.close()
+            return None, skipped
+
+    def xfer_cmd(self, payload: bytes, timeout_ms: int) -> tuple:
+        """Write one report, then :meth:`read_reply` for its command byte."""
+        if self._dev is None:
+            return None, 0
+        try:
+            self._dev.write(_frame(payload))
+        except Exception:
+            self.close()
+            return None, 0
+        return self.read_reply(payload[1], timeout_ms)
+
     def xfer(self, payload: bytes, timeout_ms: int) -> bytes | None:
         """Write one report and read one reply. Returns None on timeout/error
         and drops the handle so the caller can reopen()."""
@@ -162,6 +199,58 @@ def caps_from_image(image: bytes) -> dict | None:
     return {"board": m.group(1).decode("ascii", "replace"),
             "fw": m.group(2).decode("ascii", "replace"),
             "protocol": int(m.group(3))}
+
+
+# COMMIT relays to the other half, then checks the CRC and the signature: about
+# 1 s on the rig (2026-12-11). Two runs got no reply within this timeout at all.
+COMMIT_TIMEOUT_MS = 8000
+# After a COMMIT timeout: how much longer to listen for a late reply, so a slow
+# COMMIT can be told from one whose reply was lost.
+COMMIT_LATE_WAIT_MS = 20000
+
+
+def _status_text(reply: bytes | None) -> str:
+    """'ACK', 'NACK', 'no reply' or the status byte of one reply. Pure."""
+    if not reply or len(reply) < 3:
+        return "no reply"
+    if reply[2] == ACK:
+        return "ACK"
+    if reply[2] == NACK:
+        return "NACK"
+    return f"status {reply[2]:#04x}"
+
+
+def _diagnose_commit_silence(link: _FwLink, log: Callable[[str], None],
+                             sent: float) -> None:
+    """After a COMMIT without a reply: listen ``COMMIT_LATE_WAIT_MS`` longer for a
+    late one, then ask FW_UP_GET_VERSION (no side effects) whether the master still
+    answers. COMMIT is not sent again: that would run the other half's finalize again.
+
+    Runs 47494566038 (2026-12-05) and 48739795626 (2026-12-11) timed out here,
+    while every passing COMMIT answered in about 1 s. The console is stopped for
+    this section, so this is the only trace of what the keyboard did."""
+    if not link.is_open() and not link.open(timeout_s=5.0):
+        log("  COMMIT diagnosis: the raw HID interface is gone (the keyboard "
+            "re-enumerated or reset)")
+        return
+    late, skipped = link.read_reply(CMD_FW_UP_COMMIT, COMMIT_LATE_WAIT_MS)
+    waited = time.monotonic() - sent
+    if late is not None:
+        log(f"  COMMIT diagnosis: a late reply came {waited:.1f} s after the request: "
+            f"{_status_text(late)}" + (f", after {skipped} other report(s)" if skipped else ""))
+    else:
+        log(f"  COMMIT diagnosis: no reply {waited:.1f} s after the request"
+            + (f" ({skipped} report(s) for other commands)" if skipped else ""))
+    if not link.is_open() and not link.open(timeout_s=5.0):
+        log("  COMMIT diagnosis: the raw HID interface is gone after the wait")
+        return
+    ver, skipped = link.xfer_cmd(bytes([HID_POLYKYBD, CMD_FW_UP_GET_VERSION]), timeout_ms=2000)
+    if ver is None:
+        log("  COMMIT diagnosis: FW_UP_GET_VERSION got no reply either: the master "
+            "does not answer raw HID")
+    else:
+        log(f"  COMMIT diagnosis: FW_UP_GET_VERSION answered {_status_text(ver)}: "
+            "the master answers raw HID, so the COMMIT reply was lost or never sent")
 
 
 def _get_version(link: _FwLink, log: Callable[[str], None]) -> dict | None:
@@ -434,11 +523,16 @@ def stage_and_verify(bin_path: str, log: Callable[[str], None],
                 sig = fh.read()
             if len(sig) == FW_SIG_LEN:
                 half = FW_SIG_LEN // 2
+                answers = []
                 for part in (0, 1):
-                    link.xfer(bytes([HID_POLYKYBD, CMD_FW_UP_SIGNATURE, part])
-                              + sig[part * half:part * half + half], timeout_ms=2000)
+                    reply, skipped = link.xfer_cmd(
+                        bytes([HID_POLYKYBD, CMD_FW_UP_SIGNATURE, part])
+                        + sig[part * half:part * half + half], timeout_ms=2000)
+                    answers.append(_status_text(reply)
+                                   + (f" after {skipped} other report(s)" if skipped else ""))
                 signed = True
-                log("  signature sent (detached .sig found beside the image)")
+                log("  signature sent (detached .sig found beside the image): "
+                    f"part 0 {answers[0]}, part 1 {answers[1]}")
             else:
                 log(f"  ignoring {os.path.basename(sig_path)} — "
                     f"expected {FW_SIG_LEN} bytes, got {len(sig)}")
@@ -446,9 +540,14 @@ def stage_and_verify(bin_path: str, log: Callable[[str], None],
             log("  no .sig beside the image — staging UNSIGNED")
 
         # -- COMMIT: verify the keyboard's accumulated CRC32. No apply/reboot. --
-        reply = link.xfer(bytes([HID_POLYKYBD, CMD_FW_UP_COMMIT]), timeout_ms=8000)
+        sent = time.monotonic()
+        reply, skipped = link.xfer_cmd(bytes([HID_POLYKYBD, CMD_FW_UP_COMMIT]),
+                                       timeout_ms=COMMIT_TIMEOUT_MS)
+        if skipped:
+            log(f"  COMMIT: skipped {skipped} report(s) for other commands before its reply")
         if reply is None or len(reply) < 3:
             log("  FAIL: FW_UP_COMMIT — no reply")
+            _diagnose_commit_silence(link, log, sent)
             return False
 
         if reply[2] == ACK:
