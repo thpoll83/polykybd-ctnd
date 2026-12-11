@@ -537,6 +537,81 @@ class SuspendWakeEdenTest(unittest.TestCase):
                 self.assertEqual((kb.os, kb.os_eeprom),
                                  ([os_value, os_auto], [os_value, os_auto]))
 
+    def _lose_pin_replies(self, kb, reply, first=False):
+        """After the first suspend (or, with ``first``, from the start), apply the
+        next cmd 29 pin but answer ``reply`` to it, and count it as lost replies the
+        way ``RawHID.send()`` does."""
+        real, flush = kb.send, kb.suspend_flush
+        kb.lost_replies = kb.stale_replies = kb.timeouts_failed = kb.handle_opens = 0
+        state = {"woke": first}
+
+        def suspend_flush():
+            state["woke"] = True
+            flush()
+        kb.suspend_flush = suspend_flush
+
+        def send(data, **kw):
+            answer = real(data, **kw)
+            if state["woke"] and data[1] == tr.CMD_SET_OS and data[2] not in (0xFE, 0xFF):
+                state["woke"] = False      # the cleanup's pins answer normally
+                if reply is None:
+                    kb.lost_replies += 3
+                    kb.timeouts_failed += 1
+                return reply
+            return answer
+        kb.send = send
+
+    def test_a_lost_pin_reply_after_a_wake_is_reported_as_lost_not_refused(self):
+        # qmk run 48733539491: the keyboard logged "Set OS to 2" three times and
+        # the rig reported a refusal. The error must say no reply came, and that
+        # the keyboard took the pin.
+        kb = FakeKeyboard(style=0)
+        self._lose_pin_replies(kb, None)
+        lines = []
+        result, _seen = self._run(kb, log=lines.append)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("after the wake of round 1 got no reply", result["error"])
+        self.assertIn("lost replies 3", result["error"])
+        self.assertIn("failed sends 1", result["error"])
+        self.assertIn("GET_ID now: ACK", result["error"])
+        self.assertIn("OS now 2 pinned, before the pin 1 pinned: the pin was applied", result["error"])
+        self.assertTrue(any("reply diagnosis" in line for line in lines), lines)
+
+    def test_a_round_1_pin_the_OS_already_held_is_not_credited(self):
+        # The start state is OS 1 pinned and round 1 pins 1: an unchanged state says
+        # nothing about the lost request.
+        kb = FakeKeyboard(style=0, os_value=1, os_auto=False)
+        self._lose_pin_replies(kb, None, first=True)
+        result, _seen = self._run(kb)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("before the first suspend got no reply", result["error"])
+        self.assertIn("does not show whether the pin was applied", result["error"])
+
+    def test_a_pin_left_in_auto_mode_is_not_applied(self):
+        # Round 1 pins 1 while the start state is OS 1 in auto: auto must clear.
+        kb = FakeKeyboard(style=0, os_value=1, os_auto=True)
+        real = kb.send
+
+        def send(data, **kw):
+            if data[1] == tr.CMD_SET_OS and data[2] not in (0xFE, 0xFF) and not kb.dropped:
+                kb.dropped = True          # lost, and not applied
+                return None
+            return real(data, **kw)
+        kb.dropped = False
+        kb.send = send
+        result, _seen = self._run(kb)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("OS now 1 auto, before the pin 1 auto: the pin was NOT applied",
+                      result["error"])
+
+    def test_a_NACKed_pin_is_reported_as_a_NACK(self):
+        kb = FakeKeyboard(style=0)
+        self._lose_pin_replies(kb, bytes([POLY_CHANNEL, tr.CMD_SET_OS, ord("!")]))
+        result, _seen = self._run(kb)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("got NACK", result["error"])
+        self.assertIn("lost replies 0", result["error"])
+
     def test_a_failure_after_the_park_restores_the_original_style_in_EEPROM(self):
         # Original Eden; the park writes 0; the crash read then fails before any
         # suspend. RAM reads Eden again after the cleanup's set, EEPROM must too.
