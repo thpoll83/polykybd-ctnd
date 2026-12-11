@@ -60,8 +60,6 @@ class CapsFromImageTest(unittest.TestCase):
         self.assertNotEqual(caps_from_image(IMAGE)["fw"], "0.15.4")
 
 
-
-
 class RequireIdentityTest(unittest.TestCase):
     """The UI's "Measure phase now" stages only an image it can match to the
     running build: without a GET_ID literal it must refuse before BEGIN."""
@@ -136,10 +134,6 @@ class MissingKeyboardHintTest(unittest.TestCase):
         from station.fw_update import missing_keyboard_hint
         hint = missing_keyboard_hint(0x2021, 0x2007, self._tree([("1d6b", "0002")]))
         self.assertIn("no PolyKybd on USB", hint)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BeginTimeoutTest(unittest.TestCase):
@@ -348,3 +342,7 @@ class CommitConsoleHooksTest(unittest.TestCase):
         self.assertIs(ok, True)
         self.assertIn("commit", events)
         self.assertTrue(any("before_commit hook failed" in line for line in logs), logs)
+
+
+if __name__ == "__main__":
+    unittest.main()

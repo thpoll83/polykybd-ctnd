@@ -985,10 +985,6 @@ class UsbSuspendCtlTest(unittest.TestCase):
         self.assertEqual(self.read("drivers", "usb-storage", "unbind"), "")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CommitConsoleTest(unittest.TestCase):
     """The runner's console window around the firmware-staging COMMIT."""
 
@@ -1020,3 +1016,7 @@ class CommitConsoleTest(unittest.TestCase):
         hooks["after_commit"]()
         self.assertEqual(calls[-1], "stop")
         self.assertEqual(flushed, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()
