@@ -793,6 +793,14 @@ runner user cannot write means a rig provisioned before the dialout/udev step of
     not sent again, as that would run the other half's finalize again. A passing
     COMMIT answers in about 1 s; runs 47494566038 (2026-12-05) and 48739795626
     (2026-12-11) got no reply at all.
+  - **The firmware console is open for the signature and COMMIT** (both the
+    stage+verify check and the apply round-trip), although it is stopped for the rest
+    of the firmware-update section. `stage_and_verify(before_commit=, after_commit=)`
+    runs after the last chunk is delivered and USB is back (only BEGIN's erase tears
+    it down); the runner reopens the console there and stops it after COMMIT,
+    whatever COMMIT returned. Look for `firmware console open for the signature and
+    COMMIT`, then the keyboard's `FW_UP_SIGNATURE` and `FW_UP_COMMIT:` lines and, on
+    HIL images, its `USB watch` lines.
 - **`resource slot staged over the bulk pipe (pipe v2)`** stages a 96 KB WHX stub
   into the DOOMWAD pseudo bundle with the chunks over FW_CHUNK frames: BEGIN and
   COMMIT over HID, every data byte over the pipe. COMMIT must ACK, which verifies

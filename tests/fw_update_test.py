@@ -60,8 +60,6 @@ class CapsFromImageTest(unittest.TestCase):
         self.assertNotEqual(caps_from_image(IMAGE)["fw"], "0.15.4")
 
 
-
-
 class RequireIdentityTest(unittest.TestCase):
     """The UI's "Measure phase now" stages only an image it can match to the
     running build: without a GET_ID literal it must refuse before BEGIN."""
@@ -136,10 +134,6 @@ class MissingKeyboardHintTest(unittest.TestCase):
         from station.fw_update import missing_keyboard_hint
         hint = missing_keyboard_hint(0x2021, 0x2007, self._tree([("1d6b", "0002")]))
         self.assertIn("no PolyKybd on USB", hint)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BeginTimeoutTest(unittest.TestCase):
@@ -277,3 +271,78 @@ class StatusTextTest(unittest.TestCase):
         for reply, want in cases:
             with self.subTest(reply=reply):
                 self.assertEqual(fw._status_text(reply), want)
+
+
+class CommitConsoleHooksTest(unittest.TestCase):
+    """``before_commit`` / ``after_commit`` bracket the signature and COMMIT: the
+    runner opens the firmware console there (RIG_INCIDENTS.md, silent COMMIT)."""
+
+    def _run(self, commit, before=None):
+        import tempfile
+        import station.fw_update as fw
+        events = []
+
+        class FakeLink:
+            last_error = None
+            def __init__(self, *a): pass
+            def open(self, *a, **k): return True
+            def close(self): events.append("close")
+            def is_open(self): return True
+            def xfer(self, data, *a, **k):
+                return bytes([0x50, data[1], fw.ACK]) + bytes(8)
+
+        def sign_and_commit(*_a, **_k):
+            events.append("commit")
+            return commit()
+
+        orig = (fw._FwLink, fw._get_version, fw._sign_and_commit,
+                fw.bulk_pipe.fw_chunk_skip_reason)
+        fw._FwLink = FakeLink
+        fw._get_version = lambda link, log: {"version": "0.15.5", "size": 1, "crc": 0}
+        fw._sign_and_commit = sign_and_commit
+        fw.bulk_pipe.fw_chunk_skip_reason = lambda *a, **k: "no pipe in this test"
+        logs = []
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+                f.write(IMAGE)
+                f.flush()
+                try:
+                    ok = fw.stage_and_verify(
+                        f.name, logs.append,
+                        before_commit=before or (lambda: events.append("open console")),
+                        after_commit=lambda: events.append("stop console"))
+                except RuntimeError as exc:
+                    ok = exc
+        finally:
+            (fw._FwLink, fw._get_version, fw._sign_and_commit,
+             fw.bulk_pipe.fw_chunk_skip_reason) = orig
+        return ok, events, logs
+
+    def test_the_console_window_brackets_exactly_the_commit(self):
+        ok, events, _logs = self._run(lambda: True)
+        self.assertIs(ok, True)
+        self.assertEqual(events, ["open console", "commit", "stop console", "close"])
+
+    def test_a_failed_commit_still_stops_the_console(self):
+        ok, events, _logs = self._run(lambda: False)
+        self.assertIs(ok, False)
+        self.assertEqual(events[-2:], ["stop console", "close"])
+
+    def test_an_exception_in_commit_still_stops_the_console(self):
+        def boom():
+            raise RuntimeError("link gone")
+        ok, events, _logs = self._run(boom)
+        self.assertIsInstance(ok, RuntimeError)
+        self.assertEqual(events[-2:], ["stop console", "close"])
+
+    def test_a_failing_open_hook_does_not_stop_the_staging(self):
+        def broken():
+            raise OSError("no console")
+        ok, events, logs = self._run(lambda: True, before=broken)
+        self.assertIs(ok, True)
+        self.assertIn("commit", events)
+        self.assertTrue(any("before_commit hook failed" in line for line in logs), logs)
+
+
+if __name__ == "__main__":
+    unittest.main()
