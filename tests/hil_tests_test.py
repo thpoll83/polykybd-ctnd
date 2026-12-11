@@ -82,6 +82,25 @@ class FakeMarkerDevice:
         return None
 
 
+class ReplyOutcomeTest(unittest.TestCase):
+
+    def test_each_kind_of_answer(self):
+        p, cmd = hil_tests.POLY_CHANNEL, hil_tests.CMD_SET_OS
+        cases = [
+            (None, "no reply"),
+            (b"", "no reply"),
+            (bytes([p, cmd, ord(".")]), "ACK"),
+            (bytes([p, cmd, ord("!")]), "NACK"),
+            (bytes([p, 7, ord(".")]), "a reply to cmd 7"),
+            (bytes([p, cmd, 0x2A]), "status byte 0x2a"),
+            (bytes([0x00, cmd, ord(".")]), "a malformed reply (001d2e)"),
+            (bytes([p, cmd]), "a malformed reply (501d)"),
+        ]
+        for resp, want in cases:
+            with self.subTest(resp=resp):
+                self.assertEqual(hil_tests.reply_outcome(resp, cmd), want)
+
+
 class TestFreshBootMarker(unittest.TestCase):
 
     def test_passes_on_a_clean_boot(self):

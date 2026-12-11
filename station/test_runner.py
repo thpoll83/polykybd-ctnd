@@ -19,7 +19,7 @@ from .uf2 import uf2_file_to_bin, Uf2Error
 from .hil_tests import (begin_session, parse_device_caps, skip_reason, measure_split_link,
                         LINK_OK, LINK_NO_SUMMARY, TIER_EXTENDED, IDLE_STYLE_EDEN,
                         IDLE_ENGAGE_TIMEOUT_S, CMD_IDLE_STATE, CMD_SET_OS, CRASH_HID_FLAG_PRESENT,
-                        read_os_state, pin_os, engage_os_auto,
+                        read_os_state, pin_os, pin_os_outcome, reply_outcome, engage_os_auto,
                         _crash_record_body, _wait_for_reboot, describe_crash_record,
                         suspend_round_verdict, SUSPEND_RETURN_S)
 from .config import QMK_VENDOR_ID, QMK_PRODUCT_ID
@@ -1520,9 +1520,14 @@ class TestRunner:
                 # pinned OS each round gives every suspend flush a real flash write
                 # while Eden runs, which is the condition the bug needs.
                 pin = SUSPEND_OS_PINS[(n - 1) % len(SUSPEND_OS_PINS)]
-                if not pin_os(self._raw, pin):
-                    raise RuntimeError(f"round {n}: pinning OS {pin} (cmd 29) was "
-                                       "refused")
+                counts = self._reply_counts()
+                outcome = pin_os_outcome(self._raw, pin)
+                if outcome != "ACK":
+                    where = "before the first suspend" if n == 1 else \
+                        f"after the wake of round {n - 1}"
+                    raise RuntimeError(
+                        f"round {n}: pinning OS {pin} (cmd 29) {where} got {outcome}; "
+                        + self._diagnose_reply(counts, pin))
                 self._suspend_round(n, suspender)
 
             for which, side in ((0, "master"), (1, "slave")):
@@ -1599,6 +1604,38 @@ class TestRunner:
                     self.log(f"[runner] restore idle style {original}: "
                              + ("ok" if restored else "FAILED — the rig keeps the test "
                                 "value until someone sets it back"))
+
+    def _reply_counts(self) -> tuple:
+        """The kept handle's reply counters, to diff around one request."""
+        raw = self._raw
+        return tuple(getattr(raw, k, 0) for k in
+                     ("lost_replies", "stale_replies", "timeouts_failed", "handle_opens"))
+
+    def _diagnose_reply(self, before: tuple, pin: int) -> str:
+        """Why a cmd 29 pin got no ACK: the handle's counters since ``before``, a
+        single-attempt GET_ID, and whether the keyboard took the pin anyway.
+
+        Run 48733539491 logged "Set OS to 2" three times while the rig saw no
+        reply, so a lost reply and a refusal need telling apart."""
+        after = self._reply_counts()
+        lost, stale, failed, opens = (a - b for a, b in zip(after, before))
+        parts = [f"lost replies {lost}, stale replies {stale}, "
+                 f"failed sends {failed}, handle reopens {opens}"]
+        try:
+            ident = self._raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]), attempts=1)
+            parts.append(f"GET_ID now: {reply_outcome(ident, CMD_GET_ID)}")
+        except Exception as exc:  # noqa: BLE001 — the interface can be gone
+            parts.append(f"GET_ID now raised {exc}")
+        state = read_os_state(self._raw)
+        if state is None:
+            parts.append("OS state unreadable")
+        else:
+            parts.append(f"active OS now {state[0]} "
+                         + ("(the pin was applied)" if state[0] == pin
+                            else "(the pin was NOT applied)"))
+        message = "; ".join(parts)
+        self.log(f"[runner] suspend/wake: reply diagnosis: {message}")
+        return message
 
     def _suspend_round(self, n: int, suspender) -> None:
         """One idle-Eden → suspend → wake round. Raises on a failed round."""

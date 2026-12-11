@@ -3106,10 +3106,35 @@ def read_os_state(raw: RawHID):
     return None
 
 
+def reply_outcome(resp, cmd: int) -> str:
+    """What one ``RawHID.send()`` answer to ``cmd`` was. Pure.
+
+    "ACK" or "NACK" for a reply to ``cmd``; "no reply" when every attempt timed
+    out (``send()`` returned None); else a short description of what came back.
+    A caller that only checks for ACK reports a lost reply as a refusal, which
+    hid the cause of one suspend/wake failure (qmk run 48733539491)."""
+    if not resp:
+        return "no reply"
+    if len(resp) < 3 or resp[0] != POLY_CHANNEL:
+        return f"a malformed reply ({bytes(resp[:4]).hex()})"
+    if resp[1] != cmd:
+        return f"a reply to cmd {resp[1]}"
+    if resp[2] == ACK:
+        return "ACK"
+    if resp[2] == NACK:
+        return "NACK"
+    return f"status byte 0x{resp[2]:02x}"
+
+
+def pin_os_outcome(raw: RawHID, os_value: int) -> str:
+    """Pin the host OS (cmd 29, flags bit0 = manual); :func:`reply_outcome` of it."""
+    return reply_outcome(raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, os_value, 0x01])),
+                         CMD_SET_OS)
+
+
 def pin_os(raw: RawHID, os_value: int) -> bool:
     """Pin the host OS (cmd 29, flags bit0 = manual). Marks the OS block dirty."""
-    resp = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, os_value, 0x01]))
-    return bool(resp and len(resp) >= 3 and resp[1] == CMD_SET_OS and resp[2] == ACK)
+    return pin_os_outcome(raw, os_value) == "ACK"
 
 
 def engage_os_auto(raw: RawHID) -> bool:

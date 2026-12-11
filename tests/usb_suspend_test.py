@@ -537,6 +537,53 @@ class SuspendWakeEdenTest(unittest.TestCase):
                 self.assertEqual((kb.os, kb.os_eeprom),
                                  ([os_value, os_auto], [os_value, os_auto]))
 
+    def _lose_pin_replies(self, kb, reply):
+        """After the first suspend, apply cmd 29 pins but answer ``reply`` to them,
+        and count each as a lost reply the way ``RawHID.send()`` does."""
+        real, flush = kb.send, kb.suspend_flush
+        kb.lost_replies = kb.stale_replies = kb.timeouts_failed = kb.handle_opens = 0
+        state = {"woke": False}
+
+        def suspend_flush():
+            state["woke"] = True
+            flush()
+        kb.suspend_flush = suspend_flush
+
+        def send(data, **kw):
+            answer = real(data, **kw)
+            if state["woke"] and data[1] == tr.CMD_SET_OS and data[2] not in (0xFE, 0xFF):
+                state["woke"] = False      # the cleanup's pins answer normally
+                if reply is None:
+                    kb.lost_replies += 3
+                    kb.timeouts_failed += 1
+                return reply
+            return answer
+        kb.send = send
+
+    def test_a_lost_pin_reply_after_a_wake_is_reported_as_lost_not_refused(self):
+        # qmk run 48733539491: the keyboard logged "Set OS to 2" three times and
+        # the rig reported a refusal. The error must say no reply came, and that
+        # the keyboard took the pin.
+        kb = FakeKeyboard(style=0)
+        self._lose_pin_replies(kb, None)
+        lines = []
+        result, _seen = self._run(kb, log=lines.append)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("after the wake of round 1 got no reply", result["error"])
+        self.assertIn("lost replies 3", result["error"])
+        self.assertIn("failed sends 1", result["error"])
+        self.assertIn("GET_ID now: ACK", result["error"])
+        self.assertIn("active OS now 2 (the pin was applied)", result["error"])
+        self.assertTrue(any("reply diagnosis" in line for line in lines), lines)
+
+    def test_a_NACKed_pin_is_reported_as_a_NACK(self):
+        kb = FakeKeyboard(style=0)
+        self._lose_pin_replies(kb, bytes([POLY_CHANNEL, tr.CMD_SET_OS, ord("!")]))
+        result, _seen = self._run(kb)
+        self.assertEqual(result["status"], "fail", result)
+        self.assertIn("got NACK", result["error"])
+        self.assertIn("lost replies 0", result["error"])
+
     def test_a_failure_after_the_park_restores_the_original_style_in_EEPROM(self):
         # Original Eden; the park writes 0; the crash read then fails before any
         # suspend. RAM reads Eden again after the cleanup's set, EEPROM must too.

@@ -366,6 +366,12 @@ and relative links were adjusted to suit a standalone file.
   - It runs right after the graded suite, while the console is still live, and only
     when the suite is green. It reboots the master, so `reboot_persistence` and the
     firmware-update section after it start from a fresh boot.
+  - **A pin without an ACK names what came back**: `no reply`, `NACK` or another
+    reply (`reply_outcome()`). The runner then logs `reply diagnosis`: the handle's
+    lost and stale reply counts and reopens during the pin, a single-attempt GET_ID,
+    and whether the active OS is the pin anyway. Run 48733539491 (qmk, 2026-12-11)
+    failed with "refused" after the wake of round 1 while the firmware logged the
+    pin three times, so the replies were lost, not refused. It passed on the re-run.
   - ⚠️ **Three rounds is coverage, not proof.** The race is a few ms per suspend.
     Read `round N: Eden running, port suspended after X s` in the log to confirm
     each round really suspended with Eden on.
