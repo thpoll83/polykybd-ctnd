@@ -185,3 +185,95 @@ class BeginTimeoutTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(len(fails), 1)
         self.assertIn("slave half never confirmed its erase", fails[0])
+
+
+class _FakeDev:
+    """A hid.Device stand-in: ``reads`` is what each read() returns, in order
+    (None for a timeout); ``answers`` maps a written command byte to the reports
+    the device queues after that write."""
+
+    def __init__(self, reads=(), answers=None):
+        self.reads = list(reads)
+        self.answers = answers or {}
+        self.written = []
+
+    def write(self, report):
+        self.written.append(bytes(report))
+        cmd = bytes(report)[2] if len(report) > 2 else None   # _frame() puts 0x00 first
+        self.reads.extend(self.answers.get(cmd, []))
+
+    def read(self, _n, timeout=0):
+        return self.reads.pop(0) if self.reads else None
+
+    def close(self):
+        pass
+
+
+class ReadReplyTest(unittest.TestCase):
+
+    def _link(self, dev):
+        import station.fw_update as fw
+        link = fw._FwLink(0, 0)
+        link._dev = dev
+        return link
+
+    def test_a_report_for_another_command_is_skipped_and_counted(self):
+        import station.fw_update as fw
+        dev = _FakeDev([bytes([0x50, fw.CMD_FW_UP_SIGNATURE, fw.ACK]),
+                        bytes([0x50, fw.CMD_FW_UP_COMMIT, fw.ACK])])
+        reply, skipped = self._link(dev).read_reply(fw.CMD_FW_UP_COMMIT, 1000)
+        self.assertEqual(reply[1], fw.CMD_FW_UP_COMMIT)
+        self.assertEqual(skipped, 1)
+
+    def test_only_other_reports_is_no_reply(self):
+        import station.fw_update as fw
+        dev = _FakeDev([bytes([0x50, fw.CMD_FW_UP_SIGNATURE, fw.ACK])])
+        self.assertEqual(self._link(dev).read_reply(fw.CMD_FW_UP_COMMIT, 1000), (None, 1))
+
+
+class CommitSilenceDiagnosisTest(unittest.TestCase):
+    """What the rig logs after a FW_UP_COMMIT without a reply (runs 47494566038,
+    48739795626): a late reply, or whether the master still answers raw HID."""
+
+    def _diagnose(self, dev):
+        import station.fw_update as fw
+        link = fw._FwLink(0, 0)
+        link._dev = dev
+        logs = []
+        fw._diagnose_commit_silence(link, logs.append, fw.time.monotonic())
+        return " | ".join(logs)
+
+    def test_a_late_reply_is_reported_with_its_status(self):
+        import station.fw_update as fw
+        dev = _FakeDev([bytes([0x50, fw.CMD_FW_UP_COMMIT, fw.ACK])],
+                       {fw.CMD_FW_UP_GET_VERSION: [bytes([0x50, fw.CMD_FW_UP_GET_VERSION, fw.ACK])]})
+        text = self._diagnose(dev)
+        self.assertIn("a late reply came", text)
+        self.assertIn(": ACK", text)
+        self.assertIn("the master answers raw HID", text)
+        self.assertNotIn("lost or never sent", text)   # the reply came, late
+
+    def test_a_lost_reply_from_a_live_master(self):
+        import station.fw_update as fw
+        dev = _FakeDev([], {fw.CMD_FW_UP_GET_VERSION: [bytes([0x50, fw.CMD_FW_UP_GET_VERSION, fw.ACK])]})
+        text = self._diagnose(dev)
+        self.assertIn("no reply", text)
+        self.assertIn("the master answers raw HID, so the COMMIT reply was lost or never sent", text)
+        self.assertEqual(dev.written[-1][2], fw.CMD_FW_UP_GET_VERSION)
+        self.assertNotIn(fw.CMD_FW_UP_COMMIT, [w[2] for w in dev.written])   # never re-sent
+
+    def test_a_silent_master(self):
+        text = self._diagnose(_FakeDev([]))
+        self.assertIn("FW_UP_GET_VERSION got no reply either", text)
+
+
+class StatusTextTest(unittest.TestCase):
+
+    def test_each_status(self):
+        import station.fw_update as fw
+        cases = [(None, "no reply"), (b"P", "no reply"),
+                 (bytes([0x50, 0x42, fw.ACK]), "ACK"), (bytes([0x50, 0x42, fw.NACK]), "NACK"),
+                 (bytes([0x50, 0x42, ord("?")]), "status 0x3f")]
+        for reply, want in cases:
+            with self.subTest(reply=reply):
+                self.assertEqual(fw._status_text(reply), want)
