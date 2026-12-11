@@ -1,0 +1,87 @@
+#path	blob	lines	summary
+hardware/rig-hat/tools/back_silk_art.py	da06c1856b13df7be6f01262c2c43c0d29f083d7	264	Back silkscreen artwork of the rig board, added to the KiCad-edited board in place:
+hardware/rig-hat/tools/export_fab.py	cf24d0f9e1867761c5b6a5e15bd2c1aa13a8fea7	161	Fabrication output of the rig board, in the layout the PolyKybd boards use
+hardware/rig-hat/tools/gen_pcb.py	dc97b930ffc959bed3af7cbcc7f63f561b354c4a	859	Generate rig_hat.kicad_pcb (KiCad 9, 4 layers) from rig_hat.kicad_sch: outline,
+hardware/rig-hat/tools/gen_schematic.py	de82499767a132a5c47ca3c7d1849ee4c912f85f	952	Generate rig_hat.kicad_sch (KiCad 8 file format, read by KiCad 9) for the HIL rig's Raspberry Pi 4 HAT.
+hardware/rig-hat/tools/route_board.py	1f23c9e06d65ab683735a2ef2086978565b61ffc	494	Route the board-level nets of rig_hat.kicad_pcb, after gen_pcb.py.
+hardware/rig-hat/tools/silk_art.py	85d476e9b8e4079af196d259e7074602a4c51e08	347	Silkscreen artwork of the rig board, drawn by gen_pcb.py after the labels:
+hardware/rig-hat/tools/wiring_svg.py	957f704d6ec3b3f1adafa1e62d7cbc25de1dcdf2	204	Wiring diagram of the rig HAT: which HAT pin goes to which keyboard pin.
+perf/fixtures/capture_app_switch.py	ca8497f338052203497722f57abecaaf601037c1	142	Record the exact HID report stream PolyKybdHost sends for an app switch.
+scripts/pcb_outline.py	7d8414c945c1f4dd85f37447e811cb3a10dec1a5	177	Export the Edge.Cuts outline of a PolyKybd board as an SVG for the camera view.
+station/__init__.py	e69de29bb2d1d6434b8b29ae775ad8c2e48c5391	0	
+station/agent_keys.py	56a65337141d3335500b409a5327461bbc8e6ee0	91	Cmd 45 AI and cmd 46 AI_CARD (protocol v31): the agent keys. Request packing
+station/apply_cue.py	87c4852215246458937460444bc26758c57ff9a4	78	The orange cue of both halves during a firmware apply, seen by the camera.
+station/bulk_pipe.py	f069f1b5d774e5b8c6367b7be77cc31a84a67bdb	356	The keyboard's bulk pipe on the rig: find it, open it raw, measure it.
+station/camera.py	386904f4936d7fba028c19914ff6c1b79d5af1ff	1436	Rig camera: snapshots for the UI and the RGB phase check between the halves.
+station/ci_sync.py	81d3a10a615b92ecb2b867151379b66a6acd85af	374	Sync the installed station to ``origin/main`` before a CI job, under the rig lock.
+station/combos.py	8a7b9aa3864012bdc8f67eef3521517fd39f5555	67	Cmd 48 (protocol v33+): runtime combos and tap dance. Request packing and reply
+station/config.py	01975d13366bc7b3e923db741c9c6d87e729bf55	143	
+station/console_log.py	8cfca84126e9c17aec161227448e565ae12d3207	261	Capture and parse the keyboard's QMK HID console output.
+station/cue_checks.py	b1cb8931dd807499471584202c64d145645899c9	128	Report-only checks of both halves' flash cue and status displays (camera).
+station/first_run_tutorial.py	81d15def20dd2c4961deca7c7fa56536d32949df	279	The first-run tutorial on the rig (TIER_TUTORIAL): key presses over HID cmd 14 and
+station/flash.py	0480cddd017174348dfd754729db153c0442f33c	348	
+station/fw_update.py	ae8628d2f953724d67fd962b0ecabb1efcc7d75f	661	HID firmware-update (stage + verify) client for the HIL rig.
+station/hid.py	e3518273422998b4bcdf173f664aa8dca31cec5d	513	
+station/hil_tests.py	4e339b21f504abaf01709a8cf571c8b1c7707273	5434	Concrete HIL test cases for the PolyKybd test/deploy station.
+station/host_tutorial.py	207b474bf0fbd2664c2c68e6bf45ad9589fd9ae7	111	Cmd 49 HOST TUTORIAL (protocol v35): request packing and reply parsing for the HIL
+station/iso_lang_country.py	07cd683ab7ae3a837261178c2e4d01d7d5332cc3	76	FROZEN single source of truth: ISO 639-1 language + ISO 3166-1 alpha-2
+station/key_attention.py	b271de6589a65be7ab357d499639f12fd33af1d4	64	Cmd 47 KEY ATTENTION (protocol v32): the focus ripple on one key. Request
+station/perf.py	5be1d33e4046ba8683898377a5d619f5e621d841	858	Automated firmware performance measurement on the HIL rig.
+station/perf_runner.py	23931edc33d93717d32e4be6a70feaefa2f512df	781	Flash a profiling firmware, run the performance workloads, report the numbers.
+station/probe.py	45dc669572b4a5ecd9fe19792adcc03d449ece73	154	Load an ad-hoc HIL *probe* committed on the firmware branch.
+station/rig_hat.py	cff8fa60aca4da0e33112821994c0df7b4a4b24c	434	Drivers for the rig HAT (hardware/rig-hat, rev A).
+station/rig_lock.py	4a3532bf03cae9da443f10309424b23d5317e9b0	118	One lock on the rig hardware for the UI and the CI runners.
+station/set_handedness.py	8ce609da23a2878d82a4de6e0e802ed9a26c2dc2	68	Set the keyboard's handedness (EE_HANDS) over Raw HID — cmd 25 (0x19).
+station/status_watch.py	927b0ab774bc913ecc67ab669a9ca3b06b660eb7	147	Watch both status displays with the camera during a HIL run.
+station/stop_points.py	41039aa359cc5608134129b661d96dd8794fe0d2	29	Sections that a "Stop run" of the UI must not cut.
+station/tap_terms.py	6e735b18352fd3148f4b21a995eb5b9045d0ed9f	72	Cmd 44 (protocol v29+): the tap-hold terms. Request packing and reply parsing,
+station/test_runner.py	a2046d6893b8d255d16aae59f6d8b2f3c774b925	2281	
+station/timeouts.py	41cb79ece6deda6c37e731502ce87daf5bc03436	397	Time limits for the external commands the rig runs, in one place.
+station/uf2.py	0e6ab268c3c9bfb1cc7d73174605d6f4b1cb2067	77	UF2 -> raw image conversion, so the rig can stage the image it is running.
+station/ui/__init__.py	e69de29bb2d1d6434b8b29ae775ad8c2e48c5391	0	
+station/ui/app.py	6c59ab70ac03be4cd6f01aaee8d13de66feac99d	2740	
+station/usb_midi.py	734acfe9248e1e3f72574076aae3f425eeb628cf	94	The keyboard's USB MIDI interfaces, read from sysfs.
+station/usb_suspend.py	0ae960b758446d41aecff2468eff573773502201	283	USB-suspend the master from the Pi, without cutting its power.
+station/user_lang.py	d987750f8583461e76f9c791796fa9e5f6172887	107	Cmd 51 (protocol v41+): user language slots. Request packing, reply parsing and the
+station/via_values.py	00d509c8442c1e28d5da0294fdffdaa2fc21f755	86	VIA values on the legacy raw HID ids (protocol v39+). Request packing and reply
+tests/__init__.py	a4e40e534e6a84db241abfe5076962a90f8a71bd	1	
+tests/agent_keys_test.py	36d76007551d0a6629359a88831243597f189fb1	149	Cmd 45 AI and cmd 46 AI_CARD (agent keys, v31): the packers and parsers, and
+tests/apply_cue_test.py	f2afd3f7bf762358ce7577709f7075c6c9e41eb8	244	station/apply_cue.py: the per-half timeline of the apply's orange cue.
+tests/bulk_pipe_test.py	5c4f8b3d41c7c29939279610d2daa52a4a389ecf	395	Offline tests for the bulk pipe check (no hardware, no tty).
+tests/camera_test.py	6f7f623de2a787430364c1303aba9fa1eb0e318b	1175	Offline tests for station/camera.py: settings, parsing and the phase analysis.
+tests/ci_sync_test.py	3252d245f0c2a0b1d80d00bba2b1d7b239a5f267	662	Offline tests for the CI sync (station/ci_sync.py).
+tests/code_watch_test.py	438b2be8f75daff14cb44b6f04ac9b0a93201bb8	388	The UI restarts itself after the checkout changed (station/ui/app.py,
+tests/combos_test.py	5f29bcd740a03d4d0b6aca0d4373acc765168f7b	109	Cmd 48 (runtime combos / tap dance): the packers, the parsers, and
+tests/console_log_test.py	c67049e5da202dea1d33918bcc7781065a3bf098	180	Offline tests for the firmware-console tap and the split-link health parser.
+tests/control_queue_test.py	c4daf46ca91edd5cdc1982d49d4ece3a4034ca01	458	Manual controls during a run are queued (station/ui/app.py, _submit_control).
+tests/cue_checks_test.py	1fb2e1ec51142573e53715f4350942e65046a7e1	267	station/cue_checks.py: the staging cue start, the update screen and the reboot.
+tests/doom_pack_test.py	d2756edca4643f225f758c80bb9da2dc02fff30f	122	Offline tests for the TIER_DOOM signed-engine-pack checks (FW-9).
+tests/first_run_tutorial_test.py	d9665de41664a1768f0c2f96242dbc999c09ba47	307	First-run tutorial (TIER_TUTORIAL): the cmd 14 packer, the console parsers, and the
+tests/flash_test.py	deb14f1da9b88296335359c3435fee589620b273	168	Offline tests for the flasher's BOOTSEL device targeting (no GPIO, no USB).
+tests/fw_update_test.py	e8fda5b6b224e094d0d4a8944a295cb6aba1973b	348	Offline tests for the firmware-update client's version cross-check.
+tests/hid_test.py	23be5f80766fec6e035961c845dc8d90ebc26e91	166	Offline tests for RawHID.send()'s kept handle.
+tests/hidapi_lock_test.py	2e09a49c020f652e8d86e8b42c043b8901f9806a	121	Every libhidapi call that touches its process-wide state is serialised.
+tests/hil_tests_test.py	b0e0104a21a871e4b0a27a9e97b6fd86a941442c	1558	Offline tests for the HIL suite's non-idempotent-command handling.
+tests/host_tutorial_test.py	1d38e94c758fbd7a28664d4fa0c0861095b10857	256	Cmd 49 HOST TUTORIAL (v35): the packers, and both HIL tests against a fake board
+tests/key_attention_test.py	fdf368bb8ceaabe0efaddd967059d8501ab4e983	196	Cmd 47 KEY ATTENTION (v32) and its GUIDE op (v34): the packers, and the HIL tests
+tests/macro_hil_test.py	862a4e6cb5dae2a35003950b46112a76418efbff	433	Offline tests for the macro HIL test's windowing arithmetic.
+tests/perf_test.py	be81aa618c18fb026b08f3c1c84294fbeda1b5bb	994	Offline tests for the performance harness — no rig, no keyboard required.
+tests/probe_test.py	df0d489d0024a4178c0003c16093a4c46099f29d	205	Offline tests for the ad-hoc HIL probe loader (``station.probe``).
+tests/reboot_persistence_test.py	d575bd6f87d4ea108a4d3608f992be47e2e7d7cb	220	TestRunner.reboot_persistence against a fake board (no hardware).
+tests/rig_hat_test.py	9aa0094767d24563919ea16c83c416ebce6c0f3c	370	Offline tests for the rig HAT drivers (no GPIO, no I2C, no PWM).
+tests/rig_lock_banner_test.py	c3cdb5356c0e186277463fd77c7d1927dc3a60d5	145	The red banner for a rig lock file that cannot be opened.
+tests/rig_lock_test.py	92d14b379b66157cf394e1ff479c5ef59520aa5b	118	The rig lock shared by the UI and the CI runners (station/rig_lock.py).
+tests/runner_ctl_test.py	d2edbaac6764869e08633755628e15d8a4617271	164	Offline tests for scripts/runner-ctl.sh (HIL-7).
+tests/self_update_test.py	c54d70168437a275a1abfe3e1fc69f9c3daa4c35	977	Offline tests for scripts/self-update.sh.
+tests/split_link_apply_test.py	b89fc429ce5edeab0243b9042048bc7bb029f06d	907	Offline tests for the post-APPLY slave/link assertion.
+tests/stale_runs_test.py	71b52320e36afe891eaf61887d322fbef4385264	380	The Runner tab's stale-run rule and the cancel fallback (station/ui/app.py).
+tests/status_watch_test.py	531c6e096242a47ee63b201c9e9964a69a7294ae	186	The status-display watch and the camera's backlight / display measurements.
+tests/stop_run_test.py	7ddc22491311fefa2b7a759718476175d0482ff3	417	"Stop run" for an action that the UI started (station/ui/app.py, on_stop_run).
+tests/tap_terms_test.py	efc285b996f68ab2480ede6114777e8bd61c2c64	158	Cmd 44 (tap-hold terms, Auto Shift): the request packers, the reply parsers,
+tests/timeouts_test.py	981a7d99cb41f88b5b28e86e952c07fef94e2bda	650	The time limits (station/timeouts.py) and run_bounded.
+tests/uf2_test.py	ab07c091b67aa019bae683c88358e72fe990e134	187	Offline tests for the UF2 -> raw image conversion.
+tests/update_fallback_test.py	2677a8049ff99c6efcad97dc9a7862f50da5c1dc	716	The UI's fallback update and its restart (station/ui/app.py).
+tests/usb_midi_test.py	3367b3e2d1034d00b7c799123412bc3c61c3b87c	109	Offline tests for the USB MIDI interface check (no hardware).
+tests/usb_suspend_test.py	c3d851a8e78fab43dd576c387a935ad793cf60b9	1022	Offline tests for the USB suspend/wake check (no hardware, no sysfs).
+tests/user_lang_test.py	a19284f32e9616ff7c0e2210b830ce8a41d3540b	45	station/user_lang.py: cmd 51 request packing and reply parsing (offline).
+tests/via_values_test.py	bdd62fc3435ac0e919fe1517ea630a400084bfe3	46	Offline checks of station/via_values.py against the firmware's wire format

@@ -1,0 +1,752 @@
+#module	imports	names	at
+hardware.rig-hat.tools.back_silk_art	math		hardware/rig-hat/tools/back_silk_art.py:17
+hardware.rig-hat.tools.back_silk_art	re		hardware/rig-hat/tools/back_silk_art.py:18
+hardware.rig-hat.tools.back_silk_art	sys		hardware/rig-hat/tools/back_silk_art.py:19
+hardware.rig-hat.tools.back_silk_art	pcbnew		hardware/rig-hat/tools/back_silk_art.py:21
+hardware.rig-hat.tools.back_silk_art	shapely.geometry	Polygon,box	hardware/rig-hat/tools/back_silk_art.py:22
+hardware.rig-hat.tools.back_silk_art	shapely.ops	unary_union	hardware/rig-hat/tools/back_silk_art.py:23
+hardware.rig-hat.tools.back_silk_art	shapely	affinity	hardware/rig-hat/tools/back_silk_art.py:24
+hardware.rig-hat.tools.export_fab	csv		hardware/rig-hat/tools/export_fab.py:24
+hardware.rig-hat.tools.export_fab	hashlib		hardware/rig-hat/tools/export_fab.py:25
+hardware.rig-hat.tools.export_fab	os		hardware/rig-hat/tools/export_fab.py:26
+hardware.rig-hat.tools.export_fab	shutil		hardware/rig-hat/tools/export_fab.py:27
+hardware.rig-hat.tools.export_fab	subprocess		hardware/rig-hat/tools/export_fab.py:28
+hardware.rig-hat.tools.export_fab	xml.etree.ElementTree		hardware/rig-hat/tools/export_fab.py:29
+hardware.rig-hat.tools.export_fab	sys		hardware/rig-hat/tools/export_fab.py:30
+hardware.rig-hat.tools.export_fab	tempfile		hardware/rig-hat/tools/export_fab.py:31
+hardware.rig-hat.tools.export_fab	zipfile		hardware/rig-hat/tools/export_fab.py:32
+hardware.rig-hat.tools.export_fab	pcbnew		hardware/rig-hat/tools/export_fab.py:34
+hardware.rig-hat.tools.gen_pcb	os		hardware/rig-hat/tools/gen_pcb.py:23
+hardware.rig-hat.tools.gen_pcb	re		hardware/rig-hat/tools/gen_pcb.py:24
+hardware.rig-hat.tools.gen_pcb	sys		hardware/rig-hat/tools/gen_pcb.py:25
+hardware.rig-hat.tools.gen_pcb	subprocess		hardware/rig-hat/tools/gen_pcb.py:26
+hardware.rig-hat.tools.gen_pcb	json		hardware/rig-hat/tools/gen_pcb.py:27
+hardware.rig-hat.tools.gen_pcb	shutil		hardware/rig-hat/tools/gen_pcb.py:28
+hardware.rig-hat.tools.gen_pcb	math		hardware/rig-hat/tools/gen_pcb.py:29
+hardware.rig-hat.tools.gen_pcb	tempfile		hardware/rig-hat/tools/gen_pcb.py:30
+hardware.rig-hat.tools.gen_pcb	pcbnew		hardware/rig-hat/tools/gen_pcb.py:32
+hardware.rig-hat.tools.gen_pcb	silk_art		hardware/rig-hat/tools/gen_pcb.py:35
+hardware.rig-hat.tools.gen_pcb	uuid		hardware/rig-hat/tools/gen_pcb.py:332
+hardware.rig-hat.tools.gen_pcb	shapely.geometry	box	hardware/rig-hat/tools/gen_pcb.py:834
+hardware.rig-hat.tools.gen_schematic	os		hardware/rig-hat/tools/gen_schematic.py:27
+hardware.rig-hat.tools.gen_schematic	re		hardware/rig-hat/tools/gen_schematic.py:28
+hardware.rig-hat.tools.gen_schematic	shutil		hardware/rig-hat/tools/gen_schematic.py:29
+hardware.rig-hat.tools.gen_schematic	tempfile		hardware/rig-hat/tools/gen_schematic.py:30
+hardware.rig-hat.tools.gen_schematic	uuid		hardware/rig-hat/tools/gen_schematic.py:31
+hardware.rig-hat.tools.gen_schematic	collections	defaultdict	hardware/rig-hat/tools/gen_schematic.py:430
+hardware.rig-hat.tools.gen_schematic	subprocess		hardware/rig-hat/tools/gen_schematic.py:923
+hardware.rig-hat.tools.gen_schematic	tempfile		hardware/rig-hat/tools/gen_schematic.py:924
+hardware.rig-hat.tools.route_board	os		hardware/rig-hat/tools/route_board.py:19
+hardware.rig-hat.tools.route_board	re		hardware/rig-hat/tools/route_board.py:20
+hardware.rig-hat.tools.route_board	shutil		hardware/rig-hat/tools/route_board.py:21
+hardware.rig-hat.tools.route_board	subprocess		hardware/rig-hat/tools/route_board.py:22
+hardware.rig-hat.tools.route_board	sys		hardware/rig-hat/tools/route_board.py:23
+hardware.rig-hat.tools.route_board	tempfile		hardware/rig-hat/tools/route_board.py:24
+hardware.rig-hat.tools.route_board	pcbnew		hardware/rig-hat/tools/route_board.py:26
+hardware.rig-hat.tools.route_board	gen_pcb		hardware/rig-hat/tools/route_board.py:29
+hardware.rig-hat.tools.route_board	collections	defaultdict	hardware/rig-hat/tools/route_board.py:60
+hardware.rig-hat.tools.route_board	collections	defaultdict	hardware/rig-hat/tools/route_board.py:148
+hardware.rig-hat.tools.route_board	shapely.geometry	LineString,Point,Polygon	hardware/rig-hat/tools/route_board.py:149
+hardware.rig-hat.tools.route_board	shapely.strtree	STRtree	hardware/rig-hat/tools/route_board.py:150
+hardware.rig-hat.tools.route_board	shapely.validation	make_valid	hardware/rig-hat/tools/route_board.py:151
+hardware.rig-hat.tools.route_board	shapely.geometry	LineString,Point	hardware/rig-hat/tools/route_board.py:352
+hardware.rig-hat.tools.route_board	shapely.strtree	STRtree	hardware/rig-hat/tools/route_board.py:353
+hardware.rig-hat.tools.route_board	shapely.geometry	Polygon	hardware/rig-hat/tools/route_board.py:367
+hardware.rig-hat.tools.route_board	collections	Counter	hardware/rig-hat/tools/route_board.py:394
+hardware.rig-hat.tools.silk_art	math		hardware/rig-hat/tools/silk_art.py:16
+hardware.rig-hat.tools.silk_art	os		hardware/rig-hat/tools/silk_art.py:17
+hardware.rig-hat.tools.silk_art	tempfile		hardware/rig-hat/tools/silk_art.py:18
+hardware.rig-hat.tools.silk_art	pcbnew		hardware/rig-hat/tools/silk_art.py:20
+hardware.rig-hat.tools.silk_art	shapely.geometry	LineString,Polygon,box	hardware/rig-hat/tools/silk_art.py:21
+hardware.rig-hat.tools.silk_art	shapely.ops	unary_union	hardware/rig-hat/tools/silk_art.py:22
+hardware.rig-hat.tools.wiring_svg	sys		hardware/rig-hat/tools/wiring_svg.py:10
+hardware.rig-hat.tools.wiring_svg	html	escape	hardware/rig-hat/tools/wiring_svg.py:11
+hardware.rig-hat.tools.wiring_svg	pcbnew		hardware/rig-hat/tools/wiring_svg.py:13
+perf.fixtures.capture_app_switch	argparse		perf/fixtures/capture_app_switch.py:26
+perf.fixtures.capture_app_switch	glob		perf/fixtures/capture_app_switch.py:27
+perf.fixtures.capture_app_switch	json		perf/fixtures/capture_app_switch.py:28
+perf.fixtures.capture_app_switch	os		perf/fixtures/capture_app_switch.py:29
+perf.fixtures.capture_app_switch	subprocess		perf/fixtures/capture_app_switch.py:30
+perf.fixtures.capture_app_switch	sys		perf/fixtures/capture_app_switch.py:31
+perf.fixtures.capture_app_switch	time		perf/fixtures/capture_app_switch.py:32
+perf.fixtures.capture_app_switch	polyhost.device.poly_kybd		perf/fixtures/capture_app_switch.py:83
+perf.fixtures.capture_app_switch	polyhost.device.device_settings	DeviceSettings	perf/fixtures/capture_app_switch.py:84
+perf.fixtures.capture_app_switch	polyhost.device.overlay_cache	OverlayMRUCache	perf/fixtures/capture_app_switch.py:85
+scripts.pcb_outline	json		scripts/pcb_outline.py:23
+scripts.pcb_outline	math		scripts/pcb_outline.py:24
+scripts.pcb_outline	os		scripts/pcb_outline.py:25
+scripts.pcb_outline	sys		scripts/pcb_outline.py:26
+scripts.pcb_outline	kiutils.board	Board	scripts/pcb_outline.py:28
+station.bulk_pipe	glob		station/bulk_pipe.py:19
+station.bulk_pipe	os		station/bulk_pipe.py:20
+station.bulk_pipe	struct		station/bulk_pipe.py:21
+station.bulk_pipe	termios		station/bulk_pipe.py:22
+station.bulk_pipe	time		station/bulk_pipe.py:23
+station.bulk_pipe	zlib		station/bulk_pipe.py:24
+station.camera	json		station/camera.py:21
+station.camera	logging		station/camera.py:22
+station.camera	math		station/camera.py:23
+station.camera	os		station/camera.py:24
+station.camera	re		station/camera.py:25
+station.camera	shutil		station/camera.py:26
+station.camera	struct		station/camera.py:27
+station.camera	subprocess		station/camera.py:28
+station.camera	tempfile		station/camera.py:29
+station.camera	threading		station/camera.py:30
+station.camera	time		station/camera.py:31
+station.camera	zlib		station/camera.py:32
+station.camera	dataclasses	dataclass,field,replace	station/camera.py:33
+station.camera	datetime	datetime,timezone	station/camera.py:34
+station.camera	pathlib	Path	station/camera.py:35
+station.camera	station	rig_lock	station/camera.py:37
+station.camera	station.config	CAMERA	station/camera.py:38
+station.camera	fcntl		station/camera.py:1251
+station.camera	station.fw_update	caps_from_image	station/camera.py:1290
+station.camera	station.fw_update	stage_and_verify	station/camera.py:1373
+station.ci_sync	argparse		station/ci_sync.py:30
+station.ci_sync	math		station/ci_sync.py:31
+station.ci_sync	os		station/ci_sync.py:32
+station.ci_sync	subprocess		station/ci_sync.py:33
+station.ci_sync	sys		station/ci_sync.py:34
+station.ci_sync	pathlib	Path	station/ci_sync.py:35
+station.ci_sync	station	rig_lock	station/ci_sync.py:37
+station.ci_sync	station.timeouts	CI_SYNC_LOCK_WAIT_S,GIT_CHECKOUT_TIMEOUT_S,GIT_FETCH_TIMEOUT_S,GIT_LOCAL_TIMEOUT_S,LOCK_POLL_S,PIP_INSTALL_TIMEOUT_S	station/ci_sync.py:38
+station.config	pathlib	Path	station/config.py:2
+station.config	ipaddress		station/config.py:3
+station.config	logging		station/config.py:4
+station.config	yaml		station/config.py:5
+station.console_log	re		station/console_log.py:35
+station.console_log	threading		station/console_log.py:36
+station.console_log	time		station/console_log.py:37
+station.console_log	collections	deque	station/console_log.py:38
+station.console_log	typing	Callable	station/console_log.py:39
+station.cue_checks	station	apply_cue	station/cue_checks.py:15
+station.first_run_tutorial	re		station/first_run_tutorial.py:33
+station.first_run_tutorial	time		station/first_run_tutorial.py:34
+station.flash	re		station/flash.py:2
+station.flash	subprocess		station/flash.py:3
+station.flash	time		station/flash.py:4
+station.flash	pathlib	Path	station/flash.py:5
+station.flash	RPi.GPIO		station/flash.py:7
+station.flash	station.config	LEFT_BOOTSEL_PIN,LEFT_RUN_PIN,LEFT_USB_PORT,RIGHT_BOOTSEL_PIN,RIGHT_RUN_PIN,RIGHT_USB_PORT,USB_HUB_LOCATION,GPIO_INVERTED	station/flash.py:9
+station.flash	station.timeouts	PICOTOOL_LOAD_TIMEOUT_S,PICOTOOL_REBOOT_TIMEOUT_S,PROCESS_LIST_TIMEOUT_S,UHUBCTL_TIMEOUT_S,run_bounded	station/flash.py:14
+station.fw_update	binascii		station/fw_update.py:28
+station.fw_update	re		station/fw_update.py:29
+station.fw_update	struct		station/fw_update.py:30
+station.fw_update	os		station/fw_update.py:31
+station.fw_update	termios		station/fw_update.py:32
+station.fw_update	time		station/fw_update.py:33
+station.fw_update	typing	Callable	station/fw_update.py:34
+station.fw_update	hid		station/fw_update.py:36
+station.fw_update	station	bulk_pipe,usb_midi	station/fw_update.py:38
+station.fw_update	station.hid	_find_path,_frame,open_device	station/fw_update.py:40
+station.fw_update	station.config	QMK_VENDOR_ID,QMK_PRODUCT_ID,HID_RAW_USAGE_PAGE,HID_RAW_USAGE	station/fw_update.py:41
+station.hid	threading		station/hid.py:2
+station.hid	time		station/hid.py:3
+station.hid	typing	Callable	station/hid.py:4
+station.hid	hid		station/hid.py:6
+station.hid	station.config	QMK_VENDOR_ID,QMK_PRODUCT_ID,HID_CONSOLE_USAGE_PAGE,HID_CONSOLE_USAGE,HID_RAW_USAGE_PAGE,HID_RAW_USAGE	station/hid.py:8
+station.hil_tests	os		station/hil_tests.py:59
+station.hil_tests	re		station/hil_tests.py:60
+station.hil_tests	struct		station/hil_tests.py:61
+station.hil_tests	termios		station/hil_tests.py:62
+station.hil_tests	time		station/hil_tests.py:63
+station.hil_tests	typing	Callable	station/hil_tests.py:64
+station.hil_tests	station.console_log	TAP,classify_link_health,link_delta	station/hil_tests.py:66
+station.hil_tests	station.hid	RawHID,enumerate_raw_interfaces	station/hil_tests.py:67
+station.hil_tests	station.iso_lang_country	decode_packed	station/hil_tests.py:68
+station.hil_tests	station	bulk_pipe	station/hil_tests.py:69
+station.hil_tests	station	tap_terms	station/hil_tests.py:70
+station.hil_tests	station	via_values	station/hil_tests.py:71
+station.hil_tests	station	camera	station/hil_tests.py:72
+station.hil_tests	station	status_watch	station/hil_tests.py:73
+station.hil_tests	station	combos	station/hil_tests.py:74
+station.hil_tests	station	user_lang	station/hil_tests.py:75
+station.hil_tests	station	agent_keys	station/hil_tests.py:76
+station.hil_tests	station	key_attention	station/hil_tests.py:77
+station.hil_tests	station	host_tutorial	station/hil_tests.py:78
+station.hil_tests	station	first_run_tutorial	station/hil_tests.py:79
+station.hil_tests	station	usb_midi	station/hil_tests.py:80
+station.hil_tests	station	stop_points	station/hil_tests.py:81
+station.hil_tests	station.iso_lang_country	encode_pair	station/hil_tests.py:2676
+station.hil_tests	binascii		station/hil_tests.py:4540
+station.hil_tests	binascii		station/hil_tests.py:4556
+station.hil_tests	binascii		station/hil_tests.py:4910
+station.perf	glob		station/perf.py:42
+station.perf	json		station/perf.py:43
+station.perf	os		station/perf.py:44
+station.perf	statistics		station/perf.py:45
+station.perf	struct		station/perf.py:46
+station.perf	time		station/perf.py:47
+station.perf	dataclasses	dataclass,field	station/perf.py:48
+station.perf	typing	Callable	station/perf.py:49
+station.perf	station	bulk_pipe	station/perf.py:51
+station.perf	station.fw_update	_FwLink	station/perf.py:52
+station.perf	station.hid	RawHID	station/perf.py:53
+station.perf	station.hil_tests	POLY_CHANNEL,ACK,CMD_GET_ID,CMD_SEND_OVERLAY,CMD_START_COMPRESSED_OVERLAY,CMD_FONTPACK_CHUNK,CMD_FONTPACK_COMMIT,DOOMWAD_BUNDLE_ID,FONTPACK_CHUNK_SIZE,KC_A,NUM_SEGMENTS,PLAIN_SEG_BYTES,_BLANK_OVERLAY_RLE,_doom_slot_begin,_fontpack_abort,resource_pipe_payload	station/perf.py:54
+station.perf_runner	argparse		station/perf_runner.py:30
+station.perf_runner	json		station/perf_runner.py:31
+station.perf_runner	os		station/perf_runner.py:32
+station.perf_runner	sys		station/perf_runner.py:33
+station.perf_runner	time		station/perf_runner.py:34
+station.perf_runner	station	bulk_pipe	station/perf_runner.py:36
+station.perf_runner	station.hid	HIDConsole	station/perf_runner.py:37
+station.perf_runner	station.perf	RESOURCE_TRANSFER_BYTES,Profiler,ProfilerUnavailable,load_app_switch_fixtures,measure_app_switch,measure_hid_latency,measure_idle_overhead,measure_overlay_burst,measure_resource_transfer	station/perf_runner.py:38
+station.perf_runner	station.test_runner	POLY_CHANNEL,CMD_GET_ID,TestRunner,_derive_label	station/perf_runner.py:43
+station.perf_runner	station.hil_tests	parse_device_caps	station/perf_runner.py:46
+station.perf_runner	station	rig_lock	station/perf_runner.py:707
+station.probe	importlib.util		station/probe.py:39
+station.probe	os		station/probe.py:40
+station.probe	sys		station/probe.py:41
+station.probe	typing	Callable,Optional	station/probe.py:42
+station.rig_hat	argparse		station/rig_hat.py:27
+station.rig_hat	fcntl		station/rig_hat.py:28
+station.rig_hat	glob		station/rig_hat.py:29
+station.rig_hat	os		station/rig_hat.py:30
+station.rig_hat	sys		station/rig_hat.py:31
+station.rig_hat	time		station/rig_hat.py:32
+station.rig_hat	collections	namedtuple	station/rig_hat.py:33
+station.rig_hat	contextlib	contextmanager	station/rig_hat.py:34
+station.rig_hat	station	rig_lock	station/rig_hat.py:36
+station.rig_hat	station.config	HAT_ENABLED,HAT_MAX_KEYS	station/rig_hat.py:37
+station.rig_hat	RPi.GPIO		station/rig_hat.py:55
+station.rig_lock	fcntl		station/rig_lock.py:13
+station.rig_lock	os		station/rig_lock.py:14
+station.rig_lock	sys		station/rig_lock.py:15
+station.rig_lock	time		station/rig_lock.py:16
+station.rig_lock	pathlib	Path	station/rig_lock.py:17
+station.set_handedness	sys		station/set_handedness.py:21
+station.set_handedness	typing	Callable	station/set_handedness.py:22
+station.set_handedness	station.hid	RawHID	station/set_handedness.py:24
+station.status_watch	contextlib		station/status_watch.py:12
+station.status_watch	threading		station/status_watch.py:13
+station.status_watch	time		station/status_watch.py:14
+station.status_watch	typing	Callable	station/status_watch.py:15
+station.stop_points	threading		station/stop_points.py:11
+station.stop_points	contextlib	contextmanager	station/stop_points.py:12
+station.test_runner	os		station/test_runner.py:2
+station.test_runner	sys		station/test_runner.py:3
+station.test_runner	time		station/test_runner.py:4
+station.test_runner	typing	Callable	station/test_runner.py:5
+station.test_runner	station	tap_terms	station/test_runner.py:7
+station.test_runner	station	combos	station/test_runner.py:8
+station.test_runner	station.console_log	TAP,console_sink	station/test_runner.py:9
+station.test_runner	station.flash	FlashController	station/test_runner.py:10
+station.test_runner	station.hid	HIDConsole,RawHID,enumerate_raw_interfaces	station/test_runner.py:11
+station.test_runner	station	camera	station/test_runner.py:12
+station.test_runner	station	status_watch	station/test_runner.py:13
+station.test_runner	station	apply_cue	station/test_runner.py:14
+station.test_runner	station	cue_checks	station/test_runner.py:15
+station.test_runner	station	stop_points	station/test_runner.py:16
+station.test_runner	station.fw_update	stage_and_verify,apply_staged,caps_from_image	station/test_runner.py:17
+station.test_runner	station.uf2	uf2_file_to_bin,Uf2Error	station/test_runner.py:18
+station.test_runner	station.hil_tests	begin_session,parse_device_caps,skip_reason,measure_split_link,LINK_OK,LINK_NO_SUMMARY,TIER_EXTENDED,IDLE_STYLE_EDEN,IDLE_ENGAGE_TIMEOUT_S,CMD_IDLE_STATE,CMD_SET_OS,CRASH_HID_FLAG_PRESENT,read_os_state,pin_os,pin_os_outcome,reply_outcome,engage_os_auto,_crash_record_body,_wait_for_reboot,describe_crash_record,suspend_round_verdict,SUSPEND_RETURN_S	station/test_runner.py:19
+station.test_runner	station.config	QMK_VENDOR_ID,QMK_PRODUCT_ID	station/test_runner.py:25
+station.test_runner	station.usb_suspend	HeldAwake,UsbSuspend,find_device,grant_missing,interface_drivers	station/test_runner.py:26
+station.test_runner	argparse		station/test_runner.py:2153
+station.test_runner	argparse		station/test_runner.py:2228
+station.test_runner	station.hil_tests	TESTS,set_doom_pack,tutorial_suite	station/test_runner.py:2229
+station.test_runner	station.probe	ProbeError,load_probe,resolve_probe	station/test_runner.py:2243
+station.test_runner	station	rig_lock	station/test_runner.py:2253
+station.timeouts	logging		station/timeouts.py:10
+station.timeouts	os		station/timeouts.py:11
+station.timeouts	signal		station/timeouts.py:12
+station.timeouts	subprocess		station/timeouts.py:13
+station.timeouts	threading		station/timeouts.py:14
+station.timeouts	time		station/timeouts.py:15
+station.uf2	struct		station/uf2.py:16
+station.ui.app	collections		station/ui/app.py:2
+station.ui.app	json		station/ui/app.py:3
+station.ui.app	logging		station/ui/app.py:4
+station.ui.app	os		station/ui/app.py:5
+station.ui.app	shutil		station/ui/app.py:6
+station.ui.app	signal		station/ui/app.py:7
+station.ui.app	subprocess		station/ui/app.py:8
+station.ui.app	threading		station/ui/app.py:9
+station.ui.app	time		station/ui/app.py:10
+station.ui.app	urllib.parse		station/ui/app.py:11
+station.ui.app	urllib.request		station/ui/app.py:12
+station.ui.app	urllib.error		station/ui/app.py:13
+station.ui.app	datetime	datetime,timezone	station/ui/app.py:14
+station.ui.app	pathlib	Path	station/ui/app.py:15
+station.ui.app	flask	Flask,Response,render_template,jsonify,request	station/ui/app.py:63
+station.ui.app	flask_socketio	SocketIO	station/ui/app.py:64
+station.ui.app	station	ci_sync,rig_lock,stop_points	station/ui/app.py:66
+station.ui.app	station	timeouts	station/ui/app.py:67
+station.ui.app	station.config	FIRMWARE_DIR,UI_HOST,UI_PORT,UI_CORS_ORIGINS,GITHUB_REPO,GITHUB_TOKEN,RUNNER_LABELS,UPDATE_BRANCH	station/ui/app.py:68
+station.ui.app	time		station/ui/app.py:248
+station.ui.app	time		station/ui/app.py:313
+station.ui.app	time		station/ui/app.py:430
+station.ui.app	station.flash	FlashController	station/ui/app.py:772
+station.ui.app	datetime	datetime,timezone	station/ui/app.py:1094
+station.ui.app	station.fw_update	caps_from_image,running_version	station/ui/app.py:1095
+station.ui.app	station	camera	station/ui/app.py:1143
+station.ui.app	station	camera	station/ui/app.py:1160
+station.ui.app	station	camera	station/ui/app.py:1168
+station.ui.app	station	camera	station/ui/app.py:1181
+station.ui.app	station	camera	station/ui/app.py:1204
+station.ui.app	station	camera	station/ui/app.py:1210
+station.ui.app	station.flash	FlashController	station/ui/app.py:2356
+station.ui.app	station.flash	FlashController	station/ui/app.py:2380
+station.ui.app	station.flash	FlashController	station/ui/app.py:2403
+station.ui.app	station.flash	FlashController	station/ui/app.py:2427
+station.ui.app	station.set_handedness	set_handedness	station/ui/app.py:2453
+station.ui.app	station.hil_tests	TESTS	station/ui/app.py:2483
+station.ui.app	station.test_runner	TestRunner	station/ui/app.py:2484
+station.ui.app	station	camera	station/ui/app.py:2512
+station.ui.app	station	camera	station/ui/app.py:2545
+station.ui.app	station.console_log	console_sink	station/ui/app.py:2567
+station.ui.app	station.flash	FlashController	station/ui/app.py:2568
+station.ui.app	station.hid	HIDConsole	station/ui/app.py:2569
+station.ui.app	station.test_runner	TestRunner	station/ui/app.py:2570
+station.ui.app	station	camera	station/ui/app.py:2626
+station.ui.app	station.perf_runner	PerfRunner,compare_to_baseline,format_markdown,load_baseline	station/ui/app.py:2668
+station.ui.app	station.test_runner	_derive_label	station/ui/app.py:2671
+station.ui.app	station.flash	FlashController	station/ui/app.py:2706
+station.usb_midi	glob		station/usb_midi.py:14
+station.usb_midi	os		station/usb_midi.py:15
+station.usb_suspend	os		station/usb_suspend.py:28
+station.usb_suspend	subprocess		station/usb_suspend.py:29
+station.usb_suspend	time		station/usb_suspend.py:30
+station.usb_suspend	typing	Callable	station/usb_suspend.py:31
+station.usb_suspend	station.timeouts	SUDO_WRAPPER_TIMEOUT_S,run_bounded	station/usb_suspend.py:33
+station.user_lang	struct		station/user_lang.py:16
+station.user_lang	zlib		station/user_lang.py:17
+station.user_lang	typing	Iterator,Optional,Tuple	station/user_lang.py:18
+tests.agent_keys_test	sys		tests/agent_keys_test.py:4
+tests.agent_keys_test	types		tests/agent_keys_test.py:5
+tests.agent_keys_test	unittest		tests/agent_keys_test.py:6
+tests.agent_keys_test	station	agent_keys,hil_tests	tests/agent_keys_test.py:15
+tests.agent_keys_test	station.console_log	TAP	tests/agent_keys_test.py:16
+tests.apply_cue_test	sys		tests/apply_cue_test.py:3
+tests.apply_cue_test	types		tests/apply_cue_test.py:4
+tests.apply_cue_test	unittest		tests/apply_cue_test.py:5
+tests.apply_cue_test	station	apply_cue	tests/apply_cue_test.py:20
+tests.apply_cue_test	station	test_runner	tests/apply_cue_test.py:66
+tests.apply_cue_test	station	test_runner	tests/apply_cue_test.py:96
+tests.apply_cue_test	inspect		tests/apply_cue_test.py:149
+tests.apply_cue_test	station	camera	tests/apply_cue_test.py:150
+tests.apply_cue_test	threading		tests/apply_cue_test.py:160
+tests.apply_cue_test	station	camera,test_runner	tests/apply_cue_test.py:161
+tests.apply_cue_test	tempfile		tests/apply_cue_test.py:194
+tests.apply_cue_test	pathlib	Path	tests/apply_cue_test.py:195
+tests.apply_cue_test	station	camera	tests/apply_cue_test.py:196
+tests.apply_cue_test	threading		tests/apply_cue_test.py:211
+tests.apply_cue_test	threading		tests/apply_cue_test.py:221
+tests.bulk_pipe_test	os		tests/bulk_pipe_test.py:11
+tests.bulk_pipe_test	struct		tests/bulk_pipe_test.py:12
+tests.bulk_pipe_test	sys		tests/bulk_pipe_test.py:13
+tests.bulk_pipe_test	tempfile		tests/bulk_pipe_test.py:14
+tests.bulk_pipe_test	types		tests/bulk_pipe_test.py:15
+tests.bulk_pipe_test	unittest		tests/bulk_pipe_test.py:16
+tests.bulk_pipe_test	zlib		tests/bulk_pipe_test.py:17
+tests.bulk_pipe_test	station	bulk_pipe	tests/bulk_pipe_test.py:25
+tests.bulk_pipe_test	station.hil_tests	TESTS,skip_reason	tests/bulk_pipe_test.py:26
+tests.bulk_pipe_test	station	hil_tests	tests/bulk_pipe_test.py:316
+tests.bulk_pipe_test	station	hil_tests	tests/bulk_pipe_test.py:331
+tests.bulk_pipe_test	unittest	mock	tests/bulk_pipe_test.py:332
+tests.bulk_pipe_test	station	hil_tests	tests/bulk_pipe_test.py:352
+tests.bulk_pipe_test	station	hil_tests	tests/bulk_pipe_test.py:360
+tests.bulk_pipe_test	station	hil_tests	tests/bulk_pipe_test.py:386
+tests.camera_test	random		tests/camera_test.py:8
+tests.camera_test	sys		tests/camera_test.py:9
+tests.camera_test	types		tests/camera_test.py:10
+tests.camera_test	unittest		tests/camera_test.py:11
+tests.camera_test	station	camera	tests/camera_test.py:26
+tests.camera_test	station.camera	CameraSettings,Recording	tests/camera_test.py:27
+tests.camera_test	tempfile		tests/camera_test.py:97
+tests.camera_test	pathlib	Path	tests/camera_test.py:98
+tests.camera_test	struct		tests/camera_test.py:106
+tests.camera_test	zlib		tests/camera_test.py:107
+tests.camera_test	json		tests/camera_test.py:144
+tests.camera_test	time		tests/camera_test.py:145
+tests.camera_test	builtins		tests/camera_test.py:159
+tests.camera_test	json		tests/camera_test.py:160
+tests.camera_test	time		tests/camera_test.py:161
+tests.camera_test	unittest	mock	tests/camera_test.py:162
+tests.camera_test	tempfile		tests/camera_test.py:368
+tests.camera_test	pathlib	Path	tests/camera_test.py:369
+tests.camera_test	os		tests/camera_test.py:408
+tests.camera_test	tempfile		tests/camera_test.py:448
+tests.camera_test	pathlib	Path	tests/camera_test.py:449
+tests.camera_test	station.fw_update		tests/camera_test.py:451
+tests.camera_test	station.fw_update		tests/camera_test.py:468
+tests.camera_test	tempfile		tests/camera_test.py:478
+tests.camera_test	pathlib	Path	tests/camera_test.py:479
+tests.camera_test	tempfile		tests/camera_test.py:501
+tests.camera_test	pathlib	Path	tests/camera_test.py:502
+tests.camera_test	station.fw_update		tests/camera_test.py:503
+tests.camera_test	tempfile		tests/camera_test.py:541
+tests.camera_test	pathlib	Path	tests/camera_test.py:542
+tests.camera_test	station.fw_update		tests/camera_test.py:543
+tests.camera_test	threading		tests/camera_test.py:567
+tests.camera_test	station.fw_update		tests/camera_test.py:568
+tests.camera_test	threading		tests/camera_test.py:601
+tests.camera_test	station.fw_update		tests/camera_test.py:602
+tests.camera_test	unittest	mock	tests/camera_test.py:630
+tests.camera_test	tempfile		tests/camera_test.py:645
+tests.camera_test	threading		tests/camera_test.py:646
+tests.camera_test	pathlib	Path	tests/camera_test.py:647
+tests.camera_test	unittest	mock	tests/camera_test.py:648
+tests.camera_test	station.fw_update		tests/camera_test.py:649
+tests.camera_test	station.fw_update		tests/camera_test.py:689
+tests.camera_test	unittest	mock	tests/camera_test.py:695
+tests.camera_test	tempfile		tests/camera_test.py:707
+tests.camera_test	pathlib	Path	tests/camera_test.py:708
+tests.camera_test	station.fw_update		tests/camera_test.py:709
+tests.camera_test	tempfile		tests/camera_test.py:729
+tests.camera_test	pathlib	Path	tests/camera_test.py:730
+tests.camera_test	station.fw_update		tests/camera_test.py:731
+tests.camera_test	station.fw_update		tests/camera_test.py:755
+tests.camera_test	tempfile		tests/camera_test.py:756
+tests.camera_test	pathlib	Path	tests/camera_test.py:757
+tests.camera_test	tempfile		tests/camera_test.py:784
+tests.camera_test	pathlib	Path	tests/camera_test.py:785
+tests.camera_test	threading		tests/camera_test.py:827
+tests.camera_test	threading		tests/camera_test.py:850
+tests.camera_test	tempfile		tests/camera_test.py:876
+tests.camera_test	pathlib	Path	tests/camera_test.py:877
+tests.camera_test	station.test_runner	TestRunner	tests/camera_test.py:887
+tests.camera_test	station.test_runner	TestRunner	tests/camera_test.py:898
+tests.camera_test	tempfile		tests/camera_test.py:971
+tests.camera_test	pathlib	Path	tests/camera_test.py:972
+tests.camera_test	tempfile		tests/camera_test.py:1076
+tests.camera_test	pathlib	Path	tests/camera_test.py:1077
+tests.camera_test	tempfile		tests/camera_test.py:1118
+tests.camera_test	pathlib	Path	tests/camera_test.py:1119
+tests.camera_test	re		tests/camera_test.py:1139
+tests.camera_test	tempfile		tests/camera_test.py:1150
+tests.camera_test	pathlib	Path	tests/camera_test.py:1151
+tests.ci_sync_test	os		tests/ci_sync_test.py:8
+tests.ci_sync_test	shutil		tests/ci_sync_test.py:9
+tests.ci_sync_test	subprocess		tests/ci_sync_test.py:10
+tests.ci_sync_test	sys		tests/ci_sync_test.py:11
+tests.ci_sync_test	tempfile		tests/ci_sync_test.py:12
+tests.ci_sync_test	threading		tests/ci_sync_test.py:13
+tests.ci_sync_test	unittest		tests/ci_sync_test.py:14
+tests.ci_sync_test	pathlib	Path	tests/ci_sync_test.py:15
+tests.ci_sync_test	unittest	mock	tests/ci_sync_test.py:16
+tests.ci_sync_test	station	ci_sync,rig_lock	tests/ci_sync_test.py:18
+tests.code_watch_test	sys		tests/code_watch_test.py:11
+tests.code_watch_test	tempfile		tests/code_watch_test.py:12
+tests.code_watch_test	unittest		tests/code_watch_test.py:13
+tests.code_watch_test	pathlib	Path	tests/code_watch_test.py:14
+tests.code_watch_test	unittest	mock	tests/code_watch_test.py:15
+tests.code_watch_test	station.ui.app		tests/code_watch_test.py:20
+tests.combos_test	sys		tests/combos_test.py:4
+tests.combos_test	types		tests/combos_test.py:5
+tests.combos_test	unittest		tests/combos_test.py:6
+tests.combos_test	station	combos,hil_tests	tests/combos_test.py:14
+tests.console_log_test	re		tests/console_log_test.py:17
+tests.console_log_test	unittest		tests/console_log_test.py:18
+tests.console_log_test	station.console_log	ConsoleTap,classify_link_health,link_delta,parse_link_stats	tests/console_log_test.py:20
+tests.control_queue_test	collections		tests/control_queue_test.py:9
+tests.control_queue_test	sys		tests/control_queue_test.py:10
+tests.control_queue_test	threading		tests/control_queue_test.py:11
+tests.control_queue_test	time		tests/control_queue_test.py:12
+tests.control_queue_test	unittest		tests/control_queue_test.py:13
+tests.control_queue_test	pathlib	Path	tests/control_queue_test.py:14
+tests.control_queue_test	unittest	mock	tests/control_queue_test.py:15
+tests.control_queue_test	station.ui.app		tests/control_queue_test.py:20
+tests.control_queue_test	tempfile		tests/control_queue_test.py:358
+tests.cue_checks_test	sys		tests/cue_checks_test.py:3
+tests.cue_checks_test	types		tests/cue_checks_test.py:4
+tests.cue_checks_test	unittest		tests/cue_checks_test.py:5
+tests.cue_checks_test	station	cue_checks	tests/cue_checks_test.py:20
+tests.cue_checks_test	station	test_runner	tests/cue_checks_test.py:90
+tests.cue_checks_test	types		tests/cue_checks_test.py:140
+tests.cue_checks_test	station	test_runner	tests/cue_checks_test.py:141
+tests.cue_checks_test	types		tests/cue_checks_test.py:154
+tests.cue_checks_test	station	test_runner	tests/cue_checks_test.py:155
+tests.cue_checks_test	types		tests/cue_checks_test.py:163
+tests.cue_checks_test	station	test_runner	tests/cue_checks_test.py:164
+tests.cue_checks_test	types		tests/cue_checks_test.py:213
+tests.cue_checks_test	station	test_runner	tests/cue_checks_test.py:214
+tests.doom_pack_test	sys		tests/doom_pack_test.py:11
+tests.doom_pack_test	types		tests/doom_pack_test.py:12
+tests.doom_pack_test	unittest		tests/doom_pack_test.py:13
+tests.doom_pack_test	station.hil_tests	DOOM_SIG_SIZE,TIER_DOOM,_doom_strip_sig,_doom_tamper_sig,classify_doom_verdict,skip_reason	tests/doom_pack_test.py:25
+tests.first_run_tutorial_test	sys		tests/first_run_tutorial_test.py:4
+tests.first_run_tutorial_test	types		tests/first_run_tutorial_test.py:5
+tests.first_run_tutorial_test	unittest		tests/first_run_tutorial_test.py:6
+tests.first_run_tutorial_test	station	hil_tests,first_run_tutorial	tests/first_run_tutorial_test.py:23
+tests.first_run_tutorial_test	station	test_runner	tests/first_run_tutorial_test.py:24
+tests.flash_test	subprocess		tests/flash_test.py:10
+tests.flash_test	sys		tests/flash_test.py:11
+tests.flash_test	types		tests/flash_test.py:12
+tests.flash_test	unittest		tests/flash_test.py:13
+tests.flash_test	unittest	mock	tests/flash_test.py:14
+tests.flash_test	station	flash	tests/flash_test.py:25
+tests.fw_update_test	sys		tests/fw_update_test.py:17
+tests.fw_update_test	types		tests/fw_update_test.py:18
+tests.fw_update_test	unittest		tests/fw_update_test.py:19
+tests.fw_update_test	station.fw_update	caps_from_image	tests/fw_update_test.py:28
+tests.fw_update_test	tempfile		tests/fw_update_test.py:68
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:69
+tests.fw_update_test	os		tests/fw_update_test.py:111
+tests.fw_update_test	tempfile		tests/fw_update_test.py:112
+tests.fw_update_test	station.fw_update	missing_keyboard_hint	tests/fw_update_test.py:124
+tests.fw_update_test	station.fw_update	missing_keyboard_hint	tests/fw_update_test.py:129
+tests.fw_update_test	station.fw_update	missing_keyboard_hint	tests/fw_update_test.py:134
+tests.fw_update_test	tempfile		tests/fw_update_test.py:144
+tests.fw_update_test	types		tests/fw_update_test.py:145
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:146
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:177
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:209
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:215
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:223
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:233
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:241
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:251
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:267
+tests.fw_update_test	tempfile		tests/fw_update_test.py:281
+tests.fw_update_test	station.fw_update		tests/fw_update_test.py:282
+tests.hid_test	sys		tests/hid_test.py:11
+tests.hid_test	types		tests/hid_test.py:12
+tests.hid_test	unittest		tests/hid_test.py:13
+tests.hid_test	collections	deque	tests/hid_test.py:14
+tests.hid_test	station	hid	tests/hid_test.py:22
+tests.hid_test	station.config	HID_RAW_USAGE,HID_RAW_USAGE_PAGE	tests/hid_test.py:23
+tests.hidapi_lock_test	ast		tests/hidapi_lock_test.py:10
+tests.hidapi_lock_test	pathlib		tests/hidapi_lock_test.py:11
+tests.hidapi_lock_test	sys		tests/hidapi_lock_test.py:12
+tests.hidapi_lock_test	threading		tests/hidapi_lock_test.py:13
+tests.hidapi_lock_test	time		tests/hidapi_lock_test.py:14
+tests.hidapi_lock_test	types		tests/hidapi_lock_test.py:15
+tests.hidapi_lock_test	unittest		tests/hidapi_lock_test.py:16
+tests.hidapi_lock_test	station	hid	tests/hidapi_lock_test.py:24
+tests.hil_tests_test	sys		tests/hil_tests_test.py:19
+tests.hil_tests_test	threading		tests/hil_tests_test.py:20
+tests.hil_tests_test	types		tests/hil_tests_test.py:21
+tests.hil_tests_test	unittest		tests/hil_tests_test.py:22
+tests.hil_tests_test	station	hil_tests	tests/hil_tests_test.py:32
+tests.hil_tests_test	station.hil_tests	ACK,CMD_GET_ID,FONTPACK_COMMIT_LEGACY,FONTPACK_COMMIT_NO_SLAVE,FONTPACK_COMMIT_OK,FONTPACK_COMMIT_REJECTED,FRESH_BOOT,POLY_CHANNEL,describe_fontpack_commit,test_fresh_boot_marker	tests/hil_tests_test.py:33
+tests.hil_tests_test	station.console_log	TAP	tests/hil_tests_test.py:352
+tests.hil_tests_test	station.console_log	TAP	tests/hil_tests_test.py:532
+tests.hil_tests_test	station.console_log	TAP	tests/hil_tests_test.py:590
+tests.hil_tests_test	station.console_log	TAP	tests/hil_tests_test.py:824
+tests.hil_tests_test	struct		tests/hil_tests_test.py:852
+tests.hil_tests_test	struct		tests/hil_tests_test.py:859
+tests.hil_tests_test	struct		tests/hil_tests_test.py:1135
+tests.hil_tests_test	unittest	mock	tests/hil_tests_test.py:1210
+tests.hil_tests_test	unittest	mock	tests/hil_tests_test.py:1299
+tests.hil_tests_test	struct		tests/hil_tests_test.py:1342
+tests.host_tutorial_test	sys		tests/host_tutorial_test.py:3
+tests.host_tutorial_test	types		tests/host_tutorial_test.py:4
+tests.host_tutorial_test	unittest		tests/host_tutorial_test.py:5
+tests.host_tutorial_test	unittest.mock		tests/host_tutorial_test.py:6
+tests.host_tutorial_test	station	hil_tests,host_tutorial	tests/host_tutorial_test.py:15
+tests.key_attention_test	sys		tests/key_attention_test.py:4
+tests.key_attention_test	types		tests/key_attention_test.py:5
+tests.key_attention_test	unittest		tests/key_attention_test.py:6
+tests.key_attention_test	station	hil_tests,key_attention	tests/key_attention_test.py:15
+tests.macro_hil_test	sys		tests/macro_hil_test.py:16
+tests.macro_hil_test	types		tests/macro_hil_test.py:17
+tests.macro_hil_test	unittest		tests/macro_hil_test.py:18
+tests.macro_hil_test	station.hil_tests	ACK,CMD_MACRO_BODY,CMD_MACRO_INFO,CMD_MACRO_LOOK,MACRO_ICON_PROBE,MACRO_LOOK_HEADER,MACRO_STYLE_INDEX,NACK,POLY_CHANNEL,_look_reply,_look_request,_macro_read,_macro_write,test_macro_round_trip	tests/macro_hil_test.py:26
+tests.perf_test	struct		tests/perf_test.py:20
+tests.perf_test	sys		tests/perf_test.py:21
+tests.perf_test	types		tests/perf_test.py:22
+tests.perf_test	unittest		tests/perf_test.py:23
+tests.perf_test	station	perf	tests/perf_test.py:41
+tests.perf_test	station.perf_runner	TRACKED_METRICS,compare_to_baseline,dig,format_markdown	tests/perf_test.py:42
+tests.perf_test	station.perf_runner	baseline_safe	tests/perf_test.py:260
+tests.perf_test	unittest	mock	tests/perf_test.py:457
+tests.perf_test	unittest	mock	tests/perf_test.py:579
+tests.perf_test	station	bulk_pipe	tests/perf_test.py:580
+tests.perf_test	unittest	mock	tests/perf_test.py:636
+tests.perf_test	station	bulk_pipe	tests/perf_test.py:637
+tests.perf_test	station.perf_runner	resource_size_notes	tests/perf_test.py:704
+tests.perf_test	station.perf_runner	same_workload	tests/perf_test.py:769
+tests.perf_test	station.perf_runner	baseline_safe	tests/perf_test.py:787
+tests.perf_test	station.perf_runner	PerfRunner	tests/perf_test.py:914
+tests.perf_test	station.perf_runner	CONSOLE_TAIL_MAX	tests/perf_test.py:969
+tests.probe_test	os		tests/probe_test.py:10
+tests.probe_test	tempfile		tests/probe_test.py:11
+tests.probe_test	unittest		tests/probe_test.py:12
+tests.probe_test	station.probe	PROBE_SUBDIR,PROBE_SUBDIRS,ProbeError,load_probe,probe_root,resolve_probe	tests/probe_test.py:14
+tests.probe_test	sys		tests/probe_test.py:187
+tests.reboot_persistence_test	sys		tests/reboot_persistence_test.py:7
+tests.reboot_persistence_test	types		tests/reboot_persistence_test.py:8
+tests.reboot_persistence_test	unittest		tests/reboot_persistence_test.py:9
+tests.reboot_persistence_test	station.test_runner		tests/reboot_persistence_test.py:27
+tests.reboot_persistence_test	station	combos,tap_terms	tests/reboot_persistence_test.py:28
+tests.rig_hat_test	os		tests/rig_hat_test.py:3
+tests.rig_hat_test	sys		tests/rig_hat_test.py:4
+tests.rig_hat_test	tempfile		tests/rig_hat_test.py:5
+tests.rig_hat_test	unittest		tests/rig_hat_test.py:6
+tests.rig_hat_test	unittest	mock	tests/rig_hat_test.py:7
+tests.rig_hat_test	station	rig_hat	tests/rig_hat_test.py:9
+tests.rig_hat_test	station.rig_hat	Key	tests/rig_hat_test.py:10
+tests.rig_hat_test	station	config	tests/rig_hat_test.py:289
+tests.rig_lock_banner_test	sys		tests/rig_lock_banner_test.py:11
+tests.rig_lock_banner_test	tempfile		tests/rig_lock_banner_test.py:12
+tests.rig_lock_banner_test	threading		tests/rig_lock_banner_test.py:13
+tests.rig_lock_banner_test	unittest		tests/rig_lock_banner_test.py:14
+tests.rig_lock_banner_test	pathlib	Path	tests/rig_lock_banner_test.py:15
+tests.rig_lock_banner_test	unittest	mock	tests/rig_lock_banner_test.py:16
+tests.rig_lock_banner_test	station	rig_lock	tests/rig_lock_banner_test.py:20
+tests.rig_lock_banner_test	station.ui.app		tests/rig_lock_banner_test.py:23
+tests.rig_lock_test	subprocess		tests/rig_lock_test.py:8
+tests.rig_lock_test	sys		tests/rig_lock_test.py:9
+tests.rig_lock_test	tempfile		tests/rig_lock_test.py:10
+tests.rig_lock_test	threading		tests/rig_lock_test.py:11
+tests.rig_lock_test	time		tests/rig_lock_test.py:12
+tests.rig_lock_test	unittest		tests/rig_lock_test.py:13
+tests.rig_lock_test	pathlib	Path	tests/rig_lock_test.py:14
+tests.rig_lock_test	station	rig_lock	tests/rig_lock_test.py:16
+tests.runner_ctl_test	os		tests/runner_ctl_test.py:12
+tests.runner_ctl_test	stat		tests/runner_ctl_test.py:13
+tests.runner_ctl_test	subprocess		tests/runner_ctl_test.py:14
+tests.runner_ctl_test	tempfile		tests/runner_ctl_test.py:15
+tests.runner_ctl_test	unittest		tests/runner_ctl_test.py:16
+tests.runner_ctl_test	pathlib	Path	tests/runner_ctl_test.py:17
+tests.self_update_test	os		tests/self_update_test.py:13
+tests.self_update_test	re		tests/self_update_test.py:14
+tests.self_update_test	shutil		tests/self_update_test.py:15
+tests.self_update_test	stat		tests/self_update_test.py:16
+tests.self_update_test	subprocess		tests/self_update_test.py:17
+tests.self_update_test	sys		tests/self_update_test.py:18
+tests.self_update_test	tempfile		tests/self_update_test.py:19
+tests.self_update_test	time		tests/self_update_test.py:20
+tests.self_update_test	unittest		tests/self_update_test.py:21
+tests.self_update_test	pathlib	Path	tests/self_update_test.py:22
+tests.self_update_test	station	rig_lock	tests/self_update_test.py:24
+tests.self_update_test	station	ci_sync	tests/self_update_test.py:917
+tests.self_update_test	station	ci_sync	tests/self_update_test.py:949
+tests.split_link_apply_test	sys		tests/split_link_apply_test.py:20
+tests.split_link_apply_test	types		tests/split_link_apply_test.py:21
+tests.split_link_apply_test	unittest		tests/split_link_apply_test.py:22
+tests.split_link_apply_test	station	hil_tests	tests/split_link_apply_test.py:30
+tests.split_link_apply_test	station.console_log	TAP	tests/split_link_apply_test.py:31
+tests.split_link_apply_test	station.hil_tests	ACK,CMD_GET_LANG,LINK_FAULT,LINK_NO_SUMMARY,LINK_OK,POLY_CHANNEL,measure_split_link	tests/split_link_apply_test.py:32
+tests.split_link_apply_test	station	hid	tests/split_link_apply_test.py:184
+tests.split_link_apply_test	time		tests/split_link_apply_test.py:253
+tests.split_link_apply_test	time		tests/split_link_apply_test.py:272
+tests.split_link_apply_test	station	test_runner	tests/split_link_apply_test.py:308
+tests.split_link_apply_test	pathlib		tests/split_link_apply_test.py:399
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:418
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:428
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:436
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:446
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:462
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:475
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:489
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:504
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:518
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:530
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:545
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:566
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:577
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:592
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:721
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:746
+tests.split_link_apply_test	tempfile		tests/split_link_apply_test.py:753
+tests.split_link_apply_test	station.test_runner	should_reflash_slave	tests/split_link_apply_test.py:770
+tests.split_link_apply_test	station.test_runner	build_parser	tests/split_link_apply_test.py:839
+tests.split_link_apply_test	os		tests/split_link_apply_test.py:844
+tests.stale_runs_test	sys		tests/stale_runs_test.py:10
+tests.stale_runs_test	types		tests/stale_runs_test.py:11
+tests.stale_runs_test	unittest		tests/stale_runs_test.py:12
+tests.stale_runs_test	station.ui.app		tests/stale_runs_test.py:21
+tests.stale_runs_test	datetime	datetime,timezone	tests/stale_runs_test.py:29
+tests.stale_runs_test	os		tests/stale_runs_test.py:209
+tests.stale_runs_test	tempfile		tests/stale_runs_test.py:210
+tests.status_watch_test	sys		tests/status_watch_test.py:2
+tests.status_watch_test	threading		tests/status_watch_test.py:3
+tests.status_watch_test	types		tests/status_watch_test.py:4
+tests.status_watch_test	unittest		tests/status_watch_test.py:5
+tests.status_watch_test	station	camera,status_watch	tests/status_watch_test.py:9
+tests.status_watch_test	station.camera	CameraSettings	tests/status_watch_test.py:10
+tests.stop_run_test	collections		tests/stop_run_test.py:9
+tests.stop_run_test	subprocess		tests/stop_run_test.py:10
+tests.stop_run_test	sys		tests/stop_run_test.py:11
+tests.stop_run_test	threading		tests/stop_run_test.py:12
+tests.stop_run_test	time		tests/stop_run_test.py:13
+tests.stop_run_test	unittest		tests/stop_run_test.py:14
+tests.stop_run_test	pathlib	Path	tests/stop_run_test.py:15
+tests.stop_run_test	unittest	mock	tests/stop_run_test.py:16
+tests.stop_run_test	station	timeouts	tests/stop_run_test.py:20
+tests.stop_run_test	station.ui.app		tests/stop_run_test.py:23
+tests.stop_run_test	station	stop_points	tests/stop_run_test.py:197
+tests.stop_run_test	station	stop_points	tests/stop_run_test.py:225
+tests.stop_run_test	ast		tests/stop_run_test.py:241
+tests.stop_run_test	inspect		tests/stop_run_test.py:400
+tests.tap_terms_test	sys		tests/tap_terms_test.py:4
+tests.tap_terms_test	types		tests/tap_terms_test.py:5
+tests.tap_terms_test	unittest		tests/tap_terms_test.py:6
+tests.tap_terms_test	station	hil_tests,tap_terms	tests/tap_terms_test.py:15
+tests.timeouts_test	os		tests/timeouts_test.py:7
+tests.timeouts_test	re		tests/timeouts_test.py:8
+tests.timeouts_test	subprocess		tests/timeouts_test.py:9
+tests.timeouts_test	sys		tests/timeouts_test.py:10
+tests.timeouts_test	tempfile		tests/timeouts_test.py:11
+tests.timeouts_test	time		tests/timeouts_test.py:12
+tests.timeouts_test	unittest		tests/timeouts_test.py:13
+tests.timeouts_test	pathlib	Path	tests/timeouts_test.py:14
+tests.timeouts_test	unittest	mock	tests/timeouts_test.py:15
+tests.timeouts_test	station	timeouts	tests/timeouts_test.py:17
+tests.timeouts_test	signal		tests/timeouts_test.py:332
+tests.timeouts_test	threading		tests/timeouts_test.py:333
+tests.timeouts_test	signal		tests/timeouts_test.py:409
+tests.timeouts_test	signal		tests/timeouts_test.py:444
+tests.timeouts_test	signal		tests/timeouts_test.py:482
+tests.timeouts_test	signal		tests/timeouts_test.py:510
+tests.timeouts_test	signal		tests/timeouts_test.py:539
+tests.timeouts_test	signal		tests/timeouts_test.py:565
+tests.timeouts_test	threading		tests/timeouts_test.py:566
+tests.uf2_test	struct		tests/uf2_test.py:10
+tests.uf2_test	sys		tests/uf2_test.py:11
+tests.uf2_test	types		tests/uf2_test.py:12
+tests.uf2_test	unittest		tests/uf2_test.py:13
+tests.uf2_test	station.uf2	uf2_to_bin,Uf2Error,UF2_MAGIC_START0,UF2_MAGIC_START1,UF2_MAGIC_END,UF2_FLAG_NOT_MAIN_FLASH,XIP_BASE	tests/uf2_test.py:34
+tests.uf2_test	station.hil_tests	parse_device_caps	tests/uf2_test.py:167
+tests.uf2_test	station.fw_update	caps_from_image	tests/uf2_test.py:168
+tests.uf2_test	inspect		tests/uf2_test.py:179
+tests.uf2_test	station	test_runner	tests/uf2_test.py:180
+tests.uf2_test	station.hil_tests	parse_device_caps	tests/uf2_test.py:181
+tests.update_fallback_test	os		tests/update_fallback_test.py:11
+tests.update_fallback_test	subprocess		tests/update_fallback_test.py:12
+tests.update_fallback_test	sys		tests/update_fallback_test.py:13
+tests.update_fallback_test	tempfile		tests/update_fallback_test.py:14
+tests.update_fallback_test	threading		tests/update_fallback_test.py:15
+tests.update_fallback_test	time		tests/update_fallback_test.py:16
+tests.update_fallback_test	unittest		tests/update_fallback_test.py:17
+tests.update_fallback_test	pathlib	Path	tests/update_fallback_test.py:18
+tests.update_fallback_test	unittest	mock	tests/update_fallback_test.py:19
+tests.update_fallback_test	station.ui.app		tests/update_fallback_test.py:24
+tests.update_fallback_test	re		tests/update_fallback_test.py:274
+tests.update_fallback_test	inspect		tests/update_fallback_test.py:297
+tests.update_fallback_test	station	ci_sync	tests/update_fallback_test.py:412
+tests.update_fallback_test	station	ci_sync	tests/update_fallback_test.py:517
+tests.usb_midi_test	os		tests/usb_midi_test.py:8
+tests.usb_midi_test	sys		tests/usb_midi_test.py:9
+tests.usb_midi_test	tempfile		tests/usb_midi_test.py:10
+tests.usb_midi_test	types		tests/usb_midi_test.py:11
+tests.usb_midi_test	unittest		tests/usb_midi_test.py:12
+tests.usb_midi_test	station	usb_midi	tests/usb_midi_test.py:20
+tests.usb_midi_test	station.hil_tests	TESTS,skip_reason	tests/usb_midi_test.py:21
+tests.usb_suspend_test	os		tests/usb_suspend_test.py:14
+tests.usb_suspend_test	subprocess		tests/usb_suspend_test.py:15
+tests.usb_suspend_test	sys		tests/usb_suspend_test.py:16
+tests.usb_suspend_test	tempfile		tests/usb_suspend_test.py:17
+tests.usb_suspend_test	types		tests/usb_suspend_test.py:18
+tests.usb_suspend_test	unittest		tests/usb_suspend_test.py:19
+tests.usb_suspend_test	unittest	mock	tests/usb_suspend_test.py:20
+tests.usb_suspend_test	station	usb_suspend	tests/usb_suspend_test.py:36
+tests.usb_suspend_test	station.usb_suspend	HeldAwake,UsbSuspend,bound_interfaces,find_device,interface_drivers	tests/usb_suspend_test.py:37
+tests.usb_suspend_test	station.usb_suspend	CtlTimeout	tests/usb_suspend_test.py:326
+tests.usb_suspend_test	station	usb_suspend	tests/usb_suspend_test.py:347
+tests.usb_suspend_test	station	test_runner	tests/usb_suspend_test.py:379
+tests.usb_suspend_test	station.hil_tests	ACK,CMD_GET_ID,CMD_IDLE_STATE,IDLE_STYLE_EDEN,POLY_CHANNEL	tests/usb_suspend_test.py:380
+tests.usb_suspend_test	station.hil_tests	suspend_round_verdict	tests/usb_suspend_test.py:881
+tests.usb_suspend_test	shutil		tests/usb_suspend_test.py:891
+tests.usb_suspend_test	subprocess		tests/usb_suspend_test.py:892
+tests.usb_suspend_test	pathlib	Path	tests/usb_suspend_test.py:893
+tests.user_lang_test	struct		tests/user_lang_test.py:2
+tests.user_lang_test	sys		tests/user_lang_test.py:3
+tests.user_lang_test	types		tests/user_lang_test.py:4
+tests.user_lang_test	unittest		tests/user_lang_test.py:5
+tests.user_lang_test	station	user_lang	tests/user_lang_test.py:9
+tests.via_values_test	unittest		tests/via_values_test.py:3
+tests.via_values_test	station	via_values	tests/via_values_test.py:5
