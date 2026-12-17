@@ -137,6 +137,7 @@ POLY_OS_COUNT               = 8   # enum poly_os values 0..7 valid (UNKNOWN/WIN/
 CMD_FONTPACK_BEGIN          = 0x50  # data[2..5]=pack_size, [6..9]=pack_crc32, [10]=bundle_id
 CMD_FONTPACK_CHUNK          = 0x51  # data[2..5]=offset, [6..]=56 bytes
 CMD_FONTPACK_COMMIT         = 0x52  # verify staged CRC + reload (no reboot); reply[3..4]=content_version
+CMD_FONTPACK_STATUS         = 0x53  # reply[3]=present [4]=abi [5..6]=content_version [7]=font_count
 
 # FONTPACK_COMMIT status byte (firmware `hid_fontpack.h` FONTPACK_COMMIT_*).
 # ⚠️ Three-valued since qmk#209 — it is NOT ok-or-'!' any more, and the difference
@@ -4532,19 +4533,30 @@ def test_crash_record_command(raw: RawHID, log: Callable[[str], None]) -> bool:
     return ok
 
 
-def _build_empty_fontpack() -> bytes:
+def _build_empty_fontpack(abi: int) -> bytes:
     """A minimal valid 32-byte 'empty' PlyF pack (font_count 0) — the wipe sentinel.
     Mirrors PolyKybdHost hid_fontpack.build_empty_pack(): header only, body CRC of an
     empty body. Flashing it to a slot empties that bundle (font_count 0 is a valid
-    pack the firmware accepts → the slot contributes no fonts)."""
+    pack the firmware accepts → the slot contributes no fonts).
+
+    `abi` is the firmware's FONTPACK_ABI_VERSION (_fontpack_abi()): the firmware
+    refuses any other value. It went from 2 to 3 when the font records changed to
+    absolute addresses; an empty pack has no records, so only the number differs.
+    Asking the keyboard keeps this test right for both."""
     import binascii
     body_crc = binascii.crc32(b"") & 0xFFFFFFFF
     # <4sHHIIIIII: magic, abi, flags, content_version, font_count, font_table_off,
-    #              total_size, crc32, reserved
-    # abi=2: column-native (OLED-page) glyph bitmaps — the per-glyph byte length
-    # formula changed (w*((h+7)//8) vs the old row-major (w*h+7)//8), so ABI-1
-    # row packs are structurally incompatible with ABI-2 firmware and vice versa.
-    return struct.pack("<4sHHIIIIII", b"PlyF", 2, 0, 0, 0, 32, 32, body_crc, 0)
+    #              total_size, crc32, load_addr (0: no records)
+    return struct.pack("<4sHHIIIIII", b"PlyF", abi, 0, 0, 0, 32, 32, body_crc, 0)
+
+
+def _fontpack_abi(raw: RawHID, log: Callable[[str], None]) -> int | None:
+    """The FONTPACK_ABI_VERSION the keyboard reports (FONTPACK_STATUS), or None."""
+    reply = raw.send(bytes([POLY_CHANNEL, CMD_FONTPACK_STATUS]), timeout_ms=3000)
+    if not reply or len(reply) < 8 or reply[1] != CMD_FONTPACK_STATUS or reply[2] != ord('.'):
+        log(f"  FONTPACK_STATUS: no/short reply {reply!r}")
+        return None
+    return int(reply[4])
 
 
 def _doom_slot_begin(raw: RawHID, log: Callable[[str], None],
@@ -4909,7 +4921,11 @@ def test_fontpack_wipe_roundtrip(raw: RawHID, log: Callable[[str], None]) -> boo
     (gated in TESTS)."""
     import binascii
     SLOT = 0
-    pack = _build_empty_fontpack()
+    abi = _fontpack_abi(raw, log)
+    if abi is None:
+        log("  FAIL: could not read the firmware's font-pack ABI")
+        return False
+    pack = _build_empty_fontpack(abi)
     pack_crc = binascii.crc32(pack) & 0xFFFFFFFF
 
     # -- FONTPACK_BEGIN: erases the slot's first sectors; answers '.' ready, '~' while
