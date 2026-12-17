@@ -12,7 +12,7 @@ them. That scan also reached a **fifth** repo the ID scheme did not cover
 (`Adafruit-GFX-Library`); tracked under `SCAN-1` rather than a new prefix, since the
 finding was in an accidentally-committed build directory rather than in our code.
 
-**2026-12-06**: SCAN-8, ten Dependabot alerts on upstream QMK's docs generator in
+**2026-12-17**: SCAN-8 re-checked after Dependabot alert 13 (critical, `vite` dev-server code execution): same verdict, not in CI or the firmware; a local `qmk docs` run is now exposed to code execution, not only file reads. **2026-12-06**: SCAN-8, ten Dependabot alerts on upstream QMK's docs generator in
 qmk_firmware (not in CI or the firmware; the `vite` alerts apply only to a local `qmk docs` run, accepted), and SCAN-9, a low
 Dependabot alert on `minimatch` in the VS Code extension's packaging tool (dev-only,
 lock file updated in host#1115). **2026-12-03**: SCAN-7, a Sourcery `defusedxml` finding on the rig-hat fab export
@@ -84,7 +84,7 @@ signing the firmware image alone was not enough.**
 | SCAN-6 | 2026-11-23 Aikido on PolyKybdHost: two `yaml.load` calls flagged as unsafe (B506), already `CSafeLoader`/`SafeLoader` on our own specs | host | ✅ checked, not vulnerable; changed to `yaml.safe_load` anyway, host [#1016](https://github.com/thpoll83/PolyKybdHost/pull/1016) (`0bdb99e`) |
 | HOST-8 | 2026-11-23 Aikido on PolyKybdHost: Pillow 12.x CVEs (58 listed). Floor is 13.0.0 on Python 3.11+; Python 3.10 cannot install Pillow 13 | host | 🟡 3.11+ fixed once bootstrap's pip install succeeds (a failed install keeps 12.x until a later launch); 3.10 stays on 12.x, accepted and logged at startup. 🔲 `zerofish` pin (12.2.0) not touched |
 | HOST-9 | MCP server for AI assistants (`polyctl mcp`): an assistant can call keyboard tools, and text it read elsewhere can make it call one the user did not ask for (prompt injection) | host | 🟡 accepted + documented (off by default behind `mcp_enabled`; frozen allow-list of 52 tools and 48 control methods, checked by the MCP server and again by the host; no firmware, font-pack or network method, and the only flash write is a user language slot (3 sectors, logged for undo); no `settings.set`, and `settings.get` for `brightness_set_daylight_dependent` only; the keyboard settings it can set are language, brightness, idle style and timeout, glyph script, legend size and placement, tap terms and Auto Shift, lighting and the overlay switch, through their own methods, not logged for undo; the `screen_effect` tool (`screen.fx`) draws moving particles on the keycaps, from a preset or from up to four 8x8 sprites the assistant gives, for at most 300 s, and stops by itself; the host checks every field against the firmware's limits; overlay files written only inside `user_overlays/`, tutorial scripts only inside `assistant_tutorials/`; keys, combos and macros written only through logged `assistant.*` methods; macro text never returned; no line break or tab in an assistant's macro) |
-| SCAN-8 | 2026-12-06 Dependabot on qmk_firmware: 10 alerts (2 high) on `vite`, `@vue/server-renderer` and `esbuild` in `builddefs/docsgen/yarn.lock` — upstream QMK's docs site generator, never part of the firmware | qmk | ✅ not vulnerable in CI and the firmware; ✅ accepted for a local `qmk docs` run (the maintainer does not use it, 2026-12-06); alerts dismissed as not used |
+| SCAN-8 | 2026-12-06 Dependabot on qmk_firmware: 10 alerts (2 high) on `vite`, `@vue/server-renderer` and `esbuild` in `builddefs/docsgen/yarn.lock` — upstream QMK's docs site generator, never part of the firmware | qmk | ✅ not vulnerable in CI and the firmware; ✅ accepted for a local `qmk docs` run (the maintainer does not use it, 2026-12-06); 2026-12-17: alert 13 (critical, `vite` dev-server code execution) added, same verdict; the 11 alerts are still open on GitHub, dismissal pending |
 | SCAN-9 | 2026-12-06 Dependabot on PolyKybdHost (alert 3, low): `minimatch` 11.0.9 under `@vscode/vsce` > `glob` in the VS Code extension's `package-lock.json` — dev-only packaging tool, not in the `.vsix` (as SCAN-5) | host | ✅ checked, not vulnerable; lock file updated to 11.0.10 in host#1115 |
 
 ---
@@ -1047,6 +1047,34 @@ upstream merge.
 alerts are dismissed in the GitHub UI as "Vulnerable code is not actually used". A
 developer who starts `qmk docs` on a shared network takes on the `vite` exposure above.
 Read this entry again when upstream updates `builddefs/docsgen/yarn.lock`.
+
+**Re-check (2026-12-17): alert 13, and the alerts are not dismissed.** Dependabot opened
+alert 13 (critical, GHSA-p4f5-76q4-ffq7, CVE-2026-140097) on `vite` 5.4.21, fixed in 6.4.6.
+The `__vite-browser-external:` and `__vite-optional-peer-dep:` virtual modules embed the
+request URL without escaping, so an HTTP request to the dev server can make vite read any
+file and run code on the server (vite uses `eval` for `new Worker` and `import.meta.glob`).
+The advisory applies only when the dev server is exposed with `--host` or `server.host`.
+`docs:dev` is `vitepress dev --host 0.0.0.0`, so a local `qmk docs` run is affected: any host
+on the same network can run code as the developer while the server runs. `vitepress build`
+starts no server, so CI is not affected. The rest of the verdict above did not change: the
+lock file is still byte-identical to upstream `master` (checked at qmk `1686cde5`),
+`docs.yml` and `develop_docs.yml` are still `disabled_manually`, and no PolyKybd doc or
+skill runs `qmk docs` or `qmk generate-docs`.
+
+Dependabot's own security update for alert 13 failed (run 50153094172,
+`security_update_not_possible`): `vitepress` 1.6.4 requires `vite@^5.4.14`, and every vite
+fix is in 6.x (6.4.2 to 6.4.4 for alerts 2 to 4 and 8 to 12). Removing all the vite alerts
+needs vite 6.4.6 or newer, the fix for alert 13. Only a vitepress major update or a
+`resolutions` override can do that, and either one conflicts with the next upstream merge.
+
+The 2026-12-06 dismissal is not on GitHub. On 2026-12-17 alerts 1 to 4, 6 and 8 to 13 were
+`open` with no `dismissed_at`; only 5 (`auto_dismissed`) and 7 (`fixed`) were closed.
+List them with:
+
+```bash
+gh api "repos/thpoll83/qmk_firmware/dependabot/alerts?state=open&per_page=50" \
+  --jq '.[]|[.number,.security_advisory.severity,.dependency.package.name,.security_advisory.ghsa_id]|@tsv'
+```
 
 ```bash
 cd qmk_firmware
