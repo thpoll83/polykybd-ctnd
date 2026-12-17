@@ -1062,9 +1062,10 @@ lock file is still byte-identical to upstream `master` (checked at qmk `1686cde5
 skill runs `qmk docs` or `qmk generate-docs`.
 
 Dependabot's own security update for alert 13 failed (run 50153094172,
-`security_update_not_possible`): `vitepress` 1.6.4 requires `vite@^5.4.14`, and every fix
-needs vite 6.4.4 or newer. Only a vitepress major update or a `resolutions` override can
-remove the alerts, and either one conflicts with the next upstream merge.
+`security_update_not_possible`): `vitepress` 1.6.4 requires `vite@^5.4.14`, and every vite
+fix is in 6.x (6.4.2 to 6.4.4 for alerts 2 to 4 and 8 to 12). Removing all the vite alerts
+needs vite 6.4.6 or newer, the fix for alert 13. Only a vitepress major update or a
+`resolutions` override can do that, and either one conflicts with the next upstream merge.
 
 The 2026-12-06 dismissal is not on GitHub. On 2026-12-17 alerts 1 to 4, 6 and 8 to 13 were
 `open` with no `dismissed_at`; only 5 (`auto_dismissed`) and 7 (`fixed`) were closed.
