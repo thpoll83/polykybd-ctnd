@@ -775,6 +775,13 @@ class OsRoundTripTest(unittest.TestCase):
         t = self._entry("OS round-trip + Linux desktops (v45)")
         self.assertFalse(t["fn"](FakeOsDevice(8), lambda m: None))
 
+    def test_a_failed_check_still_restores_the_pinned_os(self):
+        dev = FakeOsDevice(8)           # refuses the desktops: the v45 form fails mid-way
+        dev.os, dev.auto = 3, 0         # the rig was pinned to Linux
+        t = self._entry("OS round-trip + Linux desktops (v45)")
+        self.assertFalse(t["fn"](dev, lambda m: None))
+        self.assertEqual((3, 0), (dev.os, dev.auto))
+
     def test_the_older_form_fails_on_firmware_that_accepts_value_8(self):
         # The rig failure of qmk_firmware#526: a v45 keyboard ACKs 8.
         t = self._entry("OS round-trip (v7)")

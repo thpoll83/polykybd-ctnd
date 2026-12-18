@@ -2612,60 +2612,69 @@ def test_os_round_trip(raw: RawHID, log: Callable[[str], None], os_count: int = 
     original_os, original_auto = cur[3], cur[4]
     log(f"  current OS = {original_os}, auto = {original_auto}")
 
-    # Pin macOS (2) then Windows (1) with flags bit0=1; read back each time.
-    for target in (2, 1):
-        set_resp = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, target, 0x01]))
-        log(f"OS pin {target} -> {set_resp!r}")
-        if not _resp_ok(set_resp, CMD_SET_OS, log, expect_status=ACK):
+    def checks() -> bool:
+
+        # Pin macOS (2) then Windows (1) with flags bit0=1; read back each time.
+        for target in (2, 1):
+            set_resp = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, target, 0x01]))
+            log(f"OS pin {target} -> {set_resp!r}")
+            if not _resp_ok(set_resp, CMD_SET_OS, log, expect_status=ACK):
+                return False
+            back = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
+            if not _resp_ok(back, CMD_SET_OS, log, expect_status=ACK) or len(back) < 5:
+                return False
+            if back[3] != target:
+                log(f"  FAIL: read back OS {back[3]} != pinned {target}")
+                return False
+            if back[4] != 0:
+                log(f"  FAIL: auto flag set ({back[4]}) after a manual pin")
+                return False
+
+        # Re-engage auto mode (0xFE) and confirm the auto flag comes back.
+        auto_resp = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFE]))
+        log(f"OS engage auto (0xFE) -> {auto_resp!r}")
+        if not _resp_ok(auto_resp, CMD_SET_OS, log, expect_status=ACK):
             return False
         back = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
         if not _resp_ok(back, CMD_SET_OS, log, expect_status=ACK) or len(back) < 5:
             return False
-        if back[3] != target:
-            log(f"  FAIL: read back OS {back[3]} != pinned {target}")
-            return False
-        if back[4] != 0:
-            log(f"  FAIL: auto flag set ({back[4]}) after a manual pin")
+        if back[4] != 1:
+            log(f"  FAIL: auto flag not set ({back[4]}) after engaging auto")
             return False
 
-    # Re-engage auto mode (0xFE) and confirm the auto flag comes back.
-    auto_resp = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFE]))
-    log(f"OS engage auto (0xFE) -> {auto_resp!r}")
-    if not _resp_ok(auto_resp, CMD_SET_OS, log, expect_status=ACK):
-        return False
-    back = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
-    if not _resp_ok(back, CMD_SET_OS, log, expect_status=ACK) or len(back) < 5:
-        return False
-    if back[4] != 1:
-        log(f"  FAIL: auto flag not set ({back[4]}) after engaging auto")
-        return False
+        # Host-detected desktops (protocol 45): a host-auto push (flags 0) in auto mode
+        # makes the value the active OS.
+        for value in desktops:
+            push = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, value, 0x00]))
+            log(f"OS host push {value} -> {push!r}")
+            if not _resp_ok(push, CMD_SET_OS, log, expect_status=ACK):
+                return False
+            back = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
+            if not _resp_ok(back, CMD_SET_OS, log, expect_status=ACK) or len(back) < 5:
+                return False
+            if back[3] != value or back[4] != 1:
+                log(f"  FAIL: after pushing {value} the OS is {back[3]}, auto {back[4]}")
+                return False
 
-    # Host-detected desktops (protocol 45): a host-auto push (flags 0) in auto mode
-    # makes the value the active OS.
-    for value in desktops:
-        push = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, value, 0x00]))
-        log(f"OS host push {value} -> {push!r}")
-        if not _resp_ok(push, CMD_SET_OS, log, expect_status=ACK):
+        # An out-of-range OS value (>= POLY_OS_COUNT, and not the 0xFE/0xFF sentinels) NACKs.
+        bad = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, os_count, 0x01]))
+        log(f"OS set {os_count} (invalid) -> {bad!r}")
+        if not _resp_ok(bad, CMD_SET_OS, log, expect_status=NACK):
             return False
-        back = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
-        if not _resp_ok(back, CMD_SET_OS, log, expect_status=ACK) or len(back) < 5:
-            return False
-        if back[3] != value or back[4] != 1:
-            log(f"  FAIL: after pushing {value} the OS is {back[3]}, auto {back[4]}")
-            return False
+        return True
 
-    # An out-of-range OS value (>= POLY_OS_COUNT, and not the 0xFE/0xFF sentinels) NACKs.
-    bad = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, os_count, 0x01]))
-    log(f"OS set {os_count} (invalid) -> {bad!r}")
-    if not _resp_ok(bad, CMD_SET_OS, log, expect_status=NACK):
-        return False
-
-    # Restore the original mode/OS so the rig is left as found.
-    if original_auto:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFE]))
-    else:
-        restore = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, original_os, 0x01]))
-    return _resp_ok(restore, CMD_SET_OS, log, expect_status=ACK)
+    # Restore the original mode/OS in a finally, so a failed check does not leave
+    # the rig pinned to another OS.
+    ok = False
+    try:
+        ok = checks()
+    finally:
+        if original_auto:
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFE]))
+        else:
+            restore = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, original_os, 0x01]))
+        restored = _resp_ok(restore, CMD_SET_OS, log, expect_status=ACK)
+    return ok and restored
 
 
 def test_overlay_flags_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
