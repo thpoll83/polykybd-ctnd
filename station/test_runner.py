@@ -2226,6 +2226,13 @@ def build_parser():
 
 if __name__ == "__main__":
     import argparse
+    import faulthandler
+    # A native crash (SIGSEGV, SIGABRT) in hidapi or OpenCV kills the runner with
+    # no Python trace. With this, stderr gets every thread's stack: the runner
+    # has a few threads (the HID console reader, the status camera, the test
+    # thread), so the dump names the crashing call. Round 13 of the boot loop
+    # crashed on 2026-12-17 (qmk run 50134244189) and the log said nothing more.
+    faulthandler.enable(all_threads=True)
     from .hil_tests import TESTS, set_doom_pack, tutorial_suite
     parser = build_parser()
     args = parser.parse_args()
