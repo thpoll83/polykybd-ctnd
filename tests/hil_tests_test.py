@@ -722,6 +722,65 @@ class SkipReasonConsoleGateTest(unittest.TestCase):
         self.assertIn("protocol", reason)
 
 
+class SkipReasonMaxProtocolTest(unittest.TestCase):
+    def test_a_newer_device_skips_the_older_form(self):
+        reason = hil_tests.skip_reason({"max_protocol": 44}, {"protocol": 45})
+        self.assertIn("44", reason)
+
+    def test_the_last_protocol_still_runs_it(self):
+        self.assertIsNone(hil_tests.skip_reason({"max_protocol": 44}, {"protocol": 44}))
+
+    def test_an_unknown_protocol_runs_it(self):
+        self.assertIsNone(hil_tests.skip_reason({"max_protocol": 44}, {}))
+
+
+class FakeOsDevice:
+    """cmd 29 as hid_cmd_29() answers it, for a firmware with ``count`` OS values."""
+
+    def __init__(self, count):
+        self.count, self.os, self.auto = count, 3, 1
+
+    def send(self, data, *a, **k):
+        cmd, arg = data[1], data[2]
+        flags = data[3] if len(data) > 3 else 0
+        if arg == 0xFF:
+            pass
+        elif arg == 0xFE:
+            self.auto = 1
+        elif arg < self.count:
+            if flags & 1:
+                self.os, self.auto = arg, 0
+            elif self.auto:
+                self.os = arg
+        else:
+            return bytes([ord("P"), cmd, ord("!")])
+        return bytes([ord("P"), cmd, ord("."), self.os, self.auto])
+
+
+class OsRoundTripTest(unittest.TestCase):
+    def _entry(self, name):
+        return next(t for t in hil_tests.TESTS if t["name"] == name)
+
+    def test_the_older_form_passes_on_protocol_44_firmware(self):
+        t = self._entry("OS round-trip (v7)")
+        self.assertEqual(44, t["max_protocol"])
+        self.assertTrue(t["fn"](FakeOsDevice(8), lambda m: None))
+
+    def test_the_v45_form_passes_on_protocol_45_firmware(self):
+        t = self._entry("OS round-trip + Linux desktops (v45)")
+        self.assertEqual(45, t["min_protocol"])
+        self.assertTrue(t["fn"](FakeOsDevice(12), lambda m: None))
+
+    def test_the_v45_form_fails_on_firmware_that_refuses_the_desktops(self):
+        t = self._entry("OS round-trip + Linux desktops (v45)")
+        self.assertFalse(t["fn"](FakeOsDevice(8), lambda m: None))
+
+    def test_the_older_form_fails_on_firmware_that_accepts_value_8(self):
+        # The rig failure of qmk_firmware#526: a v45 keyboard ACKs 8.
+        t = self._entry("OS round-trip (v7)")
+        self.assertFalse(t["fn"](FakeOsDevice(12), lambda m: None))
+
+
 class PercentileTest(unittest.TestCase):
     def test_median_and_edges(self):
         self.assertEqual(hil_tests._percentile([5, 1, 3], 50), 3)

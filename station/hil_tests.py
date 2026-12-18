@@ -132,6 +132,9 @@ LAYER_NAME_MAX              = 8   # firmware POLY_LAYER_NAME_MAX: longest name, 
 LAYER_NAMES_HEADER          = 2   # the total byte and the count byte
 VIA_DYNAMIC_KEYMAP_GET_LAYER_COUNT = 0x11  # QMK id_dynamic_keymap_get_layer_count
 POLY_OS_COUNT               = 8   # enum poly_os values 0..7 valid (UNKNOWN/WIN/MAC/LINUX/ANDROID/IOS-reserved/LINUX_GNOME/LINUX_KDE); firmware SET_OS accepts arg < POLY_OS_COUNT
+LINUX_DESKTOPS_MIN_PROTOCOL = 45  # cmd 29 values 8..11: Xfce, Cinnamon, COSMIC, MATE (host-auto only)
+POLY_OS_LINUX_DESKTOPS_45   = (8, 9, 10, 11)
+POLY_OS_COUNT_45            = 12  # POLY_OS_COUNT from protocol 45
 # Font-pack flash transport (protocol v6+; same BEGIN/CHUNK/COMMIT staging as the
 # firmware update, reused per-bundle). Reply status byte is reply[2] ('.'/'!'/'~').
 CMD_FONTPACK_BEGIN          = 0x50  # data[2..5]=pack_size, [6..9]=pack_crc32, [10]=bundle_id
@@ -372,6 +375,11 @@ def skip_reason(test: dict, caps: dict):
     dev_proto = caps.get("protocol")
     if min_proto is not None and dev_proto is not None and dev_proto < min_proto:
         return f"needs protocol >= {min_proto}, device reports P{dev_proto}"
+    # max_protocol: a check whose expected answer changed at a later protocol (the
+    # newer form is a separate test). Same fail-open rule as min_protocol.
+    max_proto = test.get("max_protocol")
+    if max_proto is not None and dev_proto is not None and dev_proto > max_proto:
+        return f"applies up to protocol {max_proto}, device reports P{dev_proto}"
     min_fw = test.get("min_fw")
     dev_fw = caps.get("fw")
     if min_fw and dev_fw and _ver_tuple(dev_fw) < _ver_tuple(min_fw):
@@ -2584,7 +2592,8 @@ def test_glyph_size_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     return _resp_ok(restore, CMD_GLYPH_SIZE, log, expect_status=ACK)
 
 
-def test_os_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
+def test_os_round_trip(raw: RawHID, log: Callable[[str], None], os_count: int = POLY_OS_COUNT,
+                       desktops: tuple = ()) -> bool:
     """SET_OS (cmd 29, protocol v7+) get/set round-trip + invalid NACK.
 
     The active host-OS identity is its own state (independent of the unicode mode).
@@ -2631,9 +2640,23 @@ def test_os_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
         log(f"  FAIL: auto flag not set ({back[4]}) after engaging auto")
         return False
 
+    # Host-detected desktops (protocol 45): a host-auto push (flags 0) in auto mode
+    # makes the value the active OS.
+    for value in desktops:
+        push = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, value, 0x00]))
+        log(f"OS host push {value} -> {push!r}")
+        if not _resp_ok(push, CMD_SET_OS, log, expect_status=ACK):
+            return False
+        back = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
+        if not _resp_ok(back, CMD_SET_OS, log, expect_status=ACK) or len(back) < 5:
+            return False
+        if back[3] != value or back[4] != 1:
+            log(f"  FAIL: after pushing {value} the OS is {back[3]}, auto {back[4]}")
+            return False
+
     # An out-of-range OS value (>= POLY_OS_COUNT, and not the 0xFE/0xFF sentinels) NACKs.
-    bad = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, POLY_OS_COUNT, 0x01]))
-    log(f"OS set {POLY_OS_COUNT} (invalid) -> {bad!r}")
+    bad = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, os_count, 0x01]))
+    log(f"OS set {os_count} (invalid) -> {bad!r}")
     if not _resp_ok(bad, CMD_SET_OS, log, expect_status=NACK):
         return False
 
@@ -5269,7 +5292,11 @@ TESTS = [
     {"name": "set unicode mode (ACK + NACK)",   "fn": test_set_unicode_mode},
     {"name": "idle wake ACK",                   "fn": test_idle_wake},
     {"name": "idle style round-trip (v4)",      "fn": test_idle_style_round_trip, "min_protocol": 4},
-    {"name": "OS round-trip (v7)",              "fn": test_os_round_trip, "min_protocol": 7},
+    {"name": "OS round-trip (v7)",              "fn": test_os_round_trip, "min_protocol": 7,
+     "max_protocol": LINUX_DESKTOPS_MIN_PROTOCOL - 1},
+    {"name": "OS round-trip + Linux desktops (v45)",
+     "fn": lambda raw, log: test_os_round_trip(raw, log, POLY_OS_COUNT_45, POLY_OS_LINUX_DESKTOPS_45),
+     "min_protocol": LINUX_DESKTOPS_MIN_PROTOCOL},
     {"name": "glyph script round-trip (v9)",    "fn": test_glyph_script_round_trip, "min_protocol": 9},
     {"name": "glyph script expansion (v10)",    "fn": test_glyph_script_expansion,  "min_protocol": 10},
     {"name": "glyph script placement (v26)",    "fn": test_glyph_script_placement,  "min_protocol": 26},
