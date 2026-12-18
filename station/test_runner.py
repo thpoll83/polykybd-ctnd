@@ -247,7 +247,8 @@ class TestRunner:
                 # flashed. Caps are read lazily (only when a gated test is first
                 # reached) which is after test_fresh_boot_marker has consumed the
                 # one-shot '*' marker, so the gate's GET_ID doesn't disturb it.
-                if (test.get("min_protocol") is not None or test.get("min_fw")
+                if (test.get("min_protocol") is not None or test.get("max_protocol") is not None
+                        or test.get("min_fw")
                         or test.get("needs_console") or test.get("tier")
                         or test.get("skip_if")):
                     # A skip_if callable (e.g. bulk_pipe.fw_chunk_skip_reason)
