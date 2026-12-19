@@ -825,18 +825,22 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
     crc = int.from_bytes(bytes(info[5:9]), "little")
     count = int.from_bytes(bytes(info[9:11]), "little")
     nslots = info[11]
+    if len(info) < 12 + 4 * nslots:
+        log(f"  FAIL: {nslots} slot codes do not fit the {len(info)}-byte reply")
+        return False
     slots = [bytes(info[12 + 4 * i:16 + 4 * i]).decode("ascii", "replace") for i in range(nslots)]
     log(f"  set {version}, crc32 0x{crc:08x}, {count} built-ins, slots {slots}")
     codes = []
     while len(codes) < count:
         first = len(codes)
         page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
-        if not _resp_ok(page, CMD_LANG_SET, log) or int.from_bytes(bytes(page[3:5]), "little") != first:
+        if (not _resp_ok(page, CMD_LANG_SET, log) or len(page) < 6
+                or int.from_bytes(bytes(page[3:5]), "little") != first):
             log(f"  FAIL: page at {first}: {page!r}")
             return False
         n = page[5]
-        if not 0 < n <= LANG_SET_CODES_PER_REPORT:
-            log(f"  FAIL: page at {first} holds {n} codes")
+        if not 0 < n <= LANG_SET_CODES_PER_REPORT or len(page) < 6 + 4 * n:
+            log(f"  FAIL: page at {first} holds {n} codes in {len(page)} bytes")
             return False
         codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(n)]
     if len(codes) != count:
