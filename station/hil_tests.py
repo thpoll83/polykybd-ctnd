@@ -135,6 +135,9 @@ POLY_OS_COUNT               = 8   # enum poly_os values 0..7 valid (UNKNOWN/WIN/
 LINUX_DESKTOPS_MIN_PROTOCOL = 45  # cmd 29 values 8..11: Xfce, Cinnamon, COSMIC, MATE (host-auto only)
 POLY_OS_LINUX_DESKTOPS_45   = (8, 9, 10, 11)
 POLY_OS_COUNT_45            = 12  # POLY_OS_COUNT from protocol 45
+CMD_LANG_SET                = 53  # language set: op 0 version+CRC32+count+slots, op 1 code pages (protocol v46+)
+LANG_SET_MIN_PROTOCOL       = 46
+LANG_SET_CODES_PER_REPORT   = 14
 # Font-pack flash transport (protocol v6+; same BEGIN/CHUNK/COMMIT staging as the
 # firmware update, reused per-bundle). Reply status byte is reply[2] ('.'/'!'/'~').
 CMD_FONTPACK_BEGIN          = 0x50  # data[2..5]=pack_size, [6..9]=pack_crc32, [10]=bundle_id
@@ -799,6 +802,62 @@ def test_legacy_lang_list_nacked(raw: RawHID, log: Callable[[str], None]) -> boo
     if not _resp_ok(resp, CMD_GET_LANG_LIST, log, expect_status=NACK):
         log("  FAIL: legacy ASCII GET_LANG_LIST must NACK "
             "(retired in protocol v2 — hosts use cmd 27)")
+        return False
+    return True
+
+
+def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """LANG_SET (cmd 53, protocol v46): the language set the host looks up instead of
+    reading cmd 27.
+
+    Op 0 gives the set version, a CRC32 of the built-in codes, their count and the user
+    slots' codes; op 1 pages the codes, 14 per report. The paged codes must equal the
+    cmd 27 list (built-ins first, then the slot codes), and their CRC32 must equal the
+    one op 0 reports: a host trusts that CRC to use its own copy of the list. Op 1 past
+    the count, and an unknown op, must NACK.
+    """
+    import zlib
+    info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
+    if not _resp_ok(info, CMD_LANG_SET, log) or len(info) < 12:
+        log(f"  FAIL: no language set info: {info!r}")
+        return False
+    version = int.from_bytes(bytes(info[3:5]), "little")
+    crc = int.from_bytes(bytes(info[5:9]), "little")
+    count = int.from_bytes(bytes(info[9:11]), "little")
+    nslots = info[11]
+    slots = [bytes(info[12 + 4 * i:16 + 4 * i]).decode("ascii", "replace") for i in range(nslots)]
+    log(f"  set {version}, crc32 0x{crc:08x}, {count} built-ins, slots {slots}")
+    codes = []
+    while len(codes) < count:
+        first = len(codes)
+        page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
+        if not _resp_ok(page, CMD_LANG_SET, log) or int.from_bytes(bytes(page[3:5]), "little") != first:
+            log(f"  FAIL: page at {first}: {page!r}")
+            return False
+        n = page[5]
+        if not 0 < n <= LANG_SET_CODES_PER_REPORT:
+            log(f"  FAIL: page at {first} holds {n} codes")
+            return False
+        codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(n)]
+    if len(codes) != count:
+        log(f"  FAIL: paged {len(codes)} codes, op 0 says {count}")
+        return False
+    if zlib.crc32("".join(codes).encode("ascii")) & 0xFFFFFFFF != crc:
+        log("  FAIL: the paged codes do not match the reported CRC32")
+        return False
+    packed = _read_packed_lang_codes(raw, log)
+    if packed is None:
+        return False
+    if packed != codes + slots:
+        log(f"  FAIL: cmd 53 list differs from cmd 27: {codes + slots} vs {packed}")
+        return False
+    past = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, (count + 1) & 0xFF, (count + 1) >> 8]))
+    if not _resp_ok(past, CMD_LANG_SET, log, expect_status=NACK):
+        log("  FAIL: op 1 past the count must NACK")
+        return False
+    bad = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 7]))
+    if not _resp_ok(bad, CMD_LANG_SET, log, expect_status=NACK):
+        log("  FAIL: an unknown op must NACK")
         return False
     return True
 
@@ -5291,6 +5350,7 @@ TESTS = [
     # pre-v2 board these SKIP instead of failing the run (see skip_reason).
     {"name": "legacy ASCII lang list NACKs (retired)", "fn": test_legacy_lang_list_nacked, "min_protocol": 2},
     {"name": "enumerate language list (packed, v2)", "fn": test_enumerate_languages_packed, "min_protocol": 2},
+    {"name": "language set (cmd 53, v46)",      "fn": test_lang_set, "min_protocol": LANG_SET_MIN_PROTOCOL},
     {"name": "get default layer",               "fn": test_get_default_layer},
     {"name": "reset dynamic keymap (echo + live)", "fn": test_reset_keymap},
     {"name": "unknown command NACKs",           "fn": test_unknown_command_nacks},
