@@ -813,8 +813,8 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
     Op 0 gives the set version, a CRC32 of the built-in codes, their count and the user
     slots' codes; op 1 pages the codes, 14 per report. The paged codes must equal the
     cmd 27 list (built-ins first, then the slot codes), and their CRC32 must equal the
-    one op 0 reports: a host trusts that CRC to use its own copy of the list. Op 1 past
-    the count, and an unknown op, must NACK.
+    one op 0 reports: a host trusts that CRC to use its own copy of the list. Op 1 at or
+    past the count, and an unknown op, must NACK.
     """
     import zlib
     info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
@@ -851,10 +851,11 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
     if packed != codes + slots:
         log(f"  FAIL: cmd 53 list differs from cmd 27: {codes + slots} vs {packed}")
         return False
-    past = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, (count + 1) & 0xFF, (count + 1) >> 8]))
-    if not _resp_ok(past, CMD_LANG_SET, log, expect_status=NACK):
-        log("  FAIL: op 1 past the count must NACK")
-        return False
+    for first in (count, count + 1):   # the first index with no code, and the next
+        past = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
+        if not _resp_ok(past, CMD_LANG_SET, log, expect_status=NACK):
+            log(f"  FAIL: op 1 at {first} (count {count}) must NACK")
+            return False
     bad = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 7]))
     if not _resp_ok(bad, CMD_LANG_SET, log, expect_status=NACK):
         log("  FAIL: an unknown op must NACK")
