@@ -2912,7 +2912,7 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
                 return st
         return user_lang.parse_status(raw.send(user_lang.commit_request(slot, cells)))
 
-    new_tag = "kw-GB"                       # Cornish: no built-in language has it
+    new_tag = "la-VA"                       # Latin (Vatican City): no built-in language has it
     new_code = user_lang.slot_code(slot)    # the code the keyboard lists it under
     cells = user_lang.cells_for({0x04: ("\u00e1", "\u00c1", "", "@"), 0x14: ("q", "Q", "", "")})
     ok = True
