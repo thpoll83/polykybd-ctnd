@@ -1,24 +1,30 @@
-"""Cmd 51 (protocol v41+): user language slots. Request packing, reply parsing and the
-legend bytes, shared by the HIL test and unit-tested offline.
+"""Cmd 51 (protocol v48 form): user language slots. Request packing, reply parsing and
+the legend bytes, shared by the HIL test and unit-tested offline.
 
 Mirrors qmk_firmware keyboards/polykybd/keys_com/user_lang.c and base/user_lang_store.h:
   request  data[2] op: 0 INFO, 1 BEGIN, 2 DATA, 3 COMMIT, 4 CLEAR, 5 READ; data[3] slot.
-           BEGIN [4] flags (bit 0 override), [5..8] code, [9] ISO 639 index, [10] ISO
-           3166 index. DATA [4..5] offset LE, [6] length (1..56), [7..] bytes. COMMIT
-           [4..7] CRC32 LE of the legend bytes. READ [4..5] offset LE, [6] length.
+           BEGIN [4] flags (bit 0 override), [5..13] the 9-byte language tag. DATA
+           [4..5] offset LE, [6] length (1..56), [7..] bytes. COMMIT [4..7] CRC32 LE of
+           the legend bytes. READ [4..5] offset LE, [6] length.
   reply    [3] status (0 OK), [4] slot. INFO [5] slots, [6] keys, [7] variants, [8] words
            per cell, [9] flags (bit 0 available, 1 filled, 2 override, 3 other half
-           matches), [10..13] code, [14] ISO 639, [15] ISO 3166, [16] overridden
-           built-in, [17..20] legend CRC32 LE, [21] language number. READ [5..6]
-           offset, [7] length, [8..] bytes.
+           matches), [10..18] tag, [19] overridden built-in, [20..23] legend CRC32 LE,
+           [24] language number (252 + slot). READ [5..6] offset, [7] length, [8..] bytes.
+
+A slot with a new language has the fixed code of its slot on cmd 7, 9 and 27
+(slot_code: "qaZZ", "qbZZ", "qcZZ"); an override has its built-in's code.
 """
 
+import re
 import struct
 import zlib
 from typing import Iterator, Optional, Tuple
 
 CMD_USER_LANG = 51
-USER_LANG_MIN_PROTOCOL = 41
+USER_LANG_MIN_PROTOCOL = 48
+FIRST_LANG = 252
+TAG_BYTES = 9
+_TAG_RE = re.compile(r"([a-z]{2,3})(?:-([A-Z][a-z]{3}))?-([A-Z]{2})")
 
 POLY_CHANNEL = ord("P")
 OP_INFO, OP_BEGIN, OP_DATA, OP_COMMIT, OP_CLEAR, OP_READ = 0, 1, 2, 3, 4, 5
@@ -35,9 +41,26 @@ def info_request(slot: int) -> bytes:
     return bytes([POLY_CHANNEL, CMD_USER_LANG, OP_INFO, slot])
 
 
-def begin_request(slot: int, code: str, iso: bytes, override: bool = False) -> bytes:
+def slot_code(slot: int) -> str:
+    """The fixed code of a slot with a new language: "qaZZ", "qbZZ", "qcZZ"."""
+    return f"q{chr(ord('a') + slot)}ZZ"
+
+
+def tag_record(tag: str) -> bytes:
+    """The 9-byte record of a tag ("haw-US"): language 3, script 4, country 2, NUL-padded.
+    The same as PolyKybdHost services/lang_sets.tag_record()."""
+    m = _TAG_RE.fullmatch(tag)
+    if not m:
+        raise ValueError(f"{tag!r} is not a language tag")
+    lang, script, country = m.group(1), m.group(2) or "", m.group(3)
+    return (lang.ljust(3, "\0") + script.ljust(4, "\0") + country).encode("ascii")
+
+
+def begin_request(slot: int, tag, override: bool = False) -> bytes:
+    """`tag` is a tag string or its 9-byte record."""
+    record = tag_record(tag) if isinstance(tag, str) else bytes(tag)
     return (bytes([POLY_CHANNEL, CMD_USER_LANG, OP_BEGIN, slot, FLAG_OVERRIDE if override else 0])
-            + code.encode("ascii") + bytes(iso))
+            + record)
 
 
 def data_requests(slot: int, cells: bytes) -> Iterator[bytes]:
@@ -88,15 +111,15 @@ def parse_status(resp) -> Optional[Tuple[int, int, int]]:
 
 
 def parse_info(resp) -> Optional[dict]:
-    """{"available", "filled", "override", "other_half", "code", "iso", "lang_number"},
-    or None."""
-    if not _is_reply(resp, 22) or resp[3] != ST_OK:
+    """{"available", "filled", "override", "other_half", "tag" (the 9-byte record),
+    "base_lang", "lang_number", "slots"}, or None."""
+    if not _is_reply(resp, 25) or resp[3] != ST_OK:
         return None
     flags = resp[9]
     return {"available": bool(flags & INFO_AVAILABLE), "filled": bool(flags & INFO_FILLED),
             "override": bool(flags & INFO_OVERRIDE), "other_half": bool(flags & INFO_OTHER_HALF),
-            "code": bytes(resp[10:14]).decode("ascii", "replace"), "iso": bytes(resp[14:16]),
-            "lang_number": resp[21], "slots": resp[5]}
+            "tag": bytes(resp[10:19]), "base_lang": resp[19],
+            "lang_number": resp[24], "slots": resp[5]}
 
 
 def parse_read(resp) -> Optional[bytes]:
