@@ -917,10 +917,11 @@ def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
         if not _resp_ok(page, CMD_LANG_SET, log) or len(page) < 6:
             log(f"  FAIL: code page at {first}: {page!r}")
             return False
-        codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(page[5])]
-        if page[5] == 0:
-            log(f"  FAIL: empty code page at {first}")
+        n = page[5]
+        if not 0 < n <= min(LANG_SET_CODES_PER_REPORT, count - first) or len(page) < 6 + 4 * n:
+            log(f"  FAIL: code page at {first} holds {n} codes ({count - first} left)")
             return False
+        codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(n)]
     while len(records) < 9 * count:
         first = len(records) // 9
         page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 2, first & 0xFF, first >> 8]))
@@ -935,6 +936,9 @@ def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
         records += bytes(page[6:6 + 9 * n])
     if zlib.crc32(records) & 0xFFFFFFFF != tag_crc:
         log("  FAIL: the paged tags do not match the reported tag CRC32")
+        return False
+    if len(codes) != count or len(records) != 9 * count:
+        log(f"  FAIL: read {len(codes)} codes and {len(records) // 9} tags, op 0 says {count}")
         return False
     tags = [_lang_tag(records[9 * i:9 * i + 9]) for i in range(count)]
     for code, tag in zip(codes + slot_codes, tags + slot_tags):
