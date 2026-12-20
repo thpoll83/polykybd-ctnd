@@ -2853,6 +2853,20 @@ def test_overlay_flags_round_trip(raw: RawHID, log: Callable[[str], None]) -> bo
     return True
 
 
+def _slot_tags_published(raw: RawHID, log: Callable[[str], None]) -> dict:
+    """{slot code: tag} as cmd 53 publishes them: op 0 lists the slots' codes, op 3
+    their tags in the same order. {} when a reply is missing."""
+    info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
+    tinfo = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 3]))
+    if (not _resp_ok(info, CMD_LANG_SET, log) or not _resp_ok(tinfo, CMD_LANG_SET, log)
+            or len(info) < 12 or len(tinfo) < 12 or info[11] != tinfo[11]):
+        return {}
+    n = info[11]
+    codes = [bytes(info[12 + 4 * i:16 + 4 * i]).decode("ascii", "replace") for i in range(n)]
+    tags = [_lang_tag(bytes(tinfo[12 + 9 * i:21 + 9 * i])) for i in range(n)]
+    return dict(zip(codes, tags))
+
+
 def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
     """USER LANGUAGE SLOTS (cmd 51, protocol v48 form): store a language with a new tag
     in the last slot, find its fixed code ("qcZZ") in the packed list, check its fixed
@@ -2928,6 +2942,11 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         if not got or got["tag"] != user_lang.tag_record(new_tag):
             log(f"  FAIL: the slot's tag reads back as {got and got['tag']!r}")
             ok = False
+        published = _slot_tags_published(raw, log)
+        log(f"  cmd 53 lists the slots as {published}")
+        if published.get(new_code) != new_tag:
+            log(f"  FAIL: cmd 53 does not publish {new_tag} for {new_code}")
+            ok = False
         back = [user_lang.parse_read(raw.send(r)) for r in user_lang.read_requests(slot)]
         if any(b is None for b in back) or b"".join(back) != cells:
             log("  FAIL: the legends read back differ")
@@ -2963,6 +2982,10 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
                 or got["tag"] != user_lang.tag_record("haw-NZ"):
             log("  FAIL: a 3-letter language tag was not stored")
             ok = False
+        # Same slot, same code, another tag: cmd 53 must publish the new one.
+        if _slot_tags_published(raw, log).get(new_code) != "haw-NZ":
+            log(f"  FAIL: cmd 53 still publishes the old tag for {new_code}")
+            ok = False
         # Refusals: a built-in's tag without override, a placement code as a legend.
         st = store("en-US", cells)
         log(f"  store en-US without override -> {st}")
@@ -2976,11 +2999,10 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         if st is None or st[0] != NACK or st[1] != user_lang.ST_CELL:
             log("  FAIL: a legend with a placement code was not refused")
             ok = False
-        # An override takes the built-in's place: no extra list entry. A built-in with
-        # a 2-letter ISO 639 language has the tag "xx-YY".
-        from .iso_lang_country import PRIVATE_LANGS
-        target = next((c for c in before if c not in (original_lang, "enUS")
-                       and c[:2] not in PRIVATE_LANGS), None)
+        # An override takes the built-in's place: no extra list entry. These built-ins
+        # have the tag "xx-YY" (no script) in lang/lang_sets.json.
+        target = next((c for c in ("deDE", "frFR", "esES", "itIT")
+                       if c in before and c != original_lang), None)
         if target:
             st = store(f"{target[:2]}-{target[2:]}", cells, override=True)
             log(f"  override {target} -> {st}")
