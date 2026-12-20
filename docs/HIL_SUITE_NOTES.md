@@ -102,7 +102,7 @@ and relative links were adjusted to suit a standalone file.
     press keys, so neither checks that a combo or a tap dance fires.
   - The **`user language slot: store, list, switch, other half, refusals (v41 cmd 51)`**
     test (`test_user_lang_slots`, `min_protocol: 41`; packer and parser
-    `station/user_lang.py`) uses the last slot. It stores `kwGB` (Cornish, no built-in
+    `station/user_lang.py`) uses the last slot. It stores `laVA` (Latin, Vatican City; no built-in
     language has it), requires it at the end of the packed list (cmd 27), reads the
     legends back, switches to it with cmd 9 and reads it with cmd 7, and waits up to
     10 s for the info bit that the other half holds the same slot (the copy runs in the
