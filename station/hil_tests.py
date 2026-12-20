@@ -138,6 +138,8 @@ POLY_OS_COUNT_45            = 12  # POLY_OS_COUNT from protocol 45
 CMD_LANG_SET                = 53  # language set: op 0 version+CRC32+count+slots, op 1 code pages (protocol v46+)
 LANG_SET_MIN_PROTOCOL       = 46
 LANG_SET_CODES_PER_REPORT   = 14
+LANG_TAGS_MIN_PROTOCOL      = 47  # cmd 53 op 2 tag pages, op 3 tag info (9-byte tags)
+LANG_SET_TAGS_PER_REPORT    = 6
 # Font-pack flash transport (protocol v6+; same BEGIN/CHUNK/COMMIT staging as the
 # firmware update, reused per-bundle). Reply status byte is reply[2] ('.'/'!'/'~').
 CMD_FONTPACK_BEGIN          = 0x50  # data[2..5]=pack_size, [6..9]=pack_crc32, [10]=bundle_id
@@ -863,6 +865,95 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
     bad = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 7]))
     if not _resp_ok(bad, CMD_LANG_SET, log, expect_status=NACK):
         log("  FAIL: an unknown op must NACK")
+        return False
+    return True
+
+
+def _lang_tag(raw9: bytes):
+    """A 9-byte language tag (language 3, script 4, country 2, NUL-padded) -> "xx-YY",
+    "haw-US" or "sr-Latn-RS"; None when the bytes are not one."""
+    import re
+    try:
+        lang = raw9[0:3].rstrip(b"\0").decode("ascii")
+        script = raw9[3:7].rstrip(b"\0").decode("ascii")
+        country = raw9[7:9].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    tag = f"{lang}-{script}-{country}" if script else f"{lang}-{country}"
+    if not re.fullmatch(r"[a-z]{2,3}(-[A-Z][a-z]{3})?-[A-Z]{2}", tag):
+        return None
+    padded = (lang.ljust(3, "\0") + script.ljust(4, "\0") + country).encode("ascii")
+    return tag if padded == bytes(raw9) else None
+
+
+def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """Language tags (cmd 53 ops 2 and 3, protocol v47).
+
+    Op 3 is op 0 with a CRC32 of the 9-byte tags and 9-byte slot tags; op 2 pages the
+    built-in tags, 6 per report. Every tag must parse, name the same country as its
+    4-character code, and the same language unless the tag's language has 3 letters
+    (a private 2-letter code such as hwUS has haw-US). The tags' CRC32 must equal the
+    one op 3 reports. Op 2 at the count must NACK.
+    """
+    import zlib
+    info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
+    tinfo = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 3]))
+    if (not _resp_ok(info, CMD_LANG_SET, log) or not _resp_ok(tinfo, CMD_LANG_SET, log)
+            or len(info) < 12 or len(tinfo) < 12):
+        log(f"  FAIL: no language set info: {info!r} / {tinfo!r}")
+        return False
+    if bytes(info[3:5]) != bytes(tinfo[3:5]) or bytes(info[9:12]) != bytes(tinfo[9:12]):
+        log("  FAIL: op 3 reports another set version, count or slot count than op 0")
+        return False
+    count = int.from_bytes(bytes(info[9:11]), "little")
+    tag_crc = int.from_bytes(bytes(tinfo[5:9]), "little")
+    nslots = info[11]
+    slot_codes = [bytes(info[12 + 4 * i:16 + 4 * i]).decode("ascii", "replace") for i in range(nslots)]
+    slot_tags = [_lang_tag(bytes(tinfo[12 + 9 * i:21 + 9 * i])) for i in range(nslots)]
+    codes, records = [], b""
+    while len(codes) < count:
+        first = len(codes)
+        page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
+        if not _resp_ok(page, CMD_LANG_SET, log) or len(page) < 6:
+            log(f"  FAIL: code page at {first}: {page!r}")
+            return False
+        n = page[5]
+        if not 0 < n <= min(LANG_SET_CODES_PER_REPORT, count - first) or len(page) < 6 + 4 * n:
+            log(f"  FAIL: code page at {first} holds {n} codes ({count - first} left)")
+            return False
+        codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(n)]
+    while len(records) < 9 * count:
+        first = len(records) // 9
+        page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 2, first & 0xFF, first >> 8]))
+        if (not _resp_ok(page, CMD_LANG_SET, log) or len(page) < 6
+                or int.from_bytes(bytes(page[3:5]), "little") != first):
+            log(f"  FAIL: tag page at {first}: {page!r}")
+            return False
+        n = page[5]
+        if n != min(LANG_SET_TAGS_PER_REPORT, count - first) or len(page) < 6 + 9 * n:
+            log(f"  FAIL: tag page at {first} holds {n} tags in {len(page)} bytes")
+            return False
+        records += bytes(page[6:6 + 9 * n])
+    if zlib.crc32(records) & 0xFFFFFFFF != tag_crc:
+        log("  FAIL: the paged tags do not match the reported tag CRC32")
+        return False
+    if len(codes) != count or len(records) != 9 * count:
+        log(f"  FAIL: read {len(codes)} codes and {len(records) // 9} tags, op 0 says {count}")
+        return False
+    tags = [_lang_tag(records[9 * i:9 * i + 9]) for i in range(count)]
+    for code, tag in zip(codes + slot_codes, tags + slot_tags):
+        if tag is None:
+            log(f"  FAIL: {code} has no valid tag")
+            return False
+        lang, country = tag.split("-")[0], tag.split("-")[-1]
+        if country != code[2:] or (len(lang) == 2 and lang != code[:2]):
+            log(f"  FAIL: tag {tag} does not belong to code {code}")
+            return False
+    three = [f"{c}={t}" for c, t in zip(codes, tags) if len(t.split("-")[0]) == 3]
+    log(f"  {count} tags, crc32 0x{tag_crc:08x}; 3-letter: {', '.join(three)}")
+    past = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 2, count & 0xFF, count >> 8]))
+    if not _resp_ok(past, CMD_LANG_SET, log, expect_status=NACK):
+        log(f"  FAIL: op 2 at {count} must NACK")
         return False
     return True
 
@@ -5356,6 +5447,7 @@ TESTS = [
     {"name": "legacy ASCII lang list NACKs (retired)", "fn": test_legacy_lang_list_nacked, "min_protocol": 2},
     {"name": "enumerate language list (packed, v2)", "fn": test_enumerate_languages_packed, "min_protocol": 2},
     {"name": "language set (cmd 53, v46)",      "fn": test_lang_set, "min_protocol": LANG_SET_MIN_PROTOCOL},
+    {"name": "language tags (cmd 53, v47)",     "fn": test_lang_tags, "min_protocol": LANG_TAGS_MIN_PROTOCOL},
     {"name": "get default layer",               "fn": test_get_default_layer},
     {"name": "reset dynamic keymap (echo + live)", "fn": test_reset_keymap},
     {"name": "unknown command NACKs",           "fn": test_unknown_command_nacks},
