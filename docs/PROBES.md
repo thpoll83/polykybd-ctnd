@@ -52,7 +52,7 @@ python -m station.test_runner --left … --right … \
 
 ⚠️ **The console cannot see the flash window.** QMK drops console output nobody
 drains, and during a flash nothing does (the host-side note is in
-`PolyKybdHost/CLAUDE.md`) — so a probe can observe before and after an update, not
+`polykybd-claude/docs/repos/PolyKybdHost.md`) — so a probe can observe before and after an update, not
 during it. A gap in the `[qmk]` timestamps spanning a flash is expected, not a
 symptom.
 
