@@ -964,6 +964,14 @@ def test_enumerate_languages_packed(raw: RawHID, log: Callable[[str], None]) -> 
     cur = raw.send(bytes([POLY_CHANNEL, CMD_GET_LANG]))
     if _resp_ok(cur, CMD_GET_LANG, log, expect_status=None):
         current = _reply_text(cur)
+        # From protocol 51 cmd 27 lists user languages 0..2 only: an active user
+        # language 3..15 ("qdZZ".."qpZZ") is valid and not in the list.
+        user_codes = [user_lang.slot_code(s) for s in range(user_lang.SLOTS_V48, user_lang.SLOTS)]
+        proto = _device_protocol(raw)
+        if current and current not in codes and proto is not None \
+                and proto >= user_lang.SLOTS16_MIN_PROTOCOL and current in user_codes:
+            log(f"  current language {current!r} is a user language cmd 27 does not list (protocol {proto})")
+            return True
         if current and current not in codes:
             log(f"  FAIL: current language {current!r} not present in packed list")
             return False
@@ -2715,7 +2723,8 @@ def _slot_tags_op4(raw: RawHID, log: Callable[[str], None]) -> Optional[list]:
     out, first = [], 0
     while first < user_lang.SLOTS:
         got = user_lang.parse_list(raw.send(user_lang.list_request(first)))
-        if got is None or got[0] != first or got[1] != user_lang.SLOTS or not got[2]:
+        if got is None or got[0] != first or got[1] != user_lang.SLOTS or not got[2] \
+                or len(got[2]) > user_lang.SLOTS - first:
             log(f"  cmd 53 op 4 from {first} -> {got}")
             return None
         out += got[2]

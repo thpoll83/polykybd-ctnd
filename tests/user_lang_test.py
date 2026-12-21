@@ -93,6 +93,7 @@ class UserLang16Test(unittest.TestCase):
         self.assertEqual(items[0], (4, True, False, "qeZZ", ul.tag_record("la-VA")))
         self.assertEqual(items[1][:3], (5, False, False))
         self.assertIsNone(ul.parse_list(resp[:20]))
+        self.assertIsNone(ul.parse_list(resp[:2] + b"!" + resp[3:]))   # a NACK never counts
 
 if __name__ == "__main__":
     unittest.main()

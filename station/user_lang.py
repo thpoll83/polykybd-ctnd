@@ -81,7 +81,8 @@ def list_request(first: int) -> bytes:
 def parse_list(resp) -> Optional[Tuple[int, int, list]]:
     """(first, count, [(index, filled, override, code, tag record)]) of one op 4 reply,
     or None."""
-    if not resp or len(resp) < 6 or resp[0] != POLY_CHANNEL or resp[1] != CMD_LANG_SET:
+    if not resp or len(resp) < 6 or resp[0] != POLY_CHANNEL or resp[1] != CMD_LANG_SET \
+            or resp[2] != ord("."):
         return None
     first, count, n = resp[3], resp[4], resp[5]
     if len(resp) < 6 + n * LIST_ENTRY_BYTES:
