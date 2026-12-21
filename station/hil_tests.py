@@ -105,6 +105,8 @@ LANG_SET_MIN_PROTOCOL       = 46
 LANG_SET_CODES_PER_REPORT   = 14
 LANG_TAGS_MIN_PROTOCOL      = 47  # cmd 53 op 2 tag pages, op 3 tag info (9-byte tags)
 LANG_SET_TAGS_PER_REPORT    = 6
+CMD_REGIONAL_FLAGS          = 54  # regional flag mask: op 0 read, op 1 set [3..10] LE (protocol v50+)
+REGIONAL_FLAGS_MIN_PROTOCOL = 50
 # Font-pack flash transport (protocol v6+; same BEGIN/CHUNK/COMMIT staging as the
 # firmware update, reused per-bundle). Reply status byte is reply[2] ('.'/'!'/'~').
 CMD_FONTPACK_BEGIN          = 0x50  # data[2..5]=pack_size, [6..9]=pack_crc32, [10]=bundle_id
@@ -783,6 +785,47 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
         log("  FAIL: an unknown op must NACK")
         return False
     return True
+
+
+def test_regional_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """REGIONAL_FLAGS (cmd 54, protocol v50): the 64-bit mask of the regional flags.
+
+    Op 0 reads it; op 1 sets it and echoes the mask in use at [3..10] (little-endian).
+    A set must read back, including bits no flag uses yet; an unknown op must NACK.
+    The keyboard's own mask is restored at the end.
+    """
+    def mask_of(reply):
+        return int.from_bytes(bytes(reply[3:11]), "little")
+
+    def send(op, mask=0):
+        return raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, op]) + mask.to_bytes(8, "little"))
+
+    first = send(0)
+    if not _resp_ok(first, CMD_REGIONAL_FLAGS, log) or len(first) < 11:
+        log(f"  FAIL: no regional flag mask: {first!r}")
+        return False
+    original = mask_of(first)
+    log(f"  mask in use 0x{original:x}")
+    ok = True
+    for want in (0x1FFFFFFF, 0x8000000000000001, 0):
+        reply = send(1, want)
+        if not _resp_ok(reply, CMD_REGIONAL_FLAGS, log) or mask_of(reply) != want:
+            log(f"  FAIL: set 0x{want:x}, reply {reply!r}")
+            ok = False
+            continue
+        back = send(0)
+        if not _resp_ok(back, CMD_REGIONAL_FLAGS, log) or mask_of(back) != want:
+            log(f"  FAIL: set 0x{want:x}, read back {back!r}")
+            ok = False
+    bad = raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, 2]))
+    if not _resp_ok(bad, CMD_REGIONAL_FLAGS, log, expect_status=NACK):
+        log("  FAIL: an unknown op must NACK")
+        ok = False
+    restored = send(1, original)
+    if not _resp_ok(restored, CMD_REGIONAL_FLAGS, log) or mask_of(restored) != original:
+        log(f"  FAIL: could not restore mask 0x{original:x}")
+        ok = False
+    return ok
 
 
 def _lang_tag(raw9: bytes):
@@ -5008,6 +5051,8 @@ TESTS = [
     {"name": "enumerate language list (packed, v2)", "fn": test_enumerate_languages_packed, "min_protocol": 2},
     {"name": "language set (cmd 53, v46)",      "fn": test_lang_set, "min_protocol": LANG_SET_MIN_PROTOCOL},
     {"name": "language tags (cmd 53, v47)",     "fn": test_lang_tags, "min_protocol": LANG_TAGS_MIN_PROTOCOL},
+    {"name": "regional flags (cmd 54, v50)",    "fn": test_regional_flags,
+     "min_protocol": REGIONAL_FLAGS_MIN_PROTOCOL},
     {"name": "get default layer",               "fn": test_get_default_layer},
     {"name": "reset dynamic keymap (echo + live)", "fn": test_reset_keymap},
     {"name": "unknown command NACKs",           "fn": test_unknown_command_nacks},
