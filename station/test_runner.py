@@ -754,12 +754,9 @@ class TestRunner:
                                  console: bool = False) -> dict:
         """Stage a SIGNED image over HID, APPLY it, and require the board to come back.
 
-        Guards #258: an update reported success and then locked the master up
-        mid-copy (only BOOTSEL+UF2 recovered it). ``stage_and_verify`` stops at
-        COMMIT, so the applier never ran on the rig. The cause was a ``uint8_t``
-        page buffer at an unaligned link-time address (``STMIA`` HardFault with
-        PRIMASK set): any ``.bss`` change can bring it back, so only a real apply
-        guards it.
+        Guards #258 (an unaligned page buffer HardFaults the applier mid-copy).
+        ``stage_and_verify`` stops at COMMIT, so only a real apply catches it, and
+        any ``.bss`` change can bring it back.
 
         ⚠️ Preconditions, both enforced:
 
@@ -848,8 +845,7 @@ class TestRunner:
                     "then read the banner's 'apply:' lines -- the in-flash progress "
                     "log survives the recovery and names the sector it stopped at")
             # ⚠️ The key is "fw" (hil_tests.parse_device_caps and
-            # fw_update.caps_from_image). It read "version" once, which disabled
-            # the old-image check. Pinned by CapsKeyContractTest.
+            # fw_update.caps_from_image), pinned by CapsKeyContractTest.
             got = caps.get("fw")
             if want.get("fw") and got and got != want["fw"]:
                 raise RuntimeError(
@@ -1083,10 +1079,8 @@ class TestRunner:
     def reboot_persistence(self) -> dict:
         """Set a persisted setting, flush it, POWER-CYCLE the master, read it back.
 
-        The only check that survives a reboot. It covers the suspend-only
-        dirty-flag EEPROM model, whose shipped bugs (brightness 0 after reboot,
-        lost default layer, all-zero latin map, lost auto-brightness mode) pass
-        every RAM-state test.
+        The only check that survives a reboot: it covers the suspend-only
+        dirty-flag EEPROM model, which RAM-state tests cannot see.
 
         * **cmd 28** (idle style) is the carrier; PULSE/JITTER start no animation.
         * **cmd 26** (``save_all_dirty``) flushes.
@@ -1280,10 +1274,9 @@ class TestRunner:
         """USB-suspend the master while Eden runs on core1, wake it, and check that
         the suspend flush wrote EEPROM without stalling core1.
 
-        Field bug (2026-10-12, fixed in qmk_firmware#385 and #387): an EEPROM write
-        leaves XIP with only core0's interrupts off. An Eden job on core1 fetching
-        from flash during the suspend flush stopped core1 or wedged the bus
-        (watchdog reset, crash record phase=suspend).
+        An EEPROM write leaves XIP with only core0's interrupts off; core1 fetching
+        from flash during the suspend flush can stop or wedge the bus
+        (qmk_firmware#385, #387).
 
         Each round: start Eden idle (confirmed on the console), run
         ``SUSPEND_EDEN_RUN_S``, suspend the port (:mod:`station.usb_suspend`, no
@@ -1680,10 +1673,9 @@ class TestRunner:
 
         The slave connects asynchronously; then the master's boot render and
         initial split-sync block the main loop for several seconds, with no host
-        command involved. This is timing, not link quality. It once hit a
-        read-only cmd 8 (>9 s silence, beyond send()'s 3 attempts).
+        command involved, for longer than send()'s 3 attempts cover.
 
-        A ~0.6 s settle passed in the pre-connect lull. So ``need`` consecutive
+        A short settle can pass in the pre-connect lull, so ``need`` consecutive
         GET_LANG replies, each <= ``fast_ms``, are required; a slow reply resets
         the streak. GET_LANG keeps the '*' marker intact. Best-effort: logs and
         proceeds on timeout."""
@@ -1907,8 +1899,7 @@ def write_github_summary(result: dict, label: str = "") -> None:
 def build_parser():
     """The CLI, as a function so its DEFAULTS are reachable from a test.
 
-    ``--reflash-slave`` defaulting off is its safety argument; a mutation that
-    flipped it once escaped the suite.
+    ``--reflash-slave`` must default off; tests/split_link_apply_test.py pins it.
     """
     import argparse
 
