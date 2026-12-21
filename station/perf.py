@@ -1,43 +1,24 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Automated firmware performance measurement on the HIL rig.
 
-Why this exists
----------------
-The firmware already carries a main-loop timing profiler
+Drives the firmware's main-loop profiler
 (``keyboards/polykybd/dev/profiling/loop_profile.c``, built with
-``-e POLYKYBD_LOOP_PROFILE=yes``). Until now reading it meant a human flashing a
-profiling build, poking the keyboard by hand, watching the HID console and
-pasting the ``LoopProf:`` block into a conversation. That is slow, unrepeatable,
-and the numbers are not attributable to any particular workload — the counters
-are cumulative from boot and ``worst`` is an all-time maximum.
-
-This module closes the loop. It drives the profiler's on-demand control command
-(HID cmd 32, see the firmware's ``hid_com.c`` case 32) so every measurement is a
+``-e POLYKYBD_LOOP_PROFILE=yes``) through HID cmd 32, so every measurement is a
 bounded window::
 
     RESET  ->  run a defined workload  ->  READ back the window
 
-and reports the result as structured data. The rig can then produce the same
-numbers on every run, compare them against a stored baseline, and publish them
-to a CI job summary — no human in the loop.
-
 What is measured
 ----------------
-* **Overlay burst (plain, cmd 10)** and **overlay burst (compressed, cmd 16 —
-  the core1 RLE path)**: the program-switch traffic that actually stalls the
-  main loop. The profiler attributes the stall to the master->slave bridge, the
-  per-keycap re-render, or the rest of the loop.
-* **HID round-trip latency**: host-side GET_ID percentiles, which is what a user
-  perceives as "the keyboard went deaf for a moment".
-* **Resource transfer**: one font-pack slot flashed over HID and over the bulk
-  pipe. The main-loop iteration histogram during the transfer is the matrix scan
-  interval a user types against while the host flashes the bundles at connect.
-* **Boot-to-responsive**: how long after a cold flash the master starts serving
-  HID stably (supplied by the runner, which owns the flash timing).
+* **Overlay burst (plain, cmd 10)** and **overlay burst (compressed, cmd 16,
+  core1 RLE)**: the stall split into bridge, keycap render and rest of loop.
+* **HID round-trip latency**: host-side GET_ID percentiles.
+* **Resource transfer**: one font-pack slot over HID and over the bulk pipe;
+  the loop histogram is the matrix scan interval during the transfer.
+* **Boot-to-responsive**: supplied by the runner, which owns the flash timing.
 
-Everything that decodes or derives numbers is a pure function so it can be
-unit-tested without hardware; only ``Profiler`` and the ``measure_*`` helpers
-touch the device.
+Decoding is pure and unit-tested; only ``Profiler`` and ``measure_*`` touch
+the device.
 """
 import glob
 import json
@@ -59,21 +40,17 @@ from .hil_tests import (
 )
 
 # --- profiler control command (mirrors firmware hid_com.c case 32) -------------
-# Deliberately NOT protocol-gated and bumps no PROTOCOL_VERSION: the command only
-# exists in a POLYKYBD_LOOP_PROFILE build, where the whole case is compiled in. A
-# normal build NACKs it via the dispatcher's default branch, and that NACK is the
-# contract this module uses to detect "no profiler in this firmware".
+# Not protocol-gated: the command exists only in a POLYKYBD_LOOP_PROFILE build. A
+# normal build NACKs it, and that NACK means "no profiler in this firmware".
 CMD_PROFILE      = 32
 PROF_SUB_RESET   = 0   # zero the counters, start a fresh window
 PROF_SUB_READ    = 1   # binary snapshot of the current window (data[3] = page)
 PROF_SUB_LOG     = 2   # dump the console summary block immediately
 
 # Wire format of the snapshot. Must match LOOP_PROFILE_SNAPSHOT_VERSION /
-# LOOP_PROFILE_SNAPSHOT_PAGES / LOOP_PROFILE_NBUCKET in loop_profile.h. A version
-# we do not know is refused rather than mis-decoded as a reordered struct.
-# v2 appends window_us to page 0 (the window's length by the keyboard's clock) and
-# serves page 1 from a copy latched at the page-0 read. v1 is still decoded, with
-# window_us None, so the harness keeps working against older profiling images.
+# LOOP_PROFILE_SNAPSHOT_PAGES / LOOP_PROFILE_NBUCKET in loop_profile.h. An
+# unknown version is refused. v2 appends window_us to page 0 and latches page 1
+# at the page-0 read; v1 decodes with window_us None.
 SNAPSHOT_VERSION = 2
 SNAPSHOT_VERSIONS = (1, 2)
 SNAPSHOT_PAGES   = 2
@@ -113,9 +90,7 @@ class LoopProfile:
     def ovl_rest_us(self) -> int:
         """Overlay-iteration wall time that is neither bridge nor render.
 
-        The firmware clamps bridge into the wall and render into what is left, so
-        this can never go negative on the device; ``max(0, ...)`` here guards only
-        against a truncated/garbled read."""
+        ``max(0, ...)`` only guards against a garbled read; the firmware clamps."""
         return max(0, self.ovl_wall_us - self.ovl_bridge_us - self.ovl_render_us)
 
     @property
@@ -222,10 +197,8 @@ class Profiler:
     def _exchange(self, sub: int, page: int = 0) -> bytes | None:
         """Send one profiler sub-command; return the report body, or None on NACK.
 
-        None means the firmware answered but refused (``P<32>!``) — which on a
-        normal build is the dispatcher's unknown-command NACK, i.e. "no profiler
-        here". A dropped reply raises, because that is a device fault rather than
-        a capability answer, and must not be mistaken for "profiler absent"."""
+        None = ``P<32>!``, i.e. no profiler on a normal build. A dropped reply
+        raises: it is a device fault, not "profiler absent"."""
         rec0, fail0 = self._hid_counters()
         try:
             resp = self._raw.send(bytes([POLY_CHANNEL, CMD_PROFILE, sub, page]))
@@ -297,9 +270,8 @@ class Profiler:
     def log_to_console(self) -> None:
         """Ask the firmware to print its summary block to the HID console.
 
-        Purely for the human-readable record in the captured log — the numbers
-        this module reports come from the binary snapshot, not from parsing that
-        text. Best-effort: a NACK here is not worth failing a run over."""
+        For the human-readable log only; the numbers come from the binary
+        snapshot. Best-effort."""
         try:
             self._exchange(PROF_SUB_LOG)
         except RuntimeError as exc:
@@ -307,12 +279,8 @@ class Profiler:
 
 
 # --- workloads ---------------------------------------------------------------
-#
-# Each workload builds the same report framing PolyKybdHost sends in production,
-# so the profiler measures the real code path rather than a synthetic one. They
-# are deliberately ACK-less bursts (the firmware does not reply to overlay
-# uploads), which is also what makes them a clean stimulus: the host cannot
-# accidentally pace the device by waiting for replies.
+# Same report framing as PolyKybdHost. The bursts get no reply, so the host
+# cannot pace the device by waiting.
 
 def plain_overlay_reports(keys: int, modifier: int = 0) -> list:
     """The 6 x 60-byte plain-overlay segments (cmd 10) for ``keys`` keycodes.
@@ -350,10 +318,8 @@ def _settle_after_burst(raw: RawHID, log: Callable[[str], None],
                         tries: int = 10, spacing: float = 0.1) -> bool:
     """Wait for the master to service HID again after an ACK-less upload burst.
 
-    The device finishes the upload on its own schedule (display refresh, split
-    sync), so reading the profiler immediately would both time out and clip the
-    tail of the very iterations being measured. Polling GET_ID until it answers
-    ends the window at "the workload is actually done"."""
+    Reading the profiler at once would time out and clip the measured tail, so
+    poll GET_ID until it answers."""
     for _ in range(tries):
         try:
             resp = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]), timeout_ms=1000, attempts=1)
@@ -406,12 +372,10 @@ def measure_overlay_burst(raw: RawHID, profiler: Profiler, log: Callable[[str], 
 
 
 # --- recorded app switches ------------------------------------------------------
-#
-# The bursts above send blank images to 8 keys. A real app switch uploads 30-100
-# images in the smallest of four encodings, maps ~40-120 display positions, and
-# pauses 0.3 s after every 15 image reports. These fixtures are that stream,
-# recorded from PolyKybdHost's own send_overlays_mru (perf/fixtures/
-# capture_app_switch.py), so the replay is exactly what a user's host sends.
+# A real app switch uploads 30-100 images in the smallest of four encodings, maps
+# ~40-120 positions, and pauses 0.3 s after every 15 image reports. These fixtures
+# are recorded from PolyKybdHost's send_overlays_mru (perf/fixtures/
+# capture_app_switch.py).
 
 FIXTURE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            "perf", "fixtures")
@@ -430,16 +394,12 @@ def load_app_switch_fixtures(directory: str = FIXTURE_DIR) -> dict:
 def replay_app_switch(raw: RawHID, ops: list, pace: bool = True) -> dict:
     """Send one recorded phase in order.
 
-    ``write`` ops are fire-and-forget like ``send_multiple``; consecutive writes go
-    out on one handle. ``request`` ops wait for the reply like
-    ``send_and_read_validate``. ``pause`` ops are the host's rate-limit sleeps and
-    are honoured when ``pace`` is set, because they are part of what a user waits
-    for.
+    ``write`` ops are fire-and-forget on one handle; ``request`` ops wait for the
+    reply; ``pause`` ops sleep when ``pace`` is set.
 
-    A request counts as answered only when the reply echoes its command with the
-    ACK marker. A NACK or no reply stops the replay there: after a failed prepare
-    the uploads would land against a mapping nobody reset, and after a failed
-    enable the phase did not happen. ``failed_request`` names the op index."""
+    A request needs an ACK echo. A NACK or no reply stops the replay (uploads after
+    a failed prepare would hit an unreset mapping). ``failed_request`` names the
+    op index."""
     pending: list = []
     stats = {"writes": 0, "requests": 0, "unanswered": 0, "pauses": 0, "pause_s": 0.0,
              "failed_request": None}
@@ -484,12 +444,10 @@ def measure_app_switch(raw: RawHID, profiler: Profiler, log: Callable[[str], Non
     """Replay one phase (``cold`` or ``warm``) of a recorded app switch inside a
     profiler window.
 
-    ``cold`` uploads every image, as the first switch into an app does and as
-    every switch after a reconnect does. ``warm`` is the same switch with every
-    image already in the pool: prepare + mapping + enable only. ``warm`` is also
-    the lower bound for a switch whose images come from a flash icon library
-    (qmk_firmware keyboards/polykybd/docs/design/overlay-icon-library.md), which adds only its fill
-    reports on top."""
+    ``cold`` uploads every image (first switch, or after a reconnect). ``warm``
+    has every image in the pool: prepare + mapping + enable only. ``warm`` is also
+    the lower bound for an icon-library switch
+    (qmk_firmware keyboards/polykybd/docs/design/overlay-icon-library.md)."""
     ops = fixture[phase]
     name = fixture.get("stem", "?")
     reports = sum(1 for o in ops if o["op"] != "pause")
@@ -530,10 +488,8 @@ def measure_app_switch(raw: RawHID, profiler: Profiler, log: Callable[[str], Non
 def percentiles(samples: list) -> dict:
     """p50/p95/p99/max/mean of a latency sample list, in milliseconds.
 
-    Uses nearest-rank on the sorted samples, so the reported value is always an
-    observed measurement rather than an interpolation between two of them — with
-    the small n a HIL burst produces, interpolation invents numbers that were
-    never seen.
+    Nearest-rank, so every value was observed; interpolation invents numbers at
+    small n.
 
     >>> percentiles([1.0, 2.0, 3.0, 4.0])["p50"]
     2.0
@@ -566,9 +522,8 @@ def percentiles(samples: list) -> dict:
 def measure_hid_latency(raw: RawHID, log: Callable[[str], None], n: int = 100) -> dict:
     """Host-side GET_ID round-trip latency over a burst on one persistent handle.
 
-    This is the number a user feels as responsiveness. Misses are reported rather
-    than raising: an isolated no-answer is the documented post-overlay deaf window
-    (see ``test_get_id_stress``), and a perf run should record it, not fail on it.
+    Misses are reported, not raised: an isolated no-answer is the post-overlay
+    deaf window (see ``test_get_id_stress``).
     """
     responses, latencies, transient = raw.send_repeated(
         bytes([POLY_CHANNEL, CMD_GET_ID]), n)
@@ -585,17 +540,11 @@ def measure_hid_latency(raw: RawHID, log: Callable[[str], None], n: int = 100) -
 
 
 # --- resource transfer -----------------------------------------------------------
-#
-# The host flashes the font-pack bundles, the icon library, the game data and the
-# engine pack at connect, while the user may be typing. Over HID the firmware takes
-# one 56-byte chunk per main-loop pass, so the matrix is scanned between chunks.
-# Over the bulk pipe the FW_CHUNK handler runs inside virtser_task()'s drain loop,
-# which handles every frame the host has in flight (bulk_pipe.FW_CHUNK_WINDOW)
-# before the main loop runs again. Nothing measured that until this workload: the
-# loop iteration histogram during the transfer IS the scan interval, and the
-# iteration count over the keyboard's window gives the mean. The slot is the
-# game-data pseudo bundle, as in the HIL suite's `doom game-data slot over the bulk
-# pipe` test, so the transfer is the real FONTPACK_BEGIN / chunk / COMMIT path.
+# The host flashes bundles at connect while the user may type. Over HID the
+# firmware takes one 56-byte chunk per main-loop pass. Over the bulk pipe
+# virtser_task() handles every in-flight frame (bulk_pipe.FW_CHUNK_WINDOW) before
+# the loop runs again. The loop histogram during the transfer is the scan
+# interval. The slot is the game-data pseudo bundle, as in the HIL suite.
 
 RESOURCE_TRANSFER_BYTES = 64 * 1024
 RESOURCE_TRANSPORTS = ("hid", "pipe")
@@ -603,12 +552,11 @@ RESOURCE_TRANSPORTS = ("hid", "pipe")
 
 def _open_hid_stream(raw: RawHID) -> tuple:
     """Open one raw HID handle now, outside the window, and return
-    ``(stream, close)``. ``stream(payload)`` sends FONTPACK_CHUNK every 56 bytes
-    and reads each ACK on that one handle, like the host's HID loop; it returns
-    ``(ok, offset, reason, reports)``. ``RawHID.send()`` opens and closes a
-    handle per call, which would pace the transfer by the rig instead of the
-    keyboard, and under rapid repetition trips the Pi's EPROTO (see
-    ``RawHID.send_repeated``). Raises OSError when the interface cannot be opened."""
+    ``(stream, close)``.
+
+    ``stream(payload)`` sends FONTPACK_CHUNK every 56 bytes and reads each ACK on
+    that handle; returns ``(ok, offset, reason, reports)``. ``RawHID.send()``
+    reopens per call, which paces by the rig and trips EPROTO. Raises OSError."""
     link = _FwLink(raw._vid, raw._pid)
     if not link.open(timeout_s=5.0):
         raise OSError(f"raw HID interface cannot be opened: {link.last_error or 'not found'}")
@@ -636,12 +584,11 @@ def _open_hid_stream(raw: RawHID) -> tuple:
 
 def _open_pipe_stream(log: Callable[[str], None]) -> tuple:
     """Find and open the CDC port now, outside the window, and return
-    ``(stream, close)``. ``stream(payload)`` sends FW_CHUNK frames,
-    ``FW_CHUNK_WINDOW`` ahead of their replies, like the host's pipe phase, and
-    returns ``(ok, offset, reason, frames)``; ``frames`` counts the frames the
-    keyboard confirmed, so a stopped stream reports what reached the slot, not
-    what the host queued. Raises OSError when the port is gone or cannot be
-    opened."""
+    ``(stream, close)``.
+
+    ``stream(payload)`` keeps ``FW_CHUNK_WINDOW`` frames in flight and returns
+    ``(ok, offset, reason, frames)``; ``frames`` counts confirmed frames. Raises
+    OSError when the port is gone."""
     port = bulk_pipe.find_port()
     if port is None:
         raise OSError("the CDC port vanished before the transfer")
@@ -688,22 +635,15 @@ def measure_resource_transfer(raw: RawHID, profiler: Profiler, log: Callable[[st
     """BEGIN a resource slot over HID, RESET, stream ``size`` bytes into it over
     ``transport`` (``"hid"`` or ``"pipe"``), READ the window, then COMMIT.
 
-    The erase (BEGIN), the transport's open and the reload (COMMIT) stay outside
-    the window: they cost the same on both transports, or are host-side, and the
-    question is the transfer. ``stream`` lets a test replace the transport; it
-    takes the payload and returns ``(ok, offset, reason, units)``.
+    BEGIN, the transport open and COMMIT stay outside the window. ``stream``
+    lets a test replace the transport; it returns ``(ok, offset, reason, units)``.
 
-    The BEGIN gets a window of its own, reported under ``erase``: the firmware
-    erases the slot one unit per housekeeping pass with interrupts off (about
-    150 ms per 64 KB block, about 60 ms per 4 KB sector by the firmware's own
-    notes), and each such pass is a hole in the matrix scan that a typist feels.
-    A field reflash of the nine bundles over HID (2026-10-20) showed stalls that
-    match these steps, so the rig reports the measured hole length as well.
+    BEGIN gets its own window (``erase``): the firmware erases one unit per pass
+    with interrupts off (~150 ms per 64 KB block, ~60 ms per 4 KB sector), a hole
+    in the matrix scan (field reflash 2026-10-20).
 
-    From the BEGIN on, the keyboard is in fw_up mode until a COMMIT. Every exit,
-    including an exception from the profiler or the transport, ends with a COMMIT
-    (the abort is one), so a failed measurement never leaves the keyboard waiting
-    for chunks that will not come."""
+    Every exit, exceptions included, ends with a COMMIT, so the keyboard never
+    stays in fw_up mode."""
     if transport not in RESOURCE_TRANSPORTS:
         raise ValueError(f"unknown resource transport: {transport!r}")
     payload = resource_pipe_payload(size)
@@ -804,10 +744,7 @@ def measure_idle_overhead(raw: RawHID, profiler: Profiler, log: Callable[[str], 
                           seconds: float = 3.0) -> dict:
     """Baseline: the main loop with no host traffic at all.
 
-    Without it a burst number has no reference — it is the control that says
-    whether a regression is in the overlay path or in the loop generally. The
-    only device traffic in the window is the closing READ, so the sample is a
-    genuinely quiet loop."""
+    The control that tells an overlay-path regression from a general one."""
     log(f"[perf] idle baseline: {seconds:.0f}s with no host traffic")
     profiler.reset()
     time.sleep(seconds)
@@ -827,14 +764,11 @@ def idle_rate(prof: LoopProfile, nominal_s: float, host_window_s: float | None,
               retries: int) -> dict:
     """Loop rate over the window the firmware actually measured.
 
-    Dividing by the seconds the host SLEPT was wrong whenever a READ reply was lost:
-    RawHID.send() waits 3 s per attempt, so two retries turned a 3 s window into 9 s
-    and reported the idle loop at 3013/s while it ran at 1004/s (run 37152259246).
+    Dividing by the host's sleep was wrong when a READ reply was lost: two retries
+    turned 3 s into 9 s and reported 3013/s for a 1004/s loop (run 37152259246).
 
-    Prefers the keyboard's own window_us (snapshot v2), then the host's RESET-reply
-    to page-0-reply time. A v1 window that needed retries is marked invalid: its
-    page 1 was read live seconds after page 0, so the histogram does not match the
-    counters.
+    Prefers the keyboard's window_us (v2), then the host's RESET-to-page-0 time. A
+    v1 window that needed retries is invalid (page 1 read seconds later).
 
     >>> p = LoopProfile(iters=9039, window_us=9_001_000)
     >>> r = idle_rate(p, 3.0, 9.0, 4)

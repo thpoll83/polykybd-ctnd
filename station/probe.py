@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Load an ad-hoc HIL *probe* committed on the firmware branch.
 
-The graded suite in :mod:`station.hil_tests` answers fixed questions. A probe
-answers a one-off one — "flash this build, send these commands, and show me what
-the firmware printed" — so a firmware bug can be chased on the rig without a
-human flashing a ``.bin`` and pasting a console log back.
-
-A probe is an ordinary Python file living in the FIRMWARE repo under
-``keyboards/polykybd/dev/tools/hil_probes/``, next to the change it is investigating,
-so the probe and the firmware it probes are one commit and one branch. It
-defines::
+A probe answers a one-off question on the rig ("flash this build, send these
+commands, show what the firmware printed"). It is a Python file in the firmware
+repo under ``keyboards/polykybd/dev/tools/hil_probes/``, on the branch it
+investigates::
 
     NAME = "what this is looking for"      # optional, defaults to the filename
     MIN_PROTOCOL = 15                      # optional, same gate keys as a test
@@ -20,20 +15,13 @@ defines::
         log(f"GET_ID -> {reply!r}")
         return reply is not None
 
-:func:`load_probe` turns that into the same test dict the suite uses, so a probe
-inherits the whole runner for free: the per-side flash, the readiness gates, the
-console tap (its ``[qmk]`` lines land in the run log), the capability gates and
-the pass/fail reporting. That reuse is the point — a parallel code path would
-drift from the suite's hard-won startup sequencing.
+:func:`load_probe` turns it into a suite test dict, so it uses the runner's
+flash, readiness gates, console tap, capability gates and reporting.
 
-⚠️ **The containment check below is not a security boundary, and must not be
-described as one.** By the time the runner executes, CI has already checked out
-the whole firmware repo and the build jobs have already run code from it, so a
-branch that wanted to run something else on the rig never needed a probe to do
-it. What stops an untrusted branch reaching the rig is the workflow's fork gate
-(see ``qmk-test.yml``; HIL-2 in ``docs/SECURITY_AUDIT.md``). The check here is
-operational: it keeps "what can be a probe" explicit and stops a mistyped path
-importing some unrelated module for its side effects.
+⚠️ **The containment check below is not a security boundary.** CI has already
+run code from the firmware checkout before this point. The fork gate in
+``qmk-test.yml`` (HIL-2 in ``docs/SECURITY_AUDIT.md``) keeps untrusted branches
+off the rig. This check only stops a mistyped path importing an unrelated module.
 """
 
 import importlib.util
@@ -66,10 +54,9 @@ def resolve_probe(name: str, firmware_dir: str) -> str:
     """Resolve ``name`` to a probe file inside ``firmware_dir``.
 
     ``name`` may be a bare probe name (``fw_apply``), a filename
-    (``fw_apply.py``) or a path relative to the checkout. It is resolved against
-    :func:`probe_root` and must land inside it — a ``..`` traversal, an absolute
-    path elsewhere, or a symlink pointing out is refused (see the module note on
-    what that check is and is not for).
+    (``fw_apply.py``) or a path relative to the checkout. It must resolve inside
+    :func:`probe_root`; ``..``, absolute paths elsewhere and outward symlinks are
+    refused.
     """
     if not name:
         raise ProbeError("no probe name given")
@@ -119,15 +106,10 @@ def load_probe(path: str, log: Optional[Callable[[str], None]] = None) -> dict:
     if spec is None or spec.loader is None:
         raise ProbeError(f"cannot import a probe from {path}")
     module = importlib.util.module_from_spec(spec)
-    # ⚠️ Register BEFORE exec_module, and unregister if it raises — the idiom the
-    # importlib docs prescribe, and not optional here. Anything that resolves its
-    # own defining module through sys.modules during import fails otherwise, and
-    # it fails at LOAD time, i.e. before the flash, so the whole rig run is spent
-    # on an error that has nothing to do with the firmware. The obvious example
-    # (`@dataclass`) does NOT reproduce — dataclasses fall back to empty globals
-    # — but `from __future__ import annotations` plus @dataclass does, because
-    # string annotations force the lookup, and so does pickling a probe-defined
-    # class. Both are things an ordinary probe might reasonably do.
+    # ⚠️ Register BEFORE exec_module, and unregister if it raises (the importlib
+    # idiom). Code that looks up its own module in sys.modules during import
+    # (`from __future__ import annotations` + @dataclass, pickling) fails
+    # otherwise, at LOAD time, before the flash.
     sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)

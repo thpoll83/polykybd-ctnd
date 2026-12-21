@@ -1,21 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline tests for the post-APPLY slave/link assertion.
 
-A firmware apply reboots BOTH halves, and until now the rig only ever asserted
-that the *master* re-enumerated. The field report this closes (2026-09-03) had
-exactly that shape: the master came back perfectly while the split link went
-silent — ``transport_fail`` climbing on 201 of 201 frames with ``crc_err=0``,
-i.e. the slave answering nothing rather than answering corrupt. Every assertion
-the apply test made passed.
-
-Two things are pinned here, and the second is the one that keeps the first
-honest:
+An apply reboots BOTH halves. A field report (2026-09-03) had a perfect master
+and a silent link (``transport_fail`` 201 of 201, ``crc_err=0``).
 
 * a link fault after the apply FAILS the test;
-* a console that produced no ``Split link:`` summary does NOT, because that is a
-  failure to *measure*, not evidence about the slave. The distinction is only
-  sound because the master prints the summary from ``send_to_bridge`` whether or
-  not the slave answers — so a dead slave still yields two summaries.
+* no ``Split link:`` summary does NOT: it is a failure to *measure*. The master
+  prints the summary from ``send_to_bridge`` whether or not the slave answers.
 """
 import sys
 import types
@@ -41,9 +32,8 @@ SUMMARY = ("Split link: {tx} tx crc_err={crc} nack={nack} "
 class FakeLinkDevice:
     """A master that answers liveness probes and prints link summaries.
 
-    ``summaries`` are fed into the shared console tap as the soak drains, which
-    is what the firmware does — it prints from ``send_to_bridge``, i.e. as the
-    bridged frames go out, not in response to any query.
+    ``summaries`` are fed into the tap as the soak drains, as the firmware prints
+    them from ``send_to_bridge``.
     """
 
     def __init__(self, summaries, alive: bool = True):
@@ -172,12 +162,8 @@ class FakeHidDevice:
 class ConsoleReopenTest(unittest.TestCase):
     """The console reader must SURVIVE the reboot an APPLY causes.
 
-    Without this the reader dies at the first re-enumeration and never returns:
-    every later ``read`` raises and the old loop just slept on the exception,
-    logging nothing. That is why the apply test's own banner assertion had never
-    fired — the window it exists to read is precisely the window the reader was
-    dead for — and it is what would silently turn the new post-apply link check
-    into a permanent "unverified".
+    Otherwise the reader dies at the first re-enumeration, the apply banner is
+    never read, and the post-apply link check is always "unverified".
     """
 
     def setUp(self):
@@ -262,12 +248,9 @@ class ConsoleReopenTest(unittest.TestCase):
     def test_stop_does_not_close_a_handle_the_reader_still_holds(self):
         """A timed join is not a guarantee, and closing anyway is the abort.
 
-        Closing a hidapi handle under an in-flight read is a use-after-free in
-        libhidapi's hidraw backend — SIGABRT, exit 134, which is what the
-        join-before-close ordering exists to prevent. The join has a timeout, so
-        it can return with the reader still inside ``read``, the callback (a
-        SocketIO emit in the touch UI, an unbounded wait) or ``_reopen``'s
-        device lookup. When that happens the handle is abandoned, not closed.
+        Closing a handle under an in-flight read is a use-after-free (SIGABRT,
+        exit 134). When the join times out (reader in ``read``, the callback or
+        ``_reopen``), the handle is abandoned, not closed.
         """
         import time as _t
 
@@ -290,10 +273,8 @@ class ConsoleReopenTest(unittest.TestCase):
 class _ApplyFixture(unittest.TestCase):
     """Stubs for every device interaction the apply path makes.
 
-    A TestCase with no test methods of its own, so the subclasses below share
-    it without re-running each other's tests — inheriting a populated TestCase
-    would silently run the parent's assertions once per subclass and inflate
-    the count that is meant to prove new tests were registered at all.
+    No test methods of its own: inheriting a populated TestCase would rerun the
+    parent's tests once per subclass.
     """
 
     def setUp(self):
@@ -405,13 +386,9 @@ class _ApplyFixture(unittest.TestCase):
 class ApplyRoundTripWiringTest(_ApplyFixture):
     """The link check must run against a console that is actually being fed.
 
-    This is the test that would have caught the first cut of this feature. The
-    suite STOPS the console before the whole firmware-update section (BEGIN
-    tears USB down during the master's staging erase), so passing the
-    run-start "did the console come up" flag straight through made the post-apply
-    measurement read a `TAP` nothing was feeding: `LINK_NO_SUMMARY` on every run,
-    present and passing and asserting nothing. Rendering the wiring correct in a
-    diff is not the same as exercising it.
+    The suite STOPS the console before the firmware-update section, so passing
+    the run-start console flag through made the post-apply check read a dead
+    `TAP`: `LINK_NO_SUMMARY` on every run.
     """
 
     def test_the_console_is_LIVE_when_the_link_is_measured(self):
@@ -452,12 +429,8 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
     def test_two_masters_after_the_apply_is_reported_not_graded(self):
         """The rig's own apply semantics must not read as a firmware fault.
 
-        The slave installs its own STAGED image, which is the master's image
-        bridged during CHUNK. On a real keyboard that is correct — one image,
-        role chosen at runtime by VBUS. On the rig the halves run different
-        images by construction, so the slave applies the master image and comes
-        back as a second master: no slave, 100% transport_fail. Observed on run
-        33733020495 (12930/12930 frames, crc_err=0).
+        The slave installs the master's bridged image and returns as a second
+        master: 100% transport_fail (run 33733020495, 12930/12930, crc_err=0).
         """
         import tempfile
         runner, seen, _fc = self._runner(masters=2)
@@ -481,10 +454,8 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
     def test_a_slave_that_reboots_LATE_is_not_graded_as_a_fault(self):
         """The slave reboots seconds after the master, so one enumeration races.
 
-        A single check before the soak can catch the slave mid-boot and read one
-        interface where there will shortly be two. Grading that as a fault would
-        put a false red on a gate that runs on every merge — the exact failure
-        this guard exists to prevent.
+        One check can read one interface where there will be two: a false red on
+        a per-merge gate.
         """
         import tempfile
         runner, seen, _fc = self._runner(masters=[1, 2], link="fault")
@@ -510,10 +481,8 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
     def test_a_settled_ONE_master_is_not_an_early_exit(self):
         """The false-GREEN case: the slave may simply not have rebooted yet.
 
-        A stable count of 1 is not terminal — on this rig the apply's terminal
-        state is two masters — so returning early on it would let the runner
-        measure the still-healthy PRE-reboot slave and report "both halves came
-        back from the apply" when the slave had not yet applied anything.
+        A stable count of 1 is not terminal (the terminal state is two masters);
+        returning on it would measure the pre-reboot slave.
         """
         import tempfile
         # 1 for a while, then the slave's delayed reboot lands.
@@ -537,10 +506,8 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
     def test_a_reboot_that_lands_DURING_the_measurement_is_still_caught(self):
         """The re-check after a measured fault is not made redundant by the settle.
 
-        The settle loop covers a slave that transitions before the soak starts.
-        One that transitions *during* it still reaches the measurement, comes
-        back as a fault, and must be caught by the post-measurement re-check —
-        so both guards are load-bearing.
+        A slave that changes *during* the soak is caught only by the re-check, so
+        both guards are needed.
         """
         import tempfile
         # Stable 1 for the whole settle window, so the loop times out and the
@@ -556,12 +523,9 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
     def test_the_two_master_run_does_not_also_blame_the_console(self):
         """One UNVERIFIED outcome, one reason — and not a false one.
 
-        The console-blaming note used to fire on every LINK_NO_SUMMARY path, so a
-        two-master run printed both the real reason and "the console did not
-        reattach after the reboot". Run 33745711432 disproved that in its own
-        log: the apply banner it printed a second earlier is only readable
-        THROUGH that console. A diagnostic the same log falsifies is worse than
-        none.
+        The console note fired on every LINK_NO_SUMMARY path, also for two-master
+        runs; run 33745711432 printed the apply banner through that console a
+        second earlier.
         """
         import tempfile
         runner, seen, _fc = self._runner(masters=2)
@@ -584,10 +548,8 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
     def test_a_dead_console_is_reported_even_when_two_masters_explain_the_run(self):
         """A dead console is its own fault, not an alternative explanation.
 
-        With no console there is nothing to measure, so the late master-count
-        re-check can set `explained` and suppress the console note — losing the
-        only signal that says the counters will be unreadable for every later
-        check too. The message must also not claim a measurement that never ran.
+        The master-count re-check must not suppress the console note, and the
+        message must not claim a measurement that never ran.
         """
         import tempfile
         # Console never comes back; the count settles at 1, then goes to 2 on the
@@ -607,15 +569,12 @@ class ApplyRoundTripWiringTest(_ApplyFixture):
 class PostApplySlaveReflashTest(_ApplyFixture):
     """The re-flash that lets the split link be measured at all on this rig.
 
-    An apply necessarily converts the rig's slave into a second master (it
-    installs the master's bridged bytes, and the two halves run different images
-    by construction), so the link check inside the apply can only ever report
-    UNVERIFIED here. Re-flashing the slave's own image and measuring afterwards
-    asks the question that IS answerable: can the **applied master image** bring
-    a split link back up?
+    The apply turns the rig's slave into a second master, so the in-apply check
+    can only report UNVERIFIED. After re-flashing the slave, the question is:
+    can the **applied master image** bring a split link up?
 
-    ⚠️ It does NOT answer "did the slave survive its own apply" — nothing on
-    this rig can, and a test named as though it did would be worse than none.
+    ⚠️ It does NOT answer "did the slave survive its own apply": nothing on this
+    rig can.
     """
 
     def _post(self, runner):
@@ -637,12 +596,9 @@ class PostApplySlaveReflashTest(_ApplyFixture):
     def test_the_link_settles_BEFORE_it_is_measured(self):
         """The reconnect must not land inside the measured window.
 
-        A master that exhausted SPLIT_MAX_CONNECTION_ERRORS throttles to one
-        attempt per SPLIT_CONNECTION_CHECK_TIMEOUT and clears its error count on
-        the first success — so the link recovers on its own, but the failing
-        attempts before it are real transport_fails. The soak tolerates ~1% of
-        ~450 frames, i.e. about 4, which a reconnect window clears easily, so
-        measuring immediately would grade the reconnect as the fault.
+        A master past SPLIT_MAX_CONNECTION_ERRORS retries once per
+        SPLIT_CONNECTION_CHECK_TIMEOUT; each failed attempt is a transport_fail.
+        The soak tolerates ~4 (1% of ~450 frames), so it must settle first.
         """
         at = {}
         runner, seen, _fc = self._runner()
@@ -697,13 +653,9 @@ class PostApplySlaveReflashTest(_ApplyFixture):
     def test_an_unenumerable_rig_SKIPS_rather_than_grading_the_firmware(self):
         """An enumeration failure is not evidence the re-flash took.
 
-        ``_masters_after_apply`` reports 1 on an enumeration exception, which is
-        right for the apply round-trip (a hiccup must not buy the run a free
-        pass) and wrong here, where the count is the evidence that the slave
-        came back as a slave. Reading it as a confirmed single master lets an
-        unresolved USB state be measured, and its transport failures land on the
-        applied firmware — failing the job the release gate requires green, for
-        a rig fault. Raised by Greptile on ctnd#90.
+        ``_masters_after_apply`` reports 1 on an exception, right for the apply
+        round-trip but wrong here: a rig fault would fail the release-gating job
+        (Greptile, ctnd#90).
         """
         runner, seen, _fc = self._runner(enumerate_raises=True)
         result = self._post(runner)
@@ -714,9 +666,8 @@ class PostApplySlaveReflashTest(_ApplyFixture):
     def test_the_apply_roundtrip_still_MEASURES_when_enumeration_fails(self):
         """The other caller keeps the opposite default, deliberately.
 
-        There a hiccup must send the run down the measuring path rather than
-        silently exempting it — so the two call sites need opposite behaviour
-        from the same helper, which is why `unknown` is a parameter.
+        There a hiccup must lead to a measurement, not an exemption; hence the
+        `unknown` parameter.
         """
         import tempfile
         runner, seen, _fc = self._runner(enumerate_raises=True)
@@ -736,10 +687,8 @@ class PostApplySlaveReflashTest(_ApplyFixture):
 class ApplyResultCarriesTheLinkOutcomeTest(_ApplyFixture):
     """The apply reports WHICH link outcome it reached, not just pass/fail.
 
-    That is what lets the caller skip the re-flash on a run whose link was
-    already healthy — re-flashing there costs a full flash cycle to learn
-    nothing — and it is the only thing distinguishing the two cases from
-    outside, since both return ``status: pass``.
+    Both cases return ``status: pass``; ``link`` lets the caller skip the
+    re-flash when the link was already healthy.
     """
 
     def test_a_healthy_link_is_reported_as_such(self):
@@ -761,9 +710,8 @@ class ApplyResultCarriesTheLinkOutcomeTest(_ApplyFixture):
 class ShouldReflashSlaveTest(unittest.TestCase):
     """The switch that decides whether the re-flash runs at all.
 
-    Pinned because an unexercised one-line gate is exactly how the first cut of
-    the post-apply link check shipped inert — present, passing, asserting
-    nothing. Inverting either condition here has to turn a test red.
+    The first post-apply link check shipped inert; inverting either condition
+    here must turn a test red.
     """
 
     def setUp(self):
@@ -777,10 +725,8 @@ class ShouldReflashSlaveTest(unittest.TestCase):
     def test_it_is_OFF_unless_the_caller_opts_in(self):
         """The opt-in is checked first, and defaults off.
 
-        This runs inside the apply job, and require_fwapply_run.py gates
-        publishing on that job's conclusion being success — so anything that can
-        fail here can refuse a release. It has never executed against the rig,
-        so per-merge is a decision for after a clean proof run.
+        This runs in the apply job, which require_fwapply_run.py requires green
+        for a release.
         """
         self.assertFalse(self.decide({"status": "pass", "link": LINK_NO_SUMMARY},
                                      enabled=False))
@@ -811,20 +757,13 @@ class ShouldReflashSlaveTest(unittest.TestCase):
 class ReflashSlaveDefaultsOffTest(unittest.TestCase):
     """The CLI default is the safety property, so it is pinned.
 
-    ``post_apply_split_link`` runs inside the firmware-apply job, and
-    ``require_fwapply_run.py`` gates publishing on that job's conclusion being
-    ``success`` — so anything that can fail there can refuse a release. It has
-    never executed against the rig, so it must stay opt-in until a proof run
-    says otherwise. A mutation flipping this default escaped the suite before
-    the parser was made reachable.
+    ``post_apply_split_link`` runs in the apply job that gates releases, so it
+    stays opt-in.
 
-    ⚠️ What is STILL uncovered is the one-line hand-off inside ``__main__``
-    (``reflash_slave=args.reflash_slave``): a mutation wiring it to
-    ``args.extended`` passes every test here, because nothing can import that
-    block. Both ends are pinned — the parser default below and
-    ``should_reflash_slave``'s opt-in — but the wire between them is not, and
-    that is true of every flag in this file. Extracting a full ``main()`` is
-    what would close it.
+    ⚠️ Still uncovered: the hand-off in ``__main__``
+    (``reflash_slave=args.reflash_slave``). Nothing imports that block, so wiring
+    it to ``args.extended`` passes every test. Extracting ``main()`` would close
+    it.
     """
 
     def setUp(self):

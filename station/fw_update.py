@@ -1,26 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """HID firmware-update (stage + verify) client for the HIL rig.
 
-The rig normally flashes both halves over BOOTSEL/picotool (UF2), which never
-exercises the keyboard's *own* HID firmware-update path — the one a real user
-hits from PolyKybdHost, and the one whose split-link behaviour during the flash
-erase is the most timing-sensitive code in the firmware (it is why
-SPLIT_MAX_CONNECTION_ERRORS is raised to 200). This module drives that path
-against the live keyboard so CI catches regressions in it.
+UF2 flashing never uses the keyboard's own HID update path, the one users hit
+from PolyKybdHost and the most timing-sensitive split-link code (hence
+SPLIT_MAX_CONNECTION_ERRORS 200). This module drives it.
 
-It performs **stage + verify** only — ``BEGIN -> N*CHUNK -> COMMIT`` — which is
-deliberately *non-destructive*: COMMIT verifies the CRC32 the keyboard
-accumulated while staging the image into its spare flash region, but does NOT
-activate it or reboot (that is the separate FW_UP_APPLY step). So the keyboard
-keeps running its current firmware throughout; a failure leaves nothing to
-recover. That still exercises the whole risky surface: the master's synchronous
-staging erase, the slave's deferred sector erase, the chunk stream relayed over
-the split bridge with identity-bound ACKs, and the final CRC check.
-
-APPLY is intentionally not done here: on the rig it would reboot the master onto
-the staged (non-HIL) image, which then uses VBUS master-detection and makes both
-halves enumerate as master until the next UF2 flash — recoverable but messy, and
-not worth the risk on an unattended rig.
+**Stage + verify** only: ``BEGIN -> N*CHUNK -> COMMIT``. COMMIT checks the CRC32
+of the staged image but does not activate it, so the keyboard keeps its
+firmware. :func:`apply_staged` (FW_UP_APPLY) is separate and destructive.
 
 Protocol mirrors PolyKybdHost ``polyhost/device/hid_fw_up.py`` and the firmware
 ``keyboards/polykybd/lib/fw_update/hid_fw_up.c``.
@@ -65,10 +52,8 @@ BUSY  = ord("~")   # BEGIN: still erasing — re-poll
 class _FwLink:
     """A persistent Raw HID handle that can reopen itself across a USB dropout.
 
-    The master tears USB down during its synchronous staging erase (and again is
-    momentarily unreachable around the slave's deferred erase), so a single
-    open() is not enough — the handle has to be reacquired by path, which can
-    change after re-enumeration.
+    The master tears USB down during its staging erase, and the path can change
+    after re-enumeration, so the handle is reacquired by path.
     """
 
     def __init__(self, vid: int, pid: int):
@@ -108,10 +93,9 @@ class _FwLink:
     def drain(self, max_reports: int = 64) -> int:
         """Discard the input reports queued on this handle; returns how many.
 
-        hidraw hands every input report to EVERY open handle of the device, so a
-        reply another handle asked for (a RawHID.send() made while this link was
-        open) is queued here too, and the next xfer() would read it instead of
-        its own reply. Call this after such a send and before the first xfer()."""
+        hidraw gives every input report to EVERY open handle, so a reply to a
+        RawHID.send() made meanwhile is queued here too. Call after such a send
+        and before the first xfer()."""
         if self._dev is None:
             return 0
         drained = 0
@@ -125,9 +109,8 @@ class _FwLink:
     def read_reply(self, cmd: int, timeout_ms: int) -> tuple[bytes | None, int]:
         """(the next 'P' reply to ``cmd``, how many other reports came first).
 
-        The reply is None after ``timeout_ms``. A report for another command is a
-        late reply to an earlier request: it is counted and skipped, never returned
-        as this command's answer."""
+        None after ``timeout_ms``. A report for another command is a late reply:
+        counted and skipped."""
         if self._dev is None:
             return None, 0
         deadline = time.monotonic() + timeout_ms / 1000.0
@@ -173,20 +156,16 @@ class _FwLink:
             return None
 
 
-# The firmware builds its GET_ID reply from one compile-time literal
-# (hid_com.c: "P\x06." POLY_KB_NAME " " FW_VERSION " P" PROTOCOL_VERSION " HW" ...),
-# so that whole string is sitting in the .bin we are about to stage. Reading it
-# back out is what lets the rig ask "is the keyboard running the build this image
-# came from?" — see the check in stage_and_verify.
+# The GET_ID reply is one compile-time literal (hid_com.c: "P\x06." POLY_KB_NAME
+# " " FW_VERSION " P" PROTOCOL_VERSION " HW" ...), so it is in the .bin. Reading
+# it lets stage_and_verify check that the keyboard runs this build.
 _IMAGE_CAPS_RE = re.compile(rb"(Split\d+) (\d+(?:\.\d+)*[\w.\-]*) P(\d+) HW(\d+)")
 
 
 def caps_from_image(image: bytes) -> dict | None:
     """Extract ``{'board','fw','protocol'}`` from the GET_ID literal inside a .bin.
 
-    Returns ``None`` when the literal isn't found — a renamed board, a stripped
-    image, some future format — so the caller can skip the comparison rather than
-    fail a run over a parsing miss.
+    ``None`` when not found, so the caller skips the comparison.
 
     >>> caps_from_image(b"junk...Split72 0.15.5 P12 HW1 ...more")
     {'board': 'Split72', 'fw': '0.15.5', 'protocol': 12}
@@ -224,11 +203,9 @@ def _diagnose_commit_silence(link: _FwLink, log: Callable[[str], None],
                              sent: float) -> None:
     """After a COMMIT without a reply: listen ``COMMIT_LATE_WAIT_MS`` longer for a
     late one, then ask FW_UP_GET_VERSION (no side effects) whether the master still
-    answers. COMMIT is not sent again: that would run the other half's finalize again.
+    answers. COMMIT is not re-sent: it would run the other half's finalize again.
 
-    Runs 47494566038 (2026-12-05) and 48739795626 (2026-12-11) timed out here,
-    while every passing COMMIT answered in about 1 s. The console is stopped for
-    this section, so this is the only trace of what the keyboard did."""
+    Runs 47494566038 and 48739795626 timed out here; passing COMMITs answer in ~1 s."""
     if not link.is_open() and not link.open(timeout_s=5.0):
         log("  COMMIT diagnosis: the raw HID interface is gone (the keyboard "
             "re-enumerated or reset)")
@@ -283,9 +260,8 @@ def missing_keyboard_hint(vid: int = QMK_VENDOR_ID, pid: int = QMK_PRODUCT_ID,
                           sys_usb: str = usb_midi.SYS_USB) -> str:
     """Why no Raw HID interface was found, from what sysfs shows on USB.
 
-    The three causes need different fixes: a half in BOOTSEL needs a UF2 flash,
-    a keyboard without the interface runs a build without Raw HID, and no
-    keyboard at all means the master's USB port is off or the firmware hangs."""
+    BOOTSEL needs a UF2 flash; a keyboard without the interface runs a build
+    without Raw HID; no keyboard means USB power off or a hang."""
     boot = len(usb_midi.keyboard_devices(sys_usb, "2e8a", "0003"))
     kbd = len(usb_midi.keyboard_devices(sys_usb, f"{vid:04x}", f"{pid:04x}"))
     if boot:
@@ -344,14 +320,10 @@ def _sign_and_commit(link: _FwLink, log: Callable[[str], None], bin_path: str,
         log("  COMMIT ok — staged image CRC verified on the keyboard (not applied)")
         return True
 
-    # ⚠️ A non-ACK here is NOT necessarily a CRC failure, and saying so sent a
-    # real investigation the wrong way (2026-08-05). Since FW-2 enforcement
-    # (qmk #184) an image that is not validly signed is handled separately:
-    # the keyboard puts an ACCEPT/REJECT prompt on its own keycaps and answers
-    # AWAITING_CONFIRM ('?') until someone presses a key. The rig has no
-    # fingers, so it CANCELS the prompt (a COMMIT with the 'x' marker) rather
-    # than leaving the board modal for the whole 60 s window — the firmware
-    # then answers REFUSED_UNSIGNED ('S').
+    # ⚠️ A non-ACK here is NOT necessarily a CRC failure. Since FW-2 (qmk #184)
+    # an unsigned image puts an ACCEPT/REJECT prompt on the keycaps and COMMIT
+    # answers AWAITING_CONFIRM ('?'). The rig CANCELS it (COMMIT with 'x'); the
+    # firmware then answers REFUSED_UNSIGNED ('S').
     if reply[2] == AWAITING_CONFIRM:
         log("  COMMIT: keyboard is asking for physical ACCEPT/REJECT (unsigned "
             "image) — cancelling the prompt, the rig cannot press a key")
@@ -361,11 +333,8 @@ def _sign_and_commit(link: _FwLink, log: Callable[[str], None], bin_path: str,
             log("  FAIL: FW_UP_COMMIT (cancel) — no reply")
             return False
 
-    # CI builds are unsigned (signing happens in the release workflow, which
-    # holds the key), so on an enforcing firmware a refusal is the CORRECT
-    # outcome and must not fail the run. Everything this test exists to cover
-    # — BEGIN, every CHUNK, the resync/rewind path and the split link — has
-    # already happened by the time COMMIT is answered.
+    # CI builds are unsigned, so a refusal is the correct outcome here: BEGIN,
+    # every CHUNK and the split link have already been exercised.
     if not signed:
         if require_signed:
             log(f"  FAIL: COMMIT refused (status {reply[2]:#04x}) — this image is "
@@ -395,26 +364,17 @@ def stage_and_verify(bin_path: str, log: Callable[[str], None],
     Returns True iff COMMIT ACKs (the keyboard's accumulated CRC matched the
     image we streamed). Non-destructive: no APPLY, no reboot.
 
-    ``require_signed`` refuses to call an unsigned refusal a pass. The default
-    tolerates it because CI builds carry no signature and the staging path is
-    fully exercised by the time COMMIT answers; the apply test sets it, because
-    an image the keyboard will not accept is one it will never install, and
-    reporting that as success would leave the apply step testing nothing.
+    ``require_signed``: an unsigned refusal is not a pass (the apply test sets it;
+    an image the keyboard refuses is never installed).
 
-    ``require_identity`` refuses an image without a GET_ID literal instead of
-    skipping the version cross-check (the UI's "Measure phase now" must only
-    stage the build the rig runs; CI keeps the lenient default).
+    ``require_identity``: refuse an image without a GET_ID literal instead of
+    skipping the version check ("Measure phase now" sets it).
 
-    ``on_begin`` runs once BEGIN has succeeded, when both halves show the flash
-    cue (the runner starts the camera recording there). An exception in it is
-    logged and does not stop the staging.
-
-    ``before_commit`` runs once every chunk is delivered, before the signature
-    and COMMIT, and ``after_commit`` after COMMIT whatever its result. USB is
-    back by then (only BEGIN's erase tears it down), so the runner opens the
-    firmware console for this window: COMMIT has failed with no reply 9 times
-    (docs/RIG_INCIDENTS.md) while the console was off. Exceptions in either are
-    logged and change nothing.
+    ``on_begin`` runs after BEGIN succeeded, when both halves show the flash cue.
+    ``before_commit`` runs after the last chunk, ``after_commit`` after COMMIT
+    whatever its result; the runner opens the console in between (COMMIT has
+    failed with no reply 9 times, docs/RIG_INCIDENTS.md). Exceptions in the
+    callbacks are logged and change nothing.
     """
     try:
         with open(bin_path, "rb") as f:
@@ -451,16 +411,10 @@ def stage_and_verify(bin_path: str, log: Callable[[str], None],
                 "`polyctl fw version` reads exactly this")
             return False
 
-        # Cross-check the RUNNING version against the version compiled into the
-        # image we are about to stage. Both come from the same build, so a
-        # mismatch means the rig is not running the firmware this run built —
-        # the "wrong/stale build flashed" failure, which is otherwise invisible
-        # (every test build reports the same FW_VERSION and the UF2 filenames
-        # carry no version, so a flash that silently did not take looks exactly
-        # like one that did). The reply was previously read and thrown away.
-        # ⚠️ The running image is the *HIL* build and this .bin is the plain one:
-        # same commit, so same FW_VERSION — do NOT compare fw_size/fw_crc, those
-        # legitimately differ between the two flavours.
+        # The running version must match the version compiled into this image;
+        # otherwise the flash did not take (the UF2 names carry no version).
+        # ⚠️ The running image is the HIL build and this .bin the plain one: same
+        # FW_VERSION, but fw_size/fw_crc differ. Do not compare those.
         image_caps = caps_from_image(fw)
         if image_caps is None and require_identity:
             log("  FAIL: no GET_ID literal in the image, so it cannot be checked "
@@ -629,17 +583,12 @@ def apply_staged(log: Callable[[str], None],
                  vid: int = QMK_VENDOR_ID, pid: int = QMK_PRODUCT_ID) -> bool:
     """Send FW_UP_APPLY (cmd 0x44) — install the staged image and reboot.
 
-    ⚠️ Destructive by design, and the only rig check that overwrites the running
-    firmware. It is safe here ONLY because the caller has established that the
-    staged image is byte-identical to the one the master is already running (see
-    :func:`station.uf2.uf2_to_bin` and the guard in the runner). Applying any
-    other image would reboot the master onto VBUS master-detection, and both
-    halves would enumerate as master until the next UF2 flash.
+    ⚠️ Destructive. Safe only because the caller verified the staged image equals
+    the running one (:func:`station.uf2.uf2_to_bin` and the runner's guard). Any
+    other image makes both halves master until the next UF2 flash.
 
-    Returns True if the keyboard acknowledged the request. It reboots
-    immediately afterwards, so the *outcome* is not knowable from the reply —
-    that is what the re-enumeration check after this is for. A missing reply is
-    therefore NOT a failure: the board may simply have reset before answering.
+    Returns True if the keyboard acknowledged. A missing reply is NOT a failure:
+    the board may reset first. The re-enumeration check judges the outcome.
     """
     link = _FwLink(vid, pid)
     if not link.open(timeout_s=10.0):

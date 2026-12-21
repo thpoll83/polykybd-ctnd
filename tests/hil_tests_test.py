@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline tests for the HIL suite's non-idempotent-command handling.
 
-The rig is not reachable from a development session, so the part pinned down
-here is the one that a *lost HID reply* can corrupt: ``test_fresh_boot_marker``.
+``GET_ID`` is not idempotent: it consumes the one-shot fresh-boot marker.
+``RawHID.send()`` retries by re-writing the request, so after a lost reply the
+retry returns '.' instead of '*', and the runner reports wrong data (FAIL)
+instead of a timeout (WARN).
 
-``GET_ID`` is the only command in the suite that is **not idempotent** — it
-consumes the firmware's one-shot fresh-boot marker. ``RawHID.send()`` retries a
-dropped reply by re-writing the request, which for GET_ID means the firmware has
-already cleared the marker and the retry returns a correct-but-different status
-('.' instead of '*'). That turns a transient lost reply into apparent *wrong
-data*, which the runner reports as a real FAIL rather than the non-failing WARN a
-timeout would produce.
-
-``FakeMarkerDevice`` reproduces that firmware behaviour exactly — the marker is
-cleared by the *write*, not by the reply reaching the host — so these tests fail
-if the ``attempts=1`` pin is ever removed.
+``FakeMarkerDevice`` clears the marker on the *write*, as the firmware does, so
+these tests fail if the ``attempts=1`` pin in ``test_fresh_boot_marker`` is
+removed.
 """
 import sys
 import threading
@@ -49,11 +43,8 @@ IDENTITY = b"Split72 0.11.6 P12 HW0x0320 \x00"
 class FakeMarkerDevice:
     """A master whose fresh-boot marker is consumed by the WRITE, not the read.
 
-    ``drop_first_reply`` models the rig's transient USB hiccup: the firmware sees
-    the request and clears the marker, but the reply never reaches the host.
-    ``attempts`` is honoured exactly as ``RawHID.send()`` honours it, so a test
-    that passes ``attempts=1`` gets ``None`` where the default would silently
-    retry into a second, marker-less answer.
+    ``drop_first_reply`` models a lost reply. ``attempts`` is honoured as in
+    ``RawHID.send()``.
     """
 
     def __init__(self, drop_first_reply: bool = False):
@@ -112,11 +103,8 @@ class TestFreshBootMarker(unittest.TestCase):
     def test_dropped_first_reply_is_a_timeout_not_wrong_data(self):
         """A lost reply must surface as a timeout, never as a bogus '.' status.
 
-        This is the regression: with send()'s default retry the firmware clears
-        the marker on the dropped first write, the retry answers '.', and the
-        test reports a *wrong value* — which the runner grades FAIL. Pinned to a
-        single attempt it stays a timeout, which the runner grades WARN and the
-        run stays green.
+        With the default retry the retry answers '.' (FAIL); with one attempt it
+        stays a timeout (WARN).
         """
         dev = FakeMarkerDevice(drop_first_reply=True)
         self.assertFalse(test_fresh_boot_marker(dev, lambda _m: None))
@@ -128,10 +116,8 @@ class TestFreshBootMarker(unittest.TestCase):
     def test_retrying_the_marker_read_would_report_wrong_data(self):
         """Demonstrates the bug the attempts=1 pin prevents.
 
-        Driving the same fake with the default retry shows the failure mode: two
-        writes, no recorded timeout, and a reply carrying ACK instead of the
-        fresh-boot marker — indistinguishable, to the runner, from a firmware
-        that never rebooted.
+        With the default retry: two writes, no timeout, and an ACK instead of the
+        marker, like a firmware that never rebooted.
         """
         dev = FakeMarkerDevice(drop_first_reply=True)
         reply = dev.send(bytes([POLY_CHANNEL, CMD_GET_ID]))   # default attempts=3
@@ -145,11 +131,9 @@ class TestFreshBootMarker(unittest.TestCase):
 class DescribeFontpackCommitTest(unittest.TestCase):
     """The FONTPACK_COMMIT status byte is three-valued since qmk#209.
 
-    These pin the DIAGNOSIS, not the pass/fail gate — only '.' passes either way.
-    They matter because 'R' and 'L' send an investigation in opposite directions:
-    'R' is a data failure that re-sending cannot fix, 'L' is a split-link failure
-    where the master's copy is already live. Reporting one as the other is the
-    exact misdiagnosis #209 was raised to remove, and it cost two field rounds.
+    These pin the DIAGNOSIS; only '.' passes either way. 'R' is a data failure
+    that re-sending cannot fix, 'L' a split-link failure with the master's copy
+    already live.
     """
 
     def _reply(self, status):
@@ -188,11 +172,9 @@ class DescribeFontpackCommitTest(unittest.TestCase):
 
 
 # --- the packers/encoders the new upload tests build reports with ------------
-# Every one of these is verified THROUGH a re-implementation of the firmware's
-# own decoder rather than by eye — the standing rule in this project after a
-# hand-checked bit layout shipped wrong. The decoders below are transcribed from
-# keyboards/polykybd/base/overlay.c (set_fragment_context_from_buffer) and
-# fill_overlay.c (set_packed_overlay_mapping).
+# Each is checked through a copy of the firmware's decoder, not by eye: base/
+# overlay.c (set_fragment_context_from_buffer) and fill_overlay.c
+# (set_packed_overlay_mapping).
 
 def decode_roi_header(buf: bytes) -> dict:
     """Firmware-side read of the 5-byte ROI header (base/overlay.c)."""
@@ -677,10 +659,8 @@ class TwoPacketOverlayTest(unittest.TestCase):
 class LinkSoakReportTest(unittest.TestCase):
     """The soak's mapping report must be in-range and OFF-SCREEN.
 
-    In range because an out-of-pool ``to`` is an OOB read in the firmware's
-    render path; off-screen because an on-screen ``from`` would make every one of
-    the 450 reports request a display refresh, and the soak would then measure the
-    renderer instead of the link.
+    An out-of-pool ``to`` is an OOB read in the render path; an on-screen ``from``
+    would make the soak measure the renderer instead of the link.
     """
 
     def setUp(self):
@@ -803,10 +783,7 @@ class PercentileTest(unittest.TestCase):
 class SuiteTierGateTest(unittest.TestCase):
     """The extended tier is fail-CLOSED — the opposite of the version gates.
 
-    A version gate declines to skip when it cannot tell (better to run and see a
-    real failure than hide one). The tier gate must do the reverse: an extended
-    test costs a chunk of every push's gate time, so it runs only when the run
-    positively asked for it.
+    An extended test runs only when the run positively asked for it.
     """
 
     def test_extended_is_skipped_by_default(self):
@@ -953,13 +930,9 @@ class CrashRecordTest(unittest.TestCase):
 class LayerNamesRetryTest(unittest.TestCase):
     """test_layer_names must ride out a deaf window but never retry a real fault.
 
-    On qmk#236's first HIL run the master had multi-second deaf windows; the
-    tests on either side of layer names each recovered a read timeout via
-    ``send()``'s retry while layer names — the one retry-less
-    ``send_and_read_all`` in that stretch — failed with "no reply". The reply is
-    idempotent (no one-shot marker), so the exchange now retries when NOTHING
-    arrives; a reply that arrives but fails validation is a protocol fault and
-    must still fail on the first attempt.
+    qmk#236: the one retry-less ``send_and_read_all`` failed with "no reply" in
+    a deaf window. The exchange now retries when NOTHING arrives; a reply that
+    fails validation still fails on the first attempt.
     """
 
     NAMES = [b"Qwerty", b"Stag!", b"ColemkDH", b"Neo", b"Workman",
@@ -1050,13 +1023,10 @@ class PackedLangListTest(unittest.TestCase):
 
 
 class DoomSlotFlashBeginTest(unittest.TestCase):
-    """The doom-slot FONTPACK_BEGIN poll shares one loop for two very different
-    waits: a cheap erase-busy ``~`` (~0.3 s) and an EXPENSIVE no-reply (~45 s
-    inside raw.send on a dead board — 3 attempts x 15 s). The erase budget
-    (DOOM_BEGIN_ERASE_ATTEMPTS) must ride out a long, progressing erase, but a
-    dead board must fail after DOOM_BEGIN_NO_REPLY_MAX consecutive no-replies —
-    NOT after the full erase budget, or one flash stalls ~45 min (Greptile,
-    ctnd#81)."""
+    """The doom-slot FONTPACK_BEGIN poll: a cheap erase-busy ``~`` (~0.3 s) and an
+    expensive no-reply (~45 s, 3 attempts x 15 s). A dead board must fail after
+    DOOM_BEGIN_NO_REPLY_MAX consecutive no-replies, not after the erase budget
+    (~45 min; Greptile, ctnd#81)."""
 
     class FakeDoomDevice:
         # begin_script: per-BEGIN reply status bytes; None = no reply (a dead
@@ -1119,11 +1089,8 @@ class DoomSlotFlashBeginTest(unittest.TestCase):
 class ClassifyHandLine(unittest.TestCase):
     """classify_hand_line() — the boot banner's handedness self-consistency check.
 
-    Pure, so the whole gate is testable without a keyboard. The cases that matter
-    are the DISAGREEMENTS: a source claiming a record while the descriptors say
-    the sector is empty (or the reverse) is the "display and effect disagree" bug
-    this firmware keeps producing, and on hardware it is invisible — handedness
-    resolves to something either way and the board comes up looking fine.
+    The cases that matter are disagreements between the source and the
+    descriptors, invisible on hardware.
     """
 
     def ok(self, line):
@@ -1170,15 +1137,9 @@ class ClassifyHandLine(unittest.TestCase):
     def test_the_eeprom_repair_suffix_is_accepted(self):
         """⚠️ The banner is NOT always the bare field list.
 
-        `boot_diag.c` appends " [EEPROM byte repaired from the stamp]" whenever
-        `poly_hand_ee_repaired()` is true — the stamp outranked the EEPROM byte
-        and the firmware put the byte back. That is a real boot, seen on
-        hardware, and it must PASS.
-
-        This case exists because a review asked to anchor `_HAND_RE` with a bare
-        `$`, which would have failed every repaired boot. Nothing covered the
-        suffix at the time, so the suite would have gone green on a change that
-        breaks a real state on the rig.
+        `boot_diag.c` appends " [EEPROM byte repaired from the stamp]" when
+        `poly_hand_ee_repaired()` is true (seen on hardware). It must PASS; a
+        bare `$` anchor in `_HAND_RE` would fail it.
         """
         ok, msg = self.ok("   hand: LEFT (flash stamp) slot=0/1 writer=0x55"
                           " [EEPROM byte repaired from the stamp]")
@@ -1188,9 +1149,7 @@ class ClassifyHandLine(unittest.TestCase):
     def test_trailing_garbage_after_the_writer_fails_to_parse(self):
         """The regex is anchored, so `writer=0x550` is not read as `0x55`.
 
-        The firmware cannot emit it (`%02X` of a uint8 is exactly two chars), so
-        this is a corrupt console line — which is precisely what a validator
-        exists to reject rather than silently truncate.
+        `%02X` of a uint8 is two chars, so this is a corrupt line and must fail.
         """
         ok, msg = self.ok("   hand: LEFT (flash stamp) slot=0/1 writer=0x550")
         self.assertFalse(ok)
