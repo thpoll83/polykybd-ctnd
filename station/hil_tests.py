@@ -792,40 +792,58 @@ def test_regional_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
 
     Op 0 reads it; op 1 sets it and echoes the mask in use at [3..10] (little-endian).
     A set must read back, including bits no flag uses yet; an unknown op must NACK.
-    The keyboard's own mask is restored at the end.
+    The keyboard's own mask is restored in a finally block that a stop cannot cut.
+    Wrong data raises AssertionError, so a later reply timeout cannot turn it into a
+    WARN; a timeout alone returns False.
     """
-    def mask_of(reply):
-        return int.from_bytes(bytes(reply[3:11]), "little")
-
     def send(op, mask=0):
         return raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, op]) + mask.to_bytes(8, "little"))
 
-    first = send(0)
-    if not _resp_ok(first, CMD_REGIONAL_FLAGS, log) or len(first) < 11:
-        log(f"  FAIL: no regional flag mask: {first!r}")
+    def mask_of(reply, what):
+        """The mask of an ACK, None after a timeout; wrong data is a measured failure."""
+        if reply is None:
+            log(f"  {what}: no reply")
+            return None
+        if not _resp_ok(reply, CMD_REGIONAL_FLAGS, log) or len(reply) < 11:
+            wrong.append(f"{what}: {reply!r}")
+            return None
+        return int.from_bytes(bytes(reply[3:11]), "little")
+
+    wrong = []
+    original = mask_of(send(0), "read")
+    if original is None:
+        if wrong:
+            raise AssertionError("regional flags: " + "; ".join(wrong))
         return False
-    original = mask_of(first)
     log(f"  mask in use 0x{original:x}")
-    ok = True
-    for want in (0x1FFFFFFF, 0x8000000000000001, 0):
-        reply = send(1, want)
-        if not _resp_ok(reply, CMD_REGIONAL_FLAGS, log) or mask_of(reply) != want:
-            log(f"  FAIL: set 0x{want:x}, reply {reply!r}")
-            ok = False
-            continue
-        back = send(0)
-        if not _resp_ok(back, CMD_REGIONAL_FLAGS, log) or mask_of(back) != want:
-            log(f"  FAIL: set 0x{want:x}, read back {back!r}")
-            ok = False
-    bad = raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, 2]))
-    if not _resp_ok(bad, CMD_REGIONAL_FLAGS, log, expect_status=NACK):
-        log("  FAIL: an unknown op must NACK")
-        ok = False
-    restored = send(1, original)
-    if not _resp_ok(restored, CMD_REGIONAL_FLAGS, log) or mask_of(restored) != original:
-        log(f"  FAIL: could not restore mask 0x{original:x}")
-        ok = False
-    return ok
+    complete = True
+    try:
+        for want in (0x1FFFFFFF, 0x8000000000000001, 0):
+            for what, got in ((f"set 0x{want:x}", mask_of(send(1, want), f"set 0x{want:x}")),
+                              (f"read back 0x{want:x}", mask_of(send(0), f"read back 0x{want:x}"))):
+                if got is None:
+                    complete = False
+                elif got != want:
+                    wrong.append(f"{what} gave 0x{got:x}")
+        bad = raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, 2]))
+        if bad is None:
+            complete = False
+        elif not _resp_ok(bad, CMD_REGIONAL_FLAGS, log, expect_status=NACK):
+            wrong.append(f"unknown op 2 was not NACKed: {bad!r}")
+    finally:
+        with stop_points.held():
+            try:
+                got = mask_of(send(1, original), "restore")
+                if got is None:
+                    complete = False
+                elif got != original:
+                    wrong.append(f"restore 0x{original:x} gave 0x{got:x}")
+            except Exception as exc:  # noqa: BLE001 - reported as a failed restore
+                wrong.append(f"restore 0x{original:x} raised {exc!r}")
+            log("  cleanup (restore the mask): " + ("FAILED" if wrong or not complete else "ok"))
+    if wrong:
+        raise AssertionError("regional flags: " + "; ".join(wrong))
+    return complete
 
 
 def _lang_tag(raw9: bytes):
