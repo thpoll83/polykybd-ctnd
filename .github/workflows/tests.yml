@@ -5,8 +5,18 @@ name: Offline tests
 # it the self-hosted rig runner.
 on:
   pull_request:
+    # Skip a change to Markdown or .claude/ only: no test reads those files. A run
+    # starts when at least one changed file matches.
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!.claude/**'
   push:
     branches: [main]
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!.claude/**'
 
 permissions:
   contents: read
