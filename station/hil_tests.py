@@ -105,6 +105,8 @@ LANG_SET_MIN_PROTOCOL       = 46
 LANG_SET_CODES_PER_REPORT   = 14
 LANG_TAGS_MIN_PROTOCOL      = 47  # cmd 53 op 2 tag pages, op 3 tag info (9-byte tags)
 LANG_SET_TAGS_PER_REPORT    = 6
+CMD_REGIONAL_FLAGS          = 54  # regional flag mask: op 0 read, op 1 set [3..10] LE (protocol v50+)
+REGIONAL_FLAGS_MIN_PROTOCOL = 50
 # Font-pack flash transport (protocol v6+; same BEGIN/CHUNK/COMMIT staging as the
 # firmware update, reused per-bundle). Reply status byte is reply[2] ('.'/'!'/'~').
 CMD_FONTPACK_BEGIN          = 0x50  # data[2..5]=pack_size, [6..9]=pack_crc32, [10]=bundle_id
@@ -783,6 +785,67 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
         log("  FAIL: an unknown op must NACK")
         return False
     return True
+
+
+def test_regional_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """REGIONAL_FLAGS (cmd 54, protocol v50): the 64-bit mask of the regional flags.
+
+    Op 0 reads it; op 1 sets it and echoes the mask in use at [3..10] (little-endian).
+    A set must read back, including bits no flag uses yet; an unknown op must NACK.
+    The keyboard's own mask is restored in a finally block that a stop cannot cut.
+    Wrong data, and a restore without a valid reply, raise AssertionError, so a reply
+    timeout cannot turn them into a WARN; any other timeout returns False.
+    """
+    def send(op, mask=0):
+        return raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, op]) + mask.to_bytes(8, "little"))
+
+    def mask_of(reply, what):
+        """The mask of an ACK, None after a timeout; wrong data is a measured failure."""
+        if reply is None:
+            log(f"  {what}: no reply")
+            return None
+        if not _resp_ok(reply, CMD_REGIONAL_FLAGS, log) or len(reply) < 11:
+            wrong.append(f"{what}: {reply!r}")
+            return None
+        return int.from_bytes(bytes(reply[3:11]), "little")
+
+    wrong = []
+    original = mask_of(send(0), "read")
+    if original is None:
+        if wrong:
+            raise AssertionError("regional flags: " + "; ".join(wrong))
+        return False
+    log(f"  mask in use 0x{original:x}")
+    complete = True
+    try:
+        for want in (0x1FFFFFFF, 0x8000000000000001, 0):
+            for what, got in ((f"set 0x{want:x}", mask_of(send(1, want), f"set 0x{want:x}")),
+                              (f"read back 0x{want:x}", mask_of(send(0), f"read back 0x{want:x}"))):
+                if got is None:
+                    complete = False
+                elif got != want:
+                    wrong.append(f"{what} gave 0x{got:x}")
+        bad = raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, 2]))
+        if bad is None:
+            complete = False
+        elif not _resp_ok(bad, CMD_REGIONAL_FLAGS, log, expect_status=NACK):
+            wrong.append(f"unknown op 2 was not NACKed: {bad!r}")
+    finally:
+        with stop_points.held():
+            try:
+                got = mask_of(send(1, original), "restore")
+                if got is None:
+                    # Unconfirmed: the keyboard may keep a test mask, so this is a
+                    # FAIL, never a timeout WARN.
+                    wrong.append(f"restore 0x{original:x} got no valid reply")
+                elif got != original:
+                    wrong.append(f"restore 0x{original:x} gave 0x{got:x}")
+            except Exception as exc:  # noqa: BLE001 - reported as a failed restore
+                wrong.append(f"restore 0x{original:x} raised {exc!r}")
+            log("  cleanup (restore the mask): " + ("FAILED" if wrong or not complete else "ok"))
+    if wrong:
+        raise AssertionError("regional flags: " + "; ".join(wrong))
+    return complete
 
 
 def _lang_tag(raw9: bytes):
@@ -5008,6 +5071,8 @@ TESTS = [
     {"name": "enumerate language list (packed, v2)", "fn": test_enumerate_languages_packed, "min_protocol": 2},
     {"name": "language set (cmd 53, v46)",      "fn": test_lang_set, "min_protocol": LANG_SET_MIN_PROTOCOL},
     {"name": "language tags (cmd 53, v47)",     "fn": test_lang_tags, "min_protocol": LANG_TAGS_MIN_PROTOCOL},
+    {"name": "regional flags (cmd 54, v50)",    "fn": test_regional_flags,
+     "min_protocol": REGIONAL_FLAGS_MIN_PROTOCOL},
     {"name": "get default layer",               "fn": test_get_default_layer},
     {"name": "reset dynamic keymap (echo + live)", "fn": test_reset_keymap},
     {"name": "unknown command NACKs",           "fn": test_unknown_command_nacks},
