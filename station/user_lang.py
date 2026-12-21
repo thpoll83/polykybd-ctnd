@@ -16,7 +16,7 @@ A slot with a new language has the fixed code of its slot on cmd 7, 9 and 27
 
 Protocol 51 has 16 user languages instead of 3. User language i is number 8176 + i, so
 the last one is 8191 on every protocol (lang_number16()), and the byte form 252..254
-belongs to the last three (byte_form()). cmd 27 and cmd 53 op 0/3 list at most three;
+belongs to the last three (byte_form()). cmd 27 and cmd 53 op 0/3 list indices 0..2 only;
 cmd 53 op 4 lists them all (list_request(), parse_list()).
 """
 

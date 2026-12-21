@@ -2819,9 +2819,9 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         if not before:
             log("  FAIL: could not read the packed language list before the test")
             return False
-        # cmd 27 lists at most three user languages, the first ones in index order.
-        listed_before = sum(1 for c in before if c in [user_lang.slot_code(s) for s in range(user_lang.SLOTS)])
-        expect_append = listed_before < user_lang.SLOTS_V48
+        # cmd 27 lists user languages 0..2 only (the frozen table's codes): the test
+        # slot 15 of protocol 51 never appears there.
+        expect_append = slot < user_lang.SLOTS_V48
         st = store(new_tag, cells)
         log(f"  store {new_tag} -> {st}")
         if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
@@ -2832,7 +2832,7 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
             log(f"  FAIL: {new_code} is not appended to the packed list ({len(before)} -> {len(codes)})")
             ok = False
         if not expect_append and codes != before:
-            log(f"  FAIL: the packed list changed although it already lists three user languages")
+            log(f"  FAIL: the packed list changed although cmd 27 does not list slot {slot}")
             ok = False
         got = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
         if not got or got["tag"] != user_lang.tag_record(new_tag):
