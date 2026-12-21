@@ -793,8 +793,8 @@ def test_regional_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
     Op 0 reads it; op 1 sets it and echoes the mask in use at [3..10] (little-endian).
     A set must read back, including bits no flag uses yet; an unknown op must NACK.
     The keyboard's own mask is restored in a finally block that a stop cannot cut.
-    Wrong data raises AssertionError, so a later reply timeout cannot turn it into a
-    WARN; a timeout alone returns False.
+    Wrong data, and a restore without a valid reply, raise AssertionError, so a reply
+    timeout cannot turn them into a WARN; any other timeout returns False.
     """
     def send(op, mask=0):
         return raw.send(bytes([POLY_CHANNEL, CMD_REGIONAL_FLAGS, op]) + mask.to_bytes(8, "little"))
@@ -835,7 +835,9 @@ def test_regional_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
             try:
                 got = mask_of(send(1, original), "restore")
                 if got is None:
-                    complete = False
+                    # Unconfirmed: the keyboard may keep a test mask, so this is a
+                    # FAIL, never a timeout WARN.
+                    wrong.append(f"restore 0x{original:x} got no valid reply")
                 elif got != original:
                     wrong.append(f"restore 0x{original:x} gave 0x{got:x}")
             except Exception as exc:  # noqa: BLE001 - reported as a failed restore
