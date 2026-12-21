@@ -1,36 +1,21 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Capture and parse the keyboard's QMK HID console output.
 
-The firmware streams diagnostics over the HID console interface
-(``CONSOLE_ENABLE``, which split72's ``keyboard.json`` sets), and until now the
-rig only *echoed* those lines into the run log — nothing ever asserted on them.
-That left the split link, the one subsystem with the worst field record in the
-project, completely unmeasured by CI even though the firmware prints a health
-counter for it on every 200th bridged frame.
-
-Two pieces live here:
-
 * :class:`ConsoleTap` — a thread-safe rolling buffer of *reassembled* console
-  lines, with a ``mark()``/``since()`` pair so a test can ask "what did the
-  firmware print **while I was doing that**".
-* the pure parsers/classifiers for the ``Split link:`` health counter, which are
-  unit-testable without hardware (``tests/console_log_test.py``).
+  lines, with ``mark()``/``since()`` so a test can read what the firmware printed
+  while it ran.
+* pure parsers/classifiers for the ``Split link:`` health counter (printed every
+  200 bridged frames), tested in ``tests/console_log_test.py``.
 
-⚠️ **A console read is a report-sized FRAGMENT, not a line.** QMK delivers
-whatever fitted in one 32/64-byte report, so a long line arrives split across
-several reads and a split can land mid-word. Anything that filters or parses
-console output must buffer and reassemble across reads — matching a raw chunk
-silently drops every continuation fragment and truncates what it keeps. That is
-why :meth:`ConsoleTap.feed` takes chunks and only ever emits ``\\n``-terminated
-lines (plus whatever :meth:`ConsoleTap.flush` releases at the end).
+⚠️ **A console read is a report-sized FRAGMENT, not a line.** A long line arrives
+over several reads and can split mid-word. Buffer and reassemble: matching a raw
+chunk drops continuations and truncates what it keeps. :meth:`ConsoleTap.feed`
+emits only ``\\n``-terminated lines (plus what :meth:`ConsoleTap.flush` releases).
 
 ⚠️ **Most firmware diagnostics are gated on ``debug_enable``, which defaults
-false** (it was turned off to stop keystroke logging) — ``Bridge sync retry`` and
-``Failed to sync … for transaction X`` are both behind that gate and therefore do
-**not** appear on the rig. The ``Split link:`` summary is deliberately
-ungated (``bridge_helper.c``: "a passive wire-health diagnostic with no key
-content"), which is precisely why it, and not the failure lines, is what the link
-health check reads.
+false.** ``Bridge sync retry`` and ``Failed to sync … for transaction X`` do
+**not** appear on the rig. The ``Split link:`` summary is ungated
+(``bridge_helper.c``), so the link health check reads it.
 """
 import re
 import threading
@@ -52,10 +37,9 @@ LINK_FIELDS = ("tx", "crc_err", "nack", "transport_fail", "giveup")
 def parse_link_stats(line: str):
     """Decode one ``Split link:`` summary line into a dict of cumulative counters.
 
-    Returns ``None`` for any other line, so it doubles as the filter. The counters
-    are cumulative since boot — the useful quantity is a *delta* between two
-    summaries (see :func:`link_delta`), because the documented boot burst inflates
-    the absolutes on a perfectly healthy link.
+    Returns ``None`` for any other line, so it doubles as the filter. Counters are
+    cumulative since boot; use a *delta* (:func:`link_delta`), because the boot
+    burst inflates the absolutes.
 
     >>> parse_link_stats("Split link: 800 tx crc_err=39 nack=11 "
     ...                  "transport_fail=1 giveup=13 err=5.0%")["tx"]
@@ -72,9 +56,8 @@ def parse_link_stats(line: str):
 def link_delta(before: dict, after: dict) -> dict:
     """Counter growth between two ``Split link:`` summaries.
 
-    Clamped at 0 per field: the counters only ever climb, but a *reboot* resets
-    them, and a negative "delta" from a straddled reboot must not read as a
-    repaired link.
+    Clamped at 0 per field: a reboot resets the counters, and a negative delta
+    must not read as a repaired link.
 
     >>> link_delta({"tx": 200, "crc_err": 39, "nack": 0, "transport_fail": 1, "giveup": 13},
     ...            {"tx": 600, "crc_err": 39, "nack": 4, "transport_fail": 1, "giveup": 13})
@@ -86,21 +69,14 @@ def link_delta(before: dict, after: dict) -> dict:
 def classify_link_health(delta: dict) -> tuple:
     """Pass/fail decision for one window of split-link traffic.
 
-    Returns ``(passed, errors, tolerance)``. An *error* is a real LINK fault —
-    a corrupted frame (``crc_err``) or no answer at all (``transport_fail``).
+    Returns ``(passed, errors, tolerance)``. Errors are ``crc_err`` +
+    ``transport_fail``.
 
-    ⚠️ ``nack`` is deliberately NOT an error, matching the firmware's own
-    ``err%``: a ``SYNC_BUSY`` / ``SYNC_NACK_REFUSED`` reply means the wire worked
-    and the slave simply said something other than yes. ``SYNC_BUSY`` arrives on
-    every erase re-poll of a flash, so counting those would redden a healthy run
-    the moment a font-pack test runs. ``giveup`` is excluded for the same reason —
-    it is derived from the same predicate and would double-count the crc/transport
-    faults already counted.
+    ⚠️ ``nack`` is NOT an error, as in the firmware's ``err%``: ``SYNC_BUSY`` /
+    ``SYNC_NACK_REFUSED`` means the wire worked, and ``SYNC_BUSY`` arrives on every
+    erase re-poll. ``giveup`` is excluded because it double-counts the other two.
 
-    The tolerance is ``max(1, tx // 100)`` — i.e. 1%. Measured steady state on the
-    full-duplex link is **zero** ongoing errors (the boot burst aside), so this is
-    a wide margin around the expected value, chosen because an occasionally-red
-    check is one people learn to scroll past.
+    Tolerance ``max(1, tx // 100)`` (1%); the measured steady state is zero.
 
     >>> classify_link_health({"tx": 400, "crc_err": 0, "nack": 9, "transport_fail": 0, "giveup": 0})
     (True, 0, 4)
@@ -117,12 +93,9 @@ def classify_link_health(delta: dict) -> tuple:
 class ConsoleTap:
     """Thread-safe rolling buffer of reassembled QMK console lines.
 
-    The runner feeds every console chunk in from the reader thread; tests read
-    lines back out from the main thread. Both ends are cheap and lock-guarded.
-
-    Marks are *monotonic line counts*, not indices into the retained window, so
-    ``since(mark)`` stays correct after the ring buffer has evicted older lines
-    (it simply returns fewer lines than were produced, never the wrong ones).
+    The reader thread feeds chunks; tests read lines. Marks are *monotonic line
+    counts*, so ``since(mark)`` stays correct after eviction (it returns fewer
+    lines, never wrong ones).
     """
 
     def __init__(self, maxlen: int = 4000):
@@ -137,19 +110,14 @@ class ConsoleTap:
     def pin(self, pattern, keep: int = 256) -> None:
         """Keep the latest ``keep`` lines matching ``pattern``, past ring eviction.
 
-        ⚠️ The ring buffer EVICTS. A doom-tier run prints far more than
-        ``maxlen`` lines (every resent flash chunk is one), so a check that
-        reads a line from early in the run got nothing back: the boot banner's
-        ``hand:`` line was gone by the time the handedness test ran (rig,
-        2026-10-07), and a ``crash:`` line from early in a long run would let
-        the no-crash test pass on a crash it never saw. ``find_all()`` on a
-        pinned pattern reads the pinned store, so ring eviction cannot hide it.
+        ⚠️ The ring EVICTS: a doom-tier run prints more than ``maxlen`` lines, so
+        the ``hand:`` banner was gone before the handedness test (2026-10-07), and
+        an early ``crash:`` line could be missed. ``find_all()`` on a pinned
+        pattern reads the pinned store.
 
-        The store is BOUNDED on purpose: the tap lives as long as the UI process
-        and rolls across runs, so an unbounded one grows forever. Past ``keep``
-        matches the oldest go, even if the ring still holds them. Both pinned
-        lines print once per boot, so 256 covers far more boots than any run
-        makes. Pin before the lines arrive; pinning again is a no-op."""
+        BOUNDED: the tap lives as long as the UI process. Both pinned lines print
+        once per boot, so 256 is plenty. Pin before the lines arrive; pinning
+        again is a no-op."""
         with self._lock:
             if pattern not in self._pins:
                 self._pins[pattern] = deque(maxlen=keep)
@@ -203,10 +171,8 @@ class ConsoleTap:
                  poll: float = 0.1):
         """Block until a line after ``mark`` matches ``pattern``; return it or None.
 
-        ``pattern`` is a substring or a compiled regex. Returns ``None`` on
-        timeout — callers decide whether that is a failure or merely
-        unconfirmed, because the console is best-effort infrastructure and a
-        missing line must never be conflated with a firmware fault.
+        ``pattern`` is a substring or a compiled regex. ``None`` on timeout; the
+        caller decides whether that is a failure (the console is best-effort).
         """
         deadline = time.monotonic() + timeout
         while True:
@@ -244,12 +210,8 @@ def _matches(pattern, line: str) -> bool:
     return pattern in line
 
 
-# The rig runs one keyboard per process, and a test's signature is
-# ``(raw_hid, log)`` — there is no context object to thread a tap through. So the
-# tap is a module-level singleton the runner feeds and tests read, in the same
-# spirit as a logger. Tests that use it MUST carry ``"needs_console": True`` so
-# they SKIP (rather than silently assert nothing) on a build or a run where the
-# console never came up.
+# Module-level singleton: a test's signature is ``(raw_hid, log)`` with no
+# context object. Tests that read it MUST carry ``"needs_console": True``.
 TAP = ConsoleTap()
 
 

@@ -116,19 +116,15 @@ def emit_log(msg: str) -> None:
 
 
 # ── Stop run ──────────────────────────────────────────────────────────────────
-# The actions that _run_exclusive() starts (Flash, Run Tests, Measure Perf,
-# Measure phase) run in this process, on one worker thread each. "Stop run"
-# sets a flag. The worker thread sees it at its next log line (_stop_point(),
-# called by emit_log) and gets _RunStopped there. The action's own ``finally``
-# blocks then run (GPIO cleanup, HID close), and the worker of _run_exclusive()
+# "Stop run" sets a flag. The worker thread of a _run_exclusive() action sees it
+# at its next log line (_stop_point(), called by emit_log) and gets _RunStopped.
+# The action's ``finally`` blocks run (GPIO cleanup, HID close), and the worker
 # releases the locks.
 #
-# So an action stops at a log line, not in the middle of a call. A command
-# that runs at that moment is waited for: a firmware load through sudo ends by
-# itself, or gets SIGTERM at its time limit and is then waited for without a
-# limit (station/timeouts.py), and run_bounded() keeps an exception of the log
-# until the command has ended. Restore code of the tests is not cut either:
-# station/stop_points.py.
+# A command running at that moment is waited for: a firmware load through sudo
+# ends or gets SIGTERM at its time limit (station/timeouts.py), and
+# run_bounded() holds an exception back until the command has ended. Test
+# restore code is not cut either: station/stop_points.py.
 
 class _RunStopped(BaseException):
     """The user stopped the run. Not an Exception: the ``except Exception``
@@ -325,11 +321,9 @@ if GITHUB_REPO:
 
 
 # ── Self-update status poller ───────────────────────────────────────────────
-# Shows an UPDATE header badge: current / N-behind / updating. The badge is
-# informational + a manual trigger; the *automatic* apply is done out-of-process
-# by polykybd-update.timer → self-update.sh (so it survives the app restart and
-# defers while the rig is busy). This poller just fetches the tracked branch and
-# counts how far behind the checkout is.
+# The UPDATE badge: current / N-behind / updating. The automatic apply is
+# polykybd-update.timer -> self-update.sh, out of process. This poller only
+# fetches the tracked branch and counts how far behind the checkout is.
 
 def _git(*args, timeout=T.GIT_LOCAL_TIMEOUT_S):
     """Run git in the repo root. Returns stdout (stripped) or None on any error,
@@ -365,9 +359,8 @@ def _git_rc(*args, timeout=T.GIT_LOCAL_TIMEOUT_S):
 def _update_status() -> dict:
     """Fetch the tracked branch and report how far HEAD is behind it.
 
-    Returns {state, behind, branch}: 'current' (0 behind), 'behind' (N>0),
-    or 'unknown' (not a git checkout / fetch failed / detached) — mirroring the
-    other badges' graceful-degradation style.
+    Returns {state, behind, branch}: 'current', 'behind' (N>0), or 'unknown'
+    (not a git checkout / fetch failed / detached).
     """
     # Fetch is best-effort; if it fails we still report against the last-known ref.
     _git("fetch", "--quiet", "origin", UPDATE_BRANCH, timeout=T.GIT_FETCH_TIMEOUT_S)
@@ -442,10 +435,8 @@ if (REPO_ROOT / ".git").exists():
 
 
 # ── On-demand runner diagnostics ──────────────────────────────────────────────
-# Streams a full troubleshooting report to the log panel: local runner service /
-# process, GitHub-side registration + labels, queued jobs (and the labels they
-# request), connectivity, then a plain-language verdict. Triggered by the RUNNER
-# badge or the "Diagnose Runner" button.
+# Streams a troubleshooting report to the log panel, ending with a verdict.
+# Triggered by the RUNNER badge or the "Diagnose Runner" button.
 
 def _runner_dir(unit=None):
     """Best-effort location of the actions-runner install (for the .runner check).
@@ -483,9 +474,8 @@ def _diag_local_runner(log) -> dict:
     """Report the local runner systemd service + process. Returns
     {"systemctl": bool, "unit": str|None, "active": bool, "process_running": bool,
      "configured": bool|None, "runner_dir": str|None, "active_secs": float|None}
-    so the verdict can tell "just stopped" (start it) from "Not configured" (must
-    re-register), quote the real install path, and avoid crying "offline!" about a
-    runner that only started seconds ago. configured=None means unknown."""
+    so the verdict can tell "just stopped" from "Not configured" and not report
+    a runner that started seconds ago as offline. configured=None means unknown."""
     info = {"systemctl": bool(shutil.which("systemctl")),
             "unit": None, "active": False, "process_running": False,
             "configured": None, "runner_dir": None, "active_secs": None}
@@ -1388,11 +1378,9 @@ def on_restart_runner(_data=None):
 def _diagnose_unit_start_failure(stderr: str) -> list[str]:
     """Explain why `systemctl start polykybd-update.service` was refused.
 
-    The two causes need opposite fixes, so guessing one is worse than saying
-    nothing: a MISSING UNIT means the rig was provisioned before the self-update
-    units existed (re-run setup.sh — and note the *timer* is missing too, so the
-    rig has not been auto-updating at all), while a sudo refusal means the unit
-    is there but /etc/sudoers.d/polykybd-update isn't.
+    The causes need opposite fixes: a MISSING UNIT means the rig predates the
+    self-update units (re-run setup.sh; the timer is missing too), a sudo refusal
+    means /etc/sudoers.d/polykybd-update is missing.
     """
     s = (stderr or "").lower()
     if "not found" in s or "no such file" in s:
@@ -1413,12 +1401,10 @@ def _diagnose_unit_start_failure(stderr: str) -> list[str]:
 def _update_in_process() -> None:
     """Apply the update from THIS process when the oneshot unit can't be started.
 
-    Runs the same actuator with ``--no-restart`` so the pull finishes while we are
-    still alive, then restarts the station separately. The split is the whole
-    point: letting the script issue its own restart would tear down our cgroup —
-    which is fine *after* the fast-forward, but would kill it mid-pull otherwise.
-    Losing this process to the restart is the expected end state, so everything
-    worth reading is logged before it is issued.
+    Runs the actuator with ``--no-restart`` so the pull finishes while this
+    process lives, then restarts the station separately: a restart from the
+    script would kill its own cgroup mid-pull. Everything is logged before the
+    restart.
     """
     if not UPDATE_SCRIPT.exists():
         emit_log(f"[ui] {UPDATE_SCRIPT} is missing — cannot update from the UI.")
@@ -1441,13 +1427,9 @@ def _update_in_process() -> None:
         emit_log(f"[ui] self-update.sh exited {rc} — not restarting the station.")
         return
 
-    # Exit 0 also means "up to date" or "deferred": the script does not update
-    # while a CI job runs or holds the rig lock. Only a moved HEAD is an applied
-    # update, and only that needs a restart.
-    # The same holds for an install on an unchanged checkout (the script
-    # repaired the dependencies): this process still has the old packages
-    # loaded. The code watch would also see the new install record, but only
-    # at its next check.
+    # Exit 0 also means "up to date" or "deferred" (CI job or rig lock). Only a
+    # moved HEAD, or a new install on the same checkout, needs a restart: this
+    # process still has the old code or packages loaded.
     head_after = _git("rev-parse", "HEAD")
     record_after = ci_sync.installed_requirements(REPO_ROOT)
     installed = bool(record_after) and record_after != record_before
@@ -1731,14 +1713,11 @@ def _drain_control_queue() -> bool:
 
 
 # ── The rig lock file cannot be opened ────────────────────────────────────────
-# Flash, Run Tests, Measure Perf, the queued controls and the self-restart all
-# need var/rig.lock. When the file cannot be opened (an owner other than the
-# service user, a full or read-only card), each refusal writes one log line,
-# and the next line replaces it in the closed log drawer. So the UI also shows
-# a red banner above the tabs (app.js, 'rig_lock'). Every attempt to take the
-# lock sets or clears it, and _control_queue_loop() checks the file every
-# CODE_WATCH_INTERVAL_S, so the banner goes away without a click once the file
-# opens again.
+# Flash, Run Tests, Measure Perf, the queued controls and the self-restart need
+# var/rig.lock. When it cannot be opened (wrong owner, full or read-only card),
+# the UI shows a red banner (app.js, 'rig_lock'), because the log line is easy
+# to miss. Each lock attempt sets or clears it, and _control_queue_loop()
+# re-checks every CODE_WATCH_INTERVAL_S.
 _rig_lock_problem = {"error": ""}
 _rig_lock_problem_lock = threading.Lock()
 
@@ -1841,21 +1820,15 @@ def _dependencies_missing() -> str:
 def _restart_station(busy_log=None) -> str:
     """Restart this service, but never during a run.
 
-    Takes the UI's own run lock and the rig lock first. A run started from the
-    UI holds both, a CI run or self-update.sh holds the rig lock, and a CI job
-    between two of its steps is seen through its Runner.Worker process. Both
-    locks stay held while systemd stops this process, so no run can start in
-    that time.
+    Takes the UI's run lock and the rig lock first (a CI job between steps is
+    seen through its Runner.Worker process). Both stay held while systemd stops
+    this process.
 
-    ``busy_log`` receives the line that says why the rig is in use (default:
-    the log panel).
+    ``busy_log`` receives the "rig in use" line (default: the log panel).
 
-    Returns "busy" (nothing done: the rig is in use, or the rig lock file
-    cannot be opened), "failed" (the restart
-    command did not work), "timeout" (the command ran into its time limit;
-    both locks stay held until systemd has no job for the unit, and a later
-    call may try again), or "restarted" (the command returned; systemd
-    normally ends this process before that)."""
+    Returns "busy" (rig in use, or lock file unopenable), "failed", "timeout"
+    (locks stay held until systemd has no job for the unit; a later call may
+    retry), or "restarted" (systemd normally ends this process first)."""
     log = emit_log
     busy_log = busy_log or emit_log
     why = _rig_in_use() or _dependencies_missing()
@@ -2184,13 +2157,11 @@ def on_update_now(_data=None):
 def _selected_firmware(name) -> str | None:
     """Resolve a UI-selected firmware filename to a real path inside FIRMWARE_DIR.
 
-    The name arrives in a Socket.IO payload, so it is untrusted input. Joining it
-    onto FIRMWARE_DIR directly would let an absolute path or a ``..`` component
-    escape the directory and have the flasher copy some *other* local file onto
-    the keyboard's bootloader drive. So accept a bare filename only, and require
-    it to resolve to an existing file sitting directly in FIRMWARE_DIR.
+    The name is untrusted (Socket.IO payload): an absolute path or ``..`` could
+    make the flasher copy another local file to the bootloader drive. Only a bare
+    filename of an existing file directly in FIRMWARE_DIR is accepted.
 
-    Returns the absolute path, or None if the selection is not acceptable.
+    Returns the absolute path, or None.
     """
     if not isinstance(name, str) or not name or Path(name).name != name:
         return None
@@ -2212,11 +2183,9 @@ _RIG_LOCK = threading.Lock()
 def _run_exclusive(what: str, busy_status: str, body) -> bool:
     """Run ``body()`` on a worker thread while holding the rig lock.
 
-    A second request while one is running is **rejected with a log line, not
-    queued** — on a touch UI a queued run would fire minutes later with the
-    operator long gone, and a double-tap would silently start two. The lock is
-    released in a ``finally`` inside the worker, so every path frees it,
-    exceptions included."""
+    A second request is **rejected with a log line, not queued**: a queued run
+    would fire minutes later on a touch UI. The lock is released in a
+    ``finally`` in the worker."""
     if _ci_job_on_rig():
         emit_log(f"[ui] a CI job is running on the rig — {what} ignored; "
                  "try again when the Runner tab shows it finished")

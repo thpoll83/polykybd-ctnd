@@ -1,31 +1,21 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Flash a profiling firmware, run the performance workloads, report the numbers.
 
-This is the automated replacement for "deploy a build by hand, poke the keyboard,
-copy the ``LoopProf:`` block out of the console". It flashes the pair of
-``POLYKYBD_LOOP_PROFILE`` HIL images, waits for the master to settle using the
-*same* readiness gates the HIL suite uses, then drives each workload inside a
-bounded profiler window (see :mod:`station.perf`) and emits:
-
-* a JSON report (``--json``) — the machine-readable record,
-* a markdown summary (the GitHub Actions job summary, and ``--markdown``),
-* a comparison against a stored baseline, so a regression is visible without
-  anyone remembering last week's numbers.
-
-Run it::
+Flashes the ``POLYKYBD_LOOP_PROFILE`` HIL images, waits with the HIL suite's
+readiness gates, runs each workload in a profiler window (:mod:`station.perf`)
+and emits a JSON report (``--json``), a markdown summary (job summary and
+``--markdown``) and a comparison against a stored baseline::
 
     python -m station.perf_runner --left  fw/…_hil_left.uf2 \\
                                   --right fw/…_hil_right.uf2 \\
                                   --json perf.json --markdown perf.md
 
-``--no-flash`` measures whatever is already on the rig (useful when iterating on
-the harness itself), and ``--update-baseline`` records the run as the new
-reference.
+``--no-flash`` measures what is on the rig; ``--update-baseline`` records the
+run as the new reference.
 
-**Reporting, not gating.** A regression is surfaced loudly but never fails the
-process: these are wall-clock measurements on real hardware sharing a rig with
-other work, and a flaky red check trains people to ignore it. Only a *measurement*
-failure (no profiler in the firmware, device not responding) exits non-zero.
+**Reporting, not gating.** A regression never fails the process: wall-clock
+numbers on a shared rig are noisy, and a flaky red check gets ignored. Only a
+*measurement* failure (no profiler, device not responding) exits non-zero.
 """
 import argparse
 import json
@@ -50,11 +40,9 @@ from .hil_tests import parse_device_caps
 # against a report that means something different.
 REPORT_SCHEMA = 1
 
-# Metrics compared against the baseline. Each entry is
+# Metrics compared against the baseline:
 # (dotted path into the report, human label, unit, higher_is_worse).
-# Deliberately a curated list rather than "every number": the histograms and
-# iteration counts are context for a human reading the report, but they move with
-# workload size and would only add noise to a regression table.
+# Histograms and iteration counts move with workload size and stay out.
 TRACKED_METRICS = [
     ("overlay_plain.worst_iter_ms",       "Overlay burst (plain) — worst iteration",   "ms",   True),
     ("overlay_plain.ovl_wall_ms",         "Overlay burst (plain) — total overlay time", "ms",  True),
@@ -117,11 +105,9 @@ def dig(data: dict, path: str):
 def metric_is_usable(data: dict, path: str) -> bool:
     """False when any section on the way to ``path`` marks itself invalid.
 
-    An app-switch phase whose replay stopped on a NACK, or whose master never
-    answered again, carries ``"valid": False``. Its numbers describe a clipped
-    window, so they must neither be compared nor stored as a baseline. The check
-    walks every ancestor, so a nested section (a transport's ``erase`` window)
-    is out whenever the transport row is.
+    A section with ``"valid": False`` (replay stopped, master never answered)
+    describes a clipped window: never compared nor stored. Every ancestor is
+    checked.
 
     >>> metric_is_usable({"a": {"b": {"valid": False, "x": 1}}}, "a.b.x")
     False
@@ -141,8 +127,7 @@ def metric_is_usable(data: dict, path: str) -> bool:
 def baseline_safe(report: dict) -> dict:
     """A copy of ``report`` without the sections and app-switch phases marked invalid.
 
-    A stored invalid section would make metric_is_usable() skip that metric in
-    every later comparison, so a regression there would never be reported.
+    A stored invalid section would hide that metric from every later comparison.
 
     >>> r = {"app_switch": {"w": {"cold": {"valid": False}, "warm": {"valid": True}}}}
     >>> baseline_safe(r)["app_switch"]
@@ -174,10 +159,8 @@ def baseline_safe(report: dict) -> dict:
 def same_workload(report: dict, baseline: dict, path: str) -> bool:
     """False when the two reports measured ``path`` on different workloads.
 
-    The resource transfer's size is a CLI option (``--resource-kb``). Its share
-    of fixed costs and its chance of a long loop pass move with the size, so a
-    row from a 64 KB run against a 32 KB baseline would read as a change that is
-    not there. The other workloads are fixed by the harness.
+    The resource transfer size is ``--resource-kb``; a different size changes
+    the result. The other workloads are fixed.
 
     >>> same_workload({"resource_transfer": {"hid": {"bytes": 1}}},
     ...               {"resource_transfer": {"hid": {"bytes": 2}}},
@@ -215,10 +198,9 @@ def compare_to_baseline(report: dict, baseline: dict,
                         tolerance_pct: float = DEFAULT_TOLERANCE_PCT) -> list:
     """Diff the tracked metrics against a baseline report.
 
-    Returns one record per comparable metric with a ``verdict`` of ``regression``
-    / ``improvement`` / ``same``. Metrics absent from either side are skipped
-    rather than reported as a change — a newly added measurement must not look
-    like an infinite regression on its first run.
+    One record per comparable metric, ``verdict`` ``regression`` / ``improvement``
+    / ``same``. A metric missing on either side is skipped (a new metric is not
+    an infinite regression).
 
     >>> rep  = {"hid_latency": {"p50": 11.0}}
     >>> base = {"hid_latency": {"p50": 10.0}}
@@ -486,15 +468,11 @@ class PerfRunner:
     def _start_console(self) -> bool:
         """Best-effort HID console capture (needs CONSOLE_ENABLE in the firmware).
 
-        Only the profiler/split-link lines are retained: the console also carries
-        boot chatter and per-key traffic, which would bury the report.
+        Keeps only the profiler/split-link lines.
 
-        ⚠️ A HID console read returns whatever fitted in one report, **not a whole
-        line** — a long `LoopProf:` line arrives split across several reads. So
-        reassemble across chunks and classify only completed lines. Matching the
-        prefix against raw chunks instead drops every continuation fragment and
-        leaves the kept lines truncated mid-word, which is exactly what the first
-        rig run produced (`ovltot wall=0ms b`)."""
+        ⚠️ A HID console read is a report-sized fragment, **not a line**. Reassemble
+        and classify only completed lines; matching raw chunks truncated the first
+        rig run's lines (`ovltot wall=0ms b`)."""
         def sink(msg: str) -> None:
             buf = self._console_pending + msg
             parts = buf.split("\n")
@@ -515,9 +493,7 @@ class PerfRunner:
     def _flush_console(self) -> None:
         """Classify any trailing fragment the firmware never newline-terminated.
 
-        The final summary line can still be sitting in the buffer when the reader
-        stops, so without this the most interesting line is the one that goes
-        missing."""
+        The final summary line can still be in the buffer when the reader stops."""
         pending, self._console_pending = self._console_pending, ""
         if pending:
             self._keep_console_line(pending)
@@ -545,14 +521,10 @@ class PerfRunner:
                 console_started = self._start_console()
                 timing["ready_gate_ok"] = self._runner.wait_for_master_ready()
 
-            # Same sustained-responsiveness gate the HIL suite uses. Without it the
-            # first workload lands inside the master's boot-time busy window and
-            # measures the boot, not the workload.
-            #
-            # Both gates are best-effort: they log and proceed on timeout, so a run
-            # can still be taken inside that busy window. Record their verdicts —
-            # otherwise a polluted run is indistinguishable from a clean one in the
-            # report, and could be committed as a baseline.
+            # The HIL suite's sustained-responsiveness gate, so the first workload
+            # does not measure the boot busy window. Both gates proceed on timeout,
+            # so their verdicts are recorded: a polluted run must not become a
+            # baseline.
             t_settle = time.perf_counter()
             timing["settled"] = self._runner.settle_master()
             timing["settle_s"] = round(time.perf_counter() - t_settle, 1)
@@ -652,10 +624,8 @@ def write_github_summary(markdown: str) -> None:
 def load_baseline(path: str, log=print) -> dict:
     """Load a baseline report, or return {} when there isn't a usable one.
 
-    A missing file is the normal first-run case. A schema mismatch is refused
-    loudly rather than compared: fields with the same name can mean different
-    things across schema versions, and a silently wrong comparison is worse than
-    none."""
+    A missing file is the first-run case. A schema mismatch is refused: same-named
+    fields can mean different things across versions."""
     if not path or not os.path.exists(path):
         return {}
     try:

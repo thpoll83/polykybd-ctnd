@@ -2,59 +2,26 @@
 """Concrete HIL test cases for the PolyKybd test/deploy station.
 
 Each test is a dict ``{"name": str, "fn": callable}``. ``fn`` receives
-``(raw_hid: RawHID, log: Callable[[str], None])`` and returns a bool — True for
-pass, False for fail. Exceptions are caught by the runner and reported as a
-failure, so a test may also simply assert.
+``(raw_hid: RawHID, log: Callable[[str], None])`` and returns a bool. An
+exception counts as a failure.
 
-Tolerating expected changes
----------------------------
-A test dict may carry optional **gate** keys so a check that is *known* to need a
-firmware change which isn't deployed yet does not hard-fail the run:
+Gate keys
+---------
+* ``"min_protocol": N`` — SKIPPED unless GET_ID advertises ``PROTOCOL_VERSION`` >= N.
+* ``"min_fw": "0.8.22"`` — same, on ``FW_VERSION``.
+* ``"xfail": "reason"`` — a failure is XFAIL (tolerated), a pass is XPASS
+  (surfaced so the marker gets removed).
+* ``"needs_console": True`` — the test asserts on console output; a run whose
+  console never came up SKIPs it.
 
-* ``"min_protocol": N`` — the test is SKIPPED (not failed) unless the flashed
-  firmware advertises ``PROTOCOL_VERSION`` >= N in its GET_ID string. It un-skips
-  automatically the moment a firmware reporting >= N is flashed.
-* ``"min_fw": "0.8.22"`` — same idea, gated on ``FW_VERSION`` (for changes not
-  tied to a protocol bump).
-* ``"xfail": "reason"`` — run the test but treat a failure as XFAIL (tolerated)
-  and an unexpected pass as XPASS (surfaced loudly so the marker gets removed).
-  For "details" not visible in GET_ID.
+Only a FAIL fails the run. ``parse_device_caps`` and ``skip_reason`` are pure.
+The runner reads the caps after the fresh-boot test consumed the ``*`` marker.
 
-SKIP / XFAIL / XPASS never fail the overall run — only a genuine FAIL does. The
-device's advertised protocol/fw version is parsed from GET_ID via
-``parse_device_caps`` and the gate decision is in ``skip_reason`` (both pure and
-unit-testable); the runner reads the caps lazily, after the fresh-boot test has
-consumed the one-shot ``*`` marker.
-
-A test dict may also carry ``"needs_console": True`` when it asserts on what the
-firmware *printed* (``station/console_log.py`` taps the QMK HID console). That is
-a property of the RUN, not of the device, so the runner merges it into the caps
-dict; a run whose console never came up SKIPs those tests rather than letting them
-assert nothing and report a green they did not earn.
-
-The suite exercises every Raw HID command that can be checked in a meaningful,
-side-effect-free way on the unattended rig (no human at the keys, no camera, no
-GPIO key-matrix injection): the read-only identity/state
-queries (GET_ID/GET_LANG/GET_LANG_LIST_PACKED/GET_DEFAULT_LAYER), the ACK/NACK
-error and bounds paths (unknown command, the retired ASCII GET_LANG_LIST which
-must now NACK, out-of-range brightness, invalid unicode mode), the state commands
-with a clean round-trip + restore (language, overlay
-flags), and the upload + soak paths that guard documented firmware regressions
-(overlay upload — plain, core1 RLE, the two-packet continuation and ROI — keeping
-the master alive; rapid GET_ID stress; a bridged soak read against the firmware's
-own split-link health counter). Commands that can't be asserted without side
-effects or extra infrastructure are catalogued in ``docs/FUTURE_TESTS.md``
-(host-driven KEYPRESS injects real keystrokes; ENTER_BOOTLOADER ends the session;
-overlay *render* checks need a camera or firmware read-back; SETTING handedness
-needs flash control -- READING it no longer does, see the banner test below). Two checks live in the runner rather than here because they need
-the GPIO or the flashed image: the reboot-persistence power cycle and the
-firmware-update stage+verify.
-
-Run them via the CLI::
+Commands that cannot be checked without side effects are in
+``docs/FUTURE_TESTS.md``. The reboot-persistence power cycle and the
+firmware-update stage+verify are in the runner (they need GPIO or the image).
 
     python -m station.test_runner --left left_hil.uf2 --right right_hil.uf2
-
-See ``docs/FUTURE_TESTS.md`` for the planned-but-not-yet-implemented backlog.
 """
 import os
 import re
@@ -82,10 +49,8 @@ from . import stop_points
 
 # --- Raw HID protocol constants (mirror keyboards/polykybd/lib/hid/hid_com.c
 # and PolyKybdHost's polyhost/device/command_ids.py) ---
-# A command report is: data[0] = 'P' (channel marker), data[1] = command id,
-# data[2..] = payload. Responses echo "P<id><status>...", where status is
-# '.' (ACK) / '!' (NACK), and GET_ID uses '*' instead of '.' on the first
-# exchange after a fresh boot.
+# Request: 'P', command id, payload. Reply: "P<id><status>...", status '.' ACK /
+# '!' NACK; GET_ID answers '*' on the first exchange after a fresh boot.
 POLY_CHANNEL = ord("P")  # 0x50
 
 CMD_GET_ID                  = 6   # device identity string
@@ -148,14 +113,10 @@ CMD_FONTPACK_COMMIT         = 0x52  # verify staged CRC + reload (no reboot); re
 CMD_FONTPACK_STATUS         = 0x53  # reply[3]=present [4]=abi [5..6]=content_version [7]=font_count
 
 # FONTPACK_COMMIT status byte (firmware `hid_fontpack.h` FONTPACK_COMMIT_*).
-# ⚠️ Three-valued since qmk#209 — it is NOT ok-or-'!' any more, and the difference
-# is the whole point of that change: 'R' means the master's finalize REFUSED the
-# image (staged CRC / not a valid PlyF) and re-sending cannot help, while 'L' means
-# the master committed fine — its copy is live and reply[3..4] carries the real
-# content_version — and only the SLAVE's ack was lost on the split link, which is
-# retryable. Collapsing them is exactly the misdiagnosis #209 removed: the field
-# report that started it was "CRC mismatch or the font pack was rejected" for a pack
-# whose CRC was perfect and whose data was already on the keyboard.
+# ⚠️ Three-valued since qmk#209. 'R': the master REFUSED the image (CRC / not
+# PlyF), re-sending cannot help. 'L': the master's copy is live (reply[3..4] has
+# the content_version), only the SLAVE's ack was lost, retryable. Do not
+# collapse them: that gave the false "CRC mismatch" report #209 fixed.
 FONTPACK_COMMIT_OK       = ord('.')   # both halves finalized
 FONTPACK_COMMIT_REJECTED = ord('R')   # master refused the image -> data failure
 FONTPACK_COMMIT_NO_SLAVE = ord('L')   # master live, slave ack lost -> link failure
@@ -165,8 +126,7 @@ FONTPACK_COMMIT_LEGACY   = ord('!')   # pre-#209 firmware: "one of the above"
 def describe_fontpack_commit(reply) -> str:
     """Human-readable diagnosis of a FONTPACK_COMMIT reply, for the FAIL log.
 
-    Pure and total: any shape of reply gets a sentence, because this runs on the
-    failure path where the least useful thing to print is the raw bytes alone.
+    Total: any reply shape gets a sentence.
     """
     if not reply or len(reply) < 3:
         return "no reply (the master never answered COMMIT)"
@@ -190,28 +150,16 @@ FONTPACK_CHUNK_SIZE         = 56    # payload bytes/chunk (matches firmware FW_U
 # FONTPACK_BUNDLE_DOOMWAD/_DOOMPACK and PolyKybdHost hid_fontpack.py.
 DOOMWAD_BUNDLE_ID           = 0x7F
 DOOMPACK_BUNDLE_ID          = 0x7E
-# BEGIN erase-poll cap for a doom slot. The engine-pack slot is ~210 KB / 52
-# sectors, and the deferred erase is paced by these 0.3 s re-polls (the firmware
-# advances it in housekeeping between BEGIN re-polls), so the erase spans ~17
-# polls of wall-clock and readiness (`.`) lags the `erase complete` printf by a
-# further pass or two. On the FW-9 set the doom slot is flashed THREE times in a
-# row (valid / tampered / unsigned), and the 3rd erase drifted past the old
-# 20-attempt (~6 s) cap on qmk#249 — the erase completed but BEGIN still reported
-# `~` at attempt 20, so the test failed at "FONTPACK_BEGIN never became ready"
-# even though nothing was wrong. 60 attempts (~18 s) gives ~3x headroom over the
-# observed ~20 without masking a real hang (a genuinely stuck erase never logs
-# `erase complete` and still fails, just later). Only the doom slot needs this;
-# the font-pack wipe flashes a 32-byte empty pack (1-sector erase) and keeps 20.
+# BEGIN erase-poll cap for a doom slot. The ~210 KB / 52-sector erase advances
+# between 0.3 s re-polls and spans ~17-20 polls. The FW-9 set flashes the slot
+# three times in a row, and on qmk#249 the 3rd erase passed the old 20-attempt
+# cap while healthy. 60 (~18 s) gives ~3x headroom; a stuck erase still fails.
+# The font-pack wipe (1-sector erase) keeps 20.
 DOOM_BEGIN_ERASE_ATTEMPTS   = 60
-# ...but that big budget is ONLY for the erase-busy (`~`) path, which is cheap
-# (~0.3 s/poll). A NO-reply is the dead/hung-keyboard signal, and it is
-# EXPENSIVE: raw.send() already retries attempts×timeout_ms internally (3×15 s
-# here) before returning None, so one no-reply outer iteration is ~45 s. Sharing
-# the 60-cap across both would let a dead board stall ONE flash for ~45 min
-# before failing (was ~15 min at 20) — 3x slower HIL diagnostics (Greptile,
-# ctnd#81). So consecutive no-replies get their own tight cap and fail fast
-# (~2 min); a `~` in between means the erase is progressing, so it resets the
-# counter — an occasional dropped reply on a healthy-but-flaky link is tolerated.
+# The 60 budget is for the cheap `~` (erase busy) path only. A NO-reply costs
+# ~45 s (send() retries 3x15 s), so a shared cap would stall a dead board ~45 min
+# (Greptile, ctnd#81). Consecutive no-replies fail after 3 (~2 min); a `~` in
+# between resets the count.
 DOOM_BEGIN_NO_REPLY_MAX     = 3
 
 # VIA "reset dynamic keymap" report (bare command id, NOT a 'P' command — see
@@ -223,17 +171,12 @@ ACK        = ord(".")
 NACK       = ord("!")
 
 # --- suite tiers --------------------------------------------------------------
-# Most checks are cheap (a report or two) and run on every PR. A few are slow by
-# nature — they wait out a 10 s idle fade, a 14 s animation, a 450-frame link
-# soak, or a power cycle — and together they add most of a minute to a run that
-# gates every push. Those carry ``"tier": TIER_EXTENDED`` and only run when the
-# run ASKS for them (``test_runner --extended``, the CI label, or the touch UI's
-# Extended toggle), so the default gate stays fast and the deep checks are there
-# for a release or a change big enough to want them.
+# Slow checks (10 s idle fade, 14 s animation, 450-frame link soak, power cycle)
+# carry ``"tier": TIER_EXTENDED`` and run only when asked (``--extended``, the CI
+# label, the UI toggle).
 #
-# ⚠️ Tier is about COST, not importance: an extended test is one that is slow or
-# disruptive, never one that is flaky or unproven. Anything unreliable belongs in
-# ``docs/FUTURE_TESTS.md`` until it is trustworthy, not in a tier nobody runs.
+# ⚠️ Tier is about COST, not importance: extended means slow or disruptive, never
+# flaky. Unreliable checks go to ``docs/FUTURE_TESTS.md``.
 TIER_DEFAULT  = "default"
 TIER_EXTENDED = "extended"
 # A THIRD opt-in tier, separate from EXTENDED, for the signed-DOOM-pack checks
@@ -285,10 +228,8 @@ OVERLAY_MAP_BAD_WIDTHS  = (7, 17)
 OVERLAY_MAPPING_RESET_BITS = (1 << 7) | (1 << 6)
 
 # Compressed-overlay packet framing (config.h COMPRESSED_START / COMPRESSED_MAX).
-# The first packet (cmd 16) carries keycode+modifier after the 2-byte header, so
-# only 60 payload bytes fit; a continuation (cmd 17) has no such prefix and
-# carries 62. A stream longer than COMPRESSED_START is what forces cmd 17 to be
-# used at all — see test_compressed_overlay_two_packets.
+# cmd 16 carries keycode+modifier, so 60 payload bytes; cmd 17 carries 62. Only a
+# stream longer than COMPRESSED_START uses cmd 17.
 COMPRESSED_START     = 60
 COMPRESSED_MAX       = 62
 # ROI packet framing (config.h ROI_START / ROI_MAX). The first packet (cmd 18)
@@ -333,20 +274,16 @@ LINK_SUMMARY_TIMEOUT_S = 30.0
 
 
 # --- device capability gate ---------------------------------------------------
-# The firmware's GET_ID reply (cmd 6) names the board, firmware version and
-# protocol version, e.g. the text after the "P\x06." header reads
-#   "Split72 0.8.21 P2 HW1 "
-# (see keyboards/polykybd/lib/hid/hid_com.c: name = "P\x06.Split72 " FW_VERSION
-#  " P" STR(PROTOCOL_VERSION) " HW" STR(DEVICE_VER) " "). That advertised version
-# is the "has the update landed yet?" signal the per-test gate keys read.
+# GET_ID text after the "P\x06." header, e.g. "Split72 0.8.21 P2 HW1 "
+# (hid_com.c: "P\x06.Split72 " FW_VERSION " P" STR(PROTOCOL_VERSION) " HW" ...).
+# The gate keys read these versions.
 _CAPS_RE = re.compile(r"Split72\s+(?P<fw>\S+)\s+P(?P<proto>\d+)")
 
 
 def parse_device_caps(identity: str) -> dict:
-    """Extract ``{'fw': '0.8.21', 'protocol': 2}`` from a GET_ID identity string
-    (the text *after* the ``P\\x06.`` header). Returns ``{}`` if it doesn't match
-    — e.g. an older firmware that didn't advertise a ``P<n>`` token — so the gate
-    can fall back to running the test rather than skipping on an unparsable line.
+    """Extract ``{'fw': '0.8.21', 'protocol': 2}`` from a GET_ID identity string.
+
+    Returns ``{}`` on no match, so the gate runs the test rather than skipping.
     """
     m = _CAPS_RE.search(identity or "")
     if not m:
@@ -371,10 +308,8 @@ def skip_reason(test: dict, caps: dict):
     """Return a human-readable reason to SKIP ``test`` given the device ``caps``
     (from ``parse_device_caps``), or ``None`` to run it.
 
-    A gate only skips when the device *positively* reports a version below the
-    requirement. If ``caps`` is empty (GET_ID unreadable/unparsable) the gate
-    declines to skip — better to run the test and surface a real failure than to
-    hide it behind an unverifiable gate.
+    Skips only when the device positively reports a lower version. Empty
+    ``caps`` runs the test.
     """
     min_proto = test.get("min_protocol")
     dev_proto = caps.get("protocol")
@@ -389,13 +324,9 @@ def skip_reason(test: dict, caps: dict):
     dev_fw = caps.get("fw")
     if min_fw and dev_fw and _ver_tuple(dev_fw) < _ver_tuple(min_fw):
         return f"needs firmware >= {min_fw}, device reports {dev_fw}"
-    # A test that asserts on firmware console output can only do so when the
-    # console actually came up (CONSOLE_ENABLE in the build, and the interface
-    # opened this run). SKIP rather than run it: without console lines such a test
-    # would assert nothing and report a green it did not earn — the "reads as
-    # coverage" failure this whole gate mechanism exists to avoid. Only skip on a
-    # POSITIVE False, so a caps dict that never learned about the console (an older
-    # runner, a unit test) runs the test as before.
+    # A console test without a live console would assert nothing and report a
+    # green it did not earn. Skip only on a POSITIVE False, so caps that never
+    # learned about the console (older runner, unit test) still run it.
     if test.get("needs_console") and caps.get("console") is False:
         return "needs the QMK HID console, which did not come up this run"
     # Cost gate (see TIER_EXTENDED). Unlike the version gates this one is
@@ -411,10 +342,8 @@ def skip_reason(test: dict, caps: dict):
     if test.get("tier") == TIER_TUTORIAL and not caps.get("tutorial"):
         return "tutorial suite — re-run with --tutorial on POLYKYBD_DEBUG images (or the hil-tutorial label)"
     # Rig-side gate: a callable answering "why can this test not run HERE", or
-    # None. For checks that need something a push cannot provision (a device
-    # node, a group, a sudoers grant): SKIP while it is absent, never FAIL
-    # (CLAUDE.md § Security, ctnd#116). Evaluated last, so a cheaper gate above
-    # still wins the reason.
+    # None. For what a push cannot provision (device node, group, sudoers grant):
+    # SKIP, never FAIL (CLAUDE.md § Security, ctnd#116). Evaluated last.
     skip_if = test.get("skip_if")
     if callable(skip_if):
         reason = skip_if()
@@ -426,12 +355,8 @@ def skip_reason(test: dict, caps: dict):
 def _rle_compress(byte_stream: bytes) -> bytes:
     """MSB-first bit run-length encoder.
 
-    Produces a stream the firmware's ``rle_decompress`` accepts (same scheme as
-    PolyKybdHost ``rle_util.rle_compress``): a run is one byte whose high bit is
-    the run's value and whose low 7 bits are the length (1..127); longer runs
-    repeat. Zero-length runs are skipped, so every emitted byte is a real 1..127
-    run. Used to build a valid compressed overlay for the core1 liveness guard
-    without depending on PolyKybdHost.
+    Same scheme as PolyKybdHost ``rle_util.rle_compress``: one byte per run, high
+    bit = value, low 7 bits = length 1..127; longer runs repeat.
     """
     out = bytearray()
     current = 0x00
@@ -489,11 +414,10 @@ def _reply_text(response) -> str:
 
 
 def parse_fontpack_versions(response):
-    """Decode the per-bundle font-pack version block a GET_ID reply carries on
-    PROTOCOL_VERSION >= 6: AFTER the NUL-terminated id string,
-    ``['V'][count][u16 little-endian content_version x count]`` in bundle-slot
-    order. Returns ``{slot: content_version}`` or ``None`` if absent/malformed
-    (pre-v6 firmware has no block). Pure — unit-testable without hardware."""
+    """Decode the font-pack version block of a GET_ID reply (PROTOCOL_VERSION >= 6).
+
+    After the NUL-terminated id: ``['V'][count][u16 LE content_version x count]``.
+    Returns ``{slot: content_version}`` or ``None`` if absent/malformed. Pure."""
     raw = bytes(response)
     nul = raw.find(b"\x00", 3)               # id string starts after the 3-byte header
     if nul < 0:
@@ -509,11 +433,10 @@ def parse_fontpack_versions(response):
 
 
 def _master_alive(raw: RawHID, log: Callable[[str], None], attempts: int = 3) -> bool:
-    """GET_ID with a few retries. After an upload (or any EEPROM/refresh command)
-    the master finishes an EEPROM write + a full keycap display refresh on its
-    main loop and briefly stops servicing HID — long enough to miss a single
-    GET_ID. Retrying tolerates that transient busy window; a genuine hang (e.g. a
-    core1 wedge) still fails every attempt."""
+    """GET_ID with a few retries.
+
+    After an upload the master briefly stops servicing HID (EEPROM write + keycap
+    refresh). A real hang still fails every attempt."""
     for i in range(attempts):
         resp = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]))
         if _resp_ok(resp, CMD_GET_ID, log, expect_status=None):
@@ -527,11 +450,10 @@ def _master_alive(raw: RawHID, log: Callable[[str], None], attempts: int = 3) ->
 def _send_with_retry(raw: RawHID, request: bytes, cmd: int,
                      log: Callable[[str], None], attempts: int = 3,
                      expect_status=None):
-    """Send a 'P<cmd>' query up to `attempts` times, returning the first reply
-    that passes _resp_ok. An EEPROM-writing command (CHANGE_LANG -> save_user_latin
-    + slave lang sync) can leave the master briefly unable to answer; retrying
-    tolerates that window the way _master_alive() does for uploads. A genuine hang
-    still fails every attempt. Returns the last reply (caller logs the failure)."""
+    """Send a 'P<cmd>' query up to `attempts` times; return the first reply that
+    passes _resp_ok, else the last reply.
+
+    CHANGE_LANG's EEPROM write and slave sync can leave the master briefly deaf."""
     resp = None
     for i in range(attempts):
         resp = raw.send(request)
@@ -549,12 +471,9 @@ def _send_with_retry(raw: RawHID, request: bytes, cmd: int,
 def test_single_master_enumerates(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Exactly one half presents a Raw HID interface (the master).
 
-    This is the headline assertion for the POLYKYBD_HIL firmware build. On the
-    rig both halves are USB-powered, so stock VBUS-based master detection makes
-    *both* enumerate as master. The HIL build forces left=master/right=slave by
-    handedness and has the slave usb_disconnect(), leaving a single Raw HID
-    interface. Zero interfaces = neither half came up as master (or USB/flash
-    failed); two = the force-master override did not take effect.
+    Both rig halves have VBUS, so stock detection makes both master. The HIL build
+    forces the role and the slave calls usb_disconnect(). Zero = no master (or
+    USB/flash failed); two = the force-master override did not work.
     """
     interfaces = enumerate_raw_interfaces()
     count = len(interfaces)
@@ -572,11 +491,9 @@ def test_single_master_enumerates(raw: RawHID, log: Callable[[str], None]) -> bo
 def test_usb_midi_send_only(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The master presents one send-only USB MIDI function (firmware 1.13.0+).
 
-    An AudioControl interface with no endpoints and a MIDIStreaming interface
-    with one bulk IN endpoint (``station/usb_midi.py``). A missing function means the
-    build lost ``MIDI_ENABLE`` (every rig image is the DOOM_PACK flavour, which
-    has MIDI; only the DOOM monolith leaves it out). An OUT endpoint means it
-    lost ``MIDI_SEND_ONLY``. Reads sysfs only, no HID traffic.
+    AudioControl with no endpoints, MIDIStreaming with one bulk IN endpoint
+    (``station/usb_midi.py``). Missing = ``MIDI_ENABLE`` lost (only the DOOM
+    monolith omits it); an OUT endpoint = ``MIDI_SEND_ONLY`` lost. sysfs only.
     """
     devices = usb_midi.keyboard_devices()
     log(f"  keyboard USB devices: {', '.join(os.path.basename(d) for d in devices) or 'none'}")
@@ -599,21 +516,13 @@ def test_usb_midi_send_only(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_fresh_boot_marker(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The first GET_ID after a flash reports a fresh boot ('*'), the next ACKs.
 
-    The firmware sets ``s_fresh_boot`` on boot and clears it after the first
-    GET_ID, so the host can tell a real reflash from a stale enumeration left
-    over from a previous run even when USB never dropped. This must therefore be
-    the *first* GET_ID the suite sends — it runs before ``raw HID GET_ID`` in
-    TESTS, and consumes the marker, which is why the later test accepts a plain
-    ACK. A first byte of '.' here means the master was already queried (or not
-    actually reflashed) before the suite started.
+    ``s_fresh_boot`` is cleared by the first GET_ID, so this must be the first
+    GET_ID of the suite. A '.' here means the master was queried earlier or not
+    reflashed.
     """
     # ⚠️ attempts=1 — this send() must NOT retry (see docs/HIL_SUITE_NOTES.md).
-    # GET_ID is not idempotent: it consumes the one-shot fresh-boot marker. If
-    # the reply to the first write is dropped, the firmware has *already* cleared
-    # the marker, so send()'s retry re-issues GET_ID and gets a perfectly correct
-    # '.' — which this test would then report as wrong data, failing the run for
-    # a lost reply. Keeping it single-attempt leaves a dropped reply a *timeout*,
-    # which the runner classifies as a non-failing WARN (see test_runner.py).
+    # The first write already cleared the marker; a retry gets '.' and the test
+    # reports wrong data. Single-attempt leaves a lost reply a timeout (WARN).
     first = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]), attempts=1)
     log(f"GET_ID #1: {first!r}")
     if not _resp_ok(first, CMD_GET_ID, log, expect_status=None):
@@ -633,10 +542,7 @@ def test_fresh_boot_marker(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_get_id(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The master answers GET_ID with a well-formed Split72 identity string.
 
-    Sends ``P\\x06`` and expects a reply that echoes the channel + command id,
-    carries an ACK ('.') or fresh-boot ('*') status byte, and names the board.
-    Proves the surviving master is not just enumerated but actually servicing
-    the Raw HID command dispatcher.
+    Expects the echoed channel + command id, status '.' or '*', and the board name.
     """
     response = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]))
     log(f"GET_ID response: {response!r}")
@@ -664,11 +570,8 @@ def test_get_id(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_fontpack_version_block(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_ID (v6+) appends a per-bundle font-pack version block after the id string.
 
-    Validates the ``['V'][count][u16 x count]`` block is present and well-formed:
-    a plausible bundle count with contiguous slot ids 0..count-1. The host reads
-    these per-bundle ``content_version``s and flashes only the bundles the
-    keyboard is missing or behind on, so a malformed/absent block on v6 firmware
-    would silently disable per-bundle font flashing. Read-only.
+    The block must be well-formed with slot ids 0..count-1. The host flashes only
+    missing or older bundles from it, so a bad block disables per-bundle flashing.
     """
     response = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]))
     log(f"GET_ID response: {response!r}")
@@ -693,9 +596,7 @@ def test_fontpack_version_block(raw: RawHID, log: Callable[[str], None]) -> bool
 def test_get_lang(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_LANG (cmd 7) returns the current language as a well-formed code.
 
-    Read-only. The firmware answers ``P\\x07.<llCC>`` (e.g. ``enUS``) for a
-    known language, or ``P\\x07!`` if the stored language is somehow invalid.
-    Asserts the ACK and the two-lowercase-two-uppercase code shape.
+    Expects ``P\\x07.<llCC>`` (e.g. ``enUS``).
     """
     response = raw.send(bytes([POLY_CHANNEL, CMD_GET_LANG]))
     log(f"GET_LANG response: {response!r}")
@@ -713,31 +614,15 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
                             attempts: int = 3):
     """Read GET_LANG_LIST_PACKED (cmd 27) and decode it to a list of 'llCC' codes.
 
-    The list is a count byte + two ISO index bytes per language, possibly split
-    across several reports; the leading count makes the total length deterministic
-    (no reliance on a read timeout). Decodes via the shared frozen
-    station/iso_lang_country.py table. The payload is binary, so reports are
-    reassembled by raw byte slices, not text decoding. Returns the list of codes
-    (empty if the firmware reports zero languages), or None on any protocol /
-    decoding failure (already logged).
+    Count byte + two ISO index bytes per language, over several reports, decoded
+    with station/iso_lang_country.py. Returns the codes, or None on failure
+    (already logged).
 
-    This is the **largest** reply the rig reads — it now spans ~6+ reports and
-    grows with every language batch (NUM_LANG). ``send_and_read_all`` (unlike
-    ``send``) has no built-in retry and ends the read on the first empty
-    inter-packet gap, so a stall in the master's main loop can truncate the read
-    or miss the first packet. That stall is a *timing* artifact, not a link
-    problem: the rig uses the same clean full-duplex two-wire split link as a
-    shipping keyboard, but it fires this query inside the master's boot-time busy
-    window (the initial 72-keycap render + split-sync to the just-booted slave) —
-    something a human user never triggers. The proven host reader handles the same
-    list reliably; the only reason the rig needs more is that it has no outer
-    retry loop (the host re-enumerates on its next 1 s reconnect probe). So give
-    it room: longer first-/inter-packet timeouts than the defaults, and — because
-    the count byte tells us the exact expected length — **retry the whole
-    exchange** (fresh handle each time) when it comes back empty or short, rather
-    than failing on a single slow transfer. A *complete* payload that won't decode
-    (bad index) is a real table fault, not a timing blip, so that fails
-    immediately without burning the retries."""
+    The largest reply the rig reads (~6+ reports). ``send_and_read_all`` has no
+    retry and stops at the first empty gap, and the rig sends this inside the
+    master's boot-time busy window. So: longer timeouts, and the whole exchange
+    is retried (fresh handle) when the payload is empty or short. A complete
+    payload that does not decode fails at once."""
     last_err = "no packed-list packets received"
     for attempt in range(max(1, attempts)):
         packets = raw.send_and_read_all(
@@ -793,11 +678,8 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
 def test_legacy_lang_list_nacked(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_LANG_LIST (cmd 8, the legacy ASCII list) was RETIRED in protocol v2.
 
-    The firmware now answers a single ``P\\x08!`` NACK; hosts must use the packed
-    GET_LANG_LIST_PACKED (cmd 27) instead. This is the regression guard against the
-    old multi-packet ASCII table coming back: an ACK ('.') here means the board is
-    running pre-v2 firmware (or cmd 8 was un-retired), which is a failure on a v2
-    rig. Exactly one report is expected — the NACK.
+    Exactly one ``P\\x08!`` NACK is expected; an ACK means pre-v2 firmware or cmd 8
+    came back.
     """
     resp = raw.send(bytes([POLY_CHANNEL, CMD_GET_LANG_LIST]))
     log(f"GET_LANG_LIST (legacy ASCII) response: {resp!r}")
@@ -812,11 +694,10 @@ def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
     """LANG_SET (cmd 53, protocol v46): the language set the host looks up instead of
     reading cmd 27.
 
-    Op 0 gives the set version, a CRC32 of the built-in codes, their count and the user
-    slots' codes; op 1 pages the codes, 14 per report. The paged codes must equal the
-    cmd 27 list (built-ins first, then the slot codes), and their CRC32 must equal the
-    one op 0 reports: a host trusts that CRC to use its own copy of the list. Op 1 at or
-    past the count, and an unknown op, must NACK.
+    Op 0: set version, CRC32 of the built-in codes, count, user slot codes. Op 1
+    pages the codes, 14 per report. The pages must equal the cmd 27 list and their
+    CRC32 must match op 0 (a host trusts it). Op 1 past the count and an unknown op
+    must NACK.
     """
     import zlib
     info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
@@ -889,11 +770,10 @@ def _lang_tag(raw9: bytes):
 def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Language tags (cmd 53 ops 2 and 3, protocol v47).
 
-    Op 3 is op 0 with a CRC32 of the 9-byte tags and 9-byte slot tags; op 2 pages the
-    built-in tags, 6 per report. Every tag must parse, name the same country as its
-    4-character code, and the same language unless the tag's language has 3 letters
-    (a private 2-letter code such as hwUS has haw-US). The tags' CRC32 must equal the
-    one op 3 reports. Op 2 at the count must NACK.
+    Op 3 = op 0 with a CRC32 of the 9-byte tags; op 2 pages tags, 6 per report.
+    Each tag must name the same country as its code, and the same language unless
+    it has 3 letters (hwUS -> haw-US). The CRC32 must match. Op 2 at the count
+    must NACK.
     """
     import zlib
     info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
@@ -963,13 +843,8 @@ def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_enumerate_languages_packed(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_LANG_LIST_PACKED (cmd 27) — the ONLY language-list command in protocol v2.
 
-    Reads the compact list (count byte + 2 ISO index bytes per language across
-    reports) and decodes it via the shared frozen station/iso_lang_country.py table,
-    then validates it stands on its own — the ASCII GET_LANG_LIST it used to be
-    cross-checked against is retired (see test_legacy_lang_list_nacked). Asserts a
-    positive count that matches the decoded length (done in the helper), every code
-    in canonical 'llCC' form, the staple locales present, and the board's current
-    language (cmd 7) appearing in the list. Guards against index drift between the
+    Asserts a positive count, canonical 'llCC' codes, the staple locales, and the
+    current language (cmd 7) in the list. Guards against index drift between the
     firmware table and the rig's frozen copy.
     """
     codes = _read_packed_lang_codes(raw, log)
@@ -1001,9 +876,7 @@ def test_enumerate_languages_packed(raw: RawHID, log: Callable[[str], None]) -> 
 def test_get_default_layer(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_DEFAULT_LAYER (cmd 22) returns a plausible default-layer index.
 
-    Read-only. Reply is ``P\\x16.`` followed by the layer byte. Asserts the ACK,
-    that the payload byte is present, and that it is below the configured layer
-    count (a wild value would point at an uninitialised/garbage read).
+    The layer byte must be below the configured layer count.
     """
     response = raw.send(bytes([POLY_CHANNEL, CMD_GET_DEFAULT_LAYER]))
     log(f"GET_DEFAULT_LAYER response: {response!r}")
@@ -1023,18 +896,11 @@ def test_get_default_layer(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_reset_keymap(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The VIA reset-dynamic-keymap report (0x06) resets the keymap, master live.
 
-    A UF2/HID flash does not erase the keyboard's wear-leveled EEPROM, so a
-    dynamic keymap stored under an older firmware whose layer layout differs
-    survives the update. The VIA reset report clears it back to the compiled
-    defaults on both halves (the firmware routes data[0]==0x06 to
-    legacy_command_kb -> dynamic_keymap_reset(), bridges the reset to the slave,
-    and echoes the request — there is no "P<cmd>." ACK). The reset triggers a
-    display refresh + a split-sync to the slave, so this also guards that the
-    master keeps servicing HID afterwards (the same busy-window class as the
-    brightness/overlay paths). Resetting to firmware defaults is the desired
-    clean state on a freshly-flashed board, so running it in the suite leaves the
-    rig in a good state rather than a dirty one — and is exactly what the runner
-    does before the suite (see TestRunner._reset_keymap).
+    A flash keeps the EEPROM, so a keymap from an older layer layout survives.
+    0x06 resets both halves (bridged) and echoes the request (no "P<cmd>." ACK).
+    The reset refreshes the display and syncs the slave, so the master must still
+    answer afterwards. The runner does the same before the suite
+    (TestRunner._reset_keymap).
     """
     response = raw.send(bytes([VIA_DYNAMIC_KEYMAP_RESET]))
     log(f"VIA keymap-reset response: {response!r}")
@@ -1055,10 +921,7 @@ def test_reset_keymap(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_unknown_command_nacks(raw: RawHID, log: Callable[[str], None]) -> bool:
     """An unrecognised PolyKybd command id is NACKed, not silently dropped.
 
-    Sends ``P\\x7e`` (0x7E — outside the defined cmd range 6..26 and the
-    firmware-update range 0x40..0x44). The dispatcher's default case sets the
-    status byte to '!' and echoes the report back unchanged otherwise. Confirms
-    the error path and that the master keeps servicing HID for unknown input.
+    0x7E is not a defined command id.
     """
     unknown = 0x7E
     response = raw.send(bytes([POLY_CHANNEL, unknown]))
@@ -1078,14 +941,9 @@ def test_unknown_command_nacks(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_set_brightness(raw: RawHID, log: Callable[[str], None]) -> bool:
     """SET_BRIGHTNESS (cmd 13) accepts a valid level and rejects out-of-range.
 
-    Sends FULL_BRIGHT (valid, expect ACK) then FULL_BRIGHT+5 (out of range,
-    expect NACK — the firmware refuses and changes nothing). Then re-queries
-    GET_ID: the contrast write is deferred to housekeeping, and this is the
-    command class behind the "brightness key wedges the slave" bug, so the
-    master must still answer afterwards. Leaves the rig at full brightness (no
-    read-back command exists to restore the prior value; full bright is the
-    sensible default for a freshly-flashed board and a key press/reboot also
-    restores the saved value).
+    FULL_BRIGHT must ACK, FULL_BRIGHT+5 must NACK, and GET_ID must answer after
+    (the "brightness key wedges the slave" bug class). Leaves the rig at full
+    brightness: there is no read-back to restore.
     """
     ok = raw.send(bytes([POLY_CHANNEL, CMD_SET_BRIGHTNESS, FULL_BRIGHT]))
     log(f"set brightness {FULL_BRIGHT} -> {ok!r}")
@@ -1104,8 +962,7 @@ def test_set_brightness(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_set_unicode_mode(raw: RawHID, log: Callable[[str], None]) -> bool:
     """SET_UNICODE_MODE (cmd 20) accepts a valid mode and rejects an invalid one.
 
-    Sets mode 0 (Linux) — valid *and* correct for the Linux rig, expect ACK —
-    then 0xFF (invalid, expect NACK; the default case changes nothing).
+    Mode 0 (Linux, right for the rig) must ACK; 0xFF must NACK.
     """
     ok = raw.send(bytes([POLY_CHANNEL, CMD_SET_UNICODE_MODE, 0]))
     log(f"set unicode mode 0 (Linux) -> {ok!r}")
@@ -1121,14 +978,9 @@ def test_set_unicode_mode(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_set_brightness_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
     """SET_BRIGHTNESS flags byte (protocol v5): VOLATILE / AUTO_ON / AUTO_OFF.
 
-    There is no brightness or auto-mode read-back command, so this validates the
-    command class rather than a state round-trip: the firmware must ACK each flag
-    combination, still bounds-check the level even with flags present, and keep
-    the master responsive afterwards (cmd 13 is the path behind the "brightness
-    key wedges the slave" bug). Engages host-auto with a volatile value, then
-    leaves auto mode, and finishes with a plain full-bright set so the rig is
-    left at full brightness with auto mode OFF — the same read-back-free clean
-    state test_set_brightness targets.
+    No read-back exists, so: each flag combination ACKs, the level is still
+    bounds-checked, and the master stays responsive. Ends at full brightness with
+    auto mode OFF.
     """
     # Engage auto mode + push a volatile (daylight) value — expect ACK.
     on = raw.send(bytes([POLY_CHANNEL, CMD_SET_BRIGHTNESS, 30, BR_FLAG_VOLATILE | BR_FLAG_AUTO_ON]))
@@ -1159,9 +1011,7 @@ def test_set_brightness_flags(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_idle_wake(raw: RawHID, log: Callable[[str], None]) -> bool:
     """IDLE_STATE (cmd 15) "stop idle" wakes/refreshes the display and ACKs.
 
-    Byte 0 = stop idle (the safe direction — it wakes the panels rather than
-    fading them out, and the runner blanks them again after a passing run).
-    Asserts the ``P\\x0f.`` ACK; exercises the idle-wake path end to end.
+    Stop is the safe direction; the runner blanks the panels after a passing run.
     """
     response = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STATE, 0]))
     log(f"idle-state stop (wake) -> {response!r}")
@@ -1169,11 +1019,8 @@ def test_idle_wake(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 # --- Overlays back on after a suspend (firmware fix of 2026-11-16) --------------
-#
-# poly_suspend() (the 20 min turn-off, USB suspend and host display-off, cmd 24)
-# clears DISPLAY_OVERLAYS. Before the fix no wake set it again, so a game that kept
-# the focus showed plain legends after the keyboard woke. The fix remembers the bit
-# and a wake prints this ungated line when it turns the overlays back on.
+# poly_suspend() clears DISPLAY_OVERLAYS. The fix remembers the bit, and a wake
+# prints this ungated line when it turns the overlays back on.
 CMD_DISPLAY_OFF                   = 24     # HID cmd 24: poly_suspend() + EEPROM flush
 OVERLAYS_BACK_LINE                = "Wake: overlays back on"
 OVERLAYS_BACK_MIN_FW              = "1.13.8"   # the FW_VERSION the fix merged as
@@ -1208,12 +1055,9 @@ def test_overlays_back_after_suspend(raw: RawHID, log: Callable[[str], None]) ->
     """A wake turns the app overlays back on that a suspend turned off, and keeps
     them off when the host turned them off meanwhile. ``needs_console``.
 
-    cmd 24 runs the same poly_suspend() as the firmware's 20 min turn-off and USB
-    suspend, so this is the user's case without the 20 minutes. The rig has no
-    camera and no command reads the overlay flags back, so the console line is the
-    only observable. The first case is the positive control: its line proves the
-    console is live when the second case measures a silence. Cleanup in a finally:
-    overlays off (the rig's resting state) and the panels awake.
+    cmd 24 runs the same poly_suspend() as the 20 min turn-off. The console line is
+    the only observable. The first case is the positive control for the second
+    case's silence. Cleanup: overlays off, panels awake.
     """
     passed = False
     try:
@@ -1263,10 +1107,8 @@ def test_overlays_back_after_suspend(raw: RawHID, log: Callable[[str], None]) ->
 def test_idle_style_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """IDLE_STYLE (cmd 28, protocol v4+) get/set round-trip + invalid NACK.
 
-    Reads the current style (query byte 0xFF), sets JITTER (1) and reads it
-    back, then restores the original value. An out-of-range style (0xFE, not the
-    0xFF query sentinel) must NACK. The style write is deferred to the EEPROM
-    flush, so the live state is what we read back here.
+    Query 0xFF, set JITTER (1), read back, restore. 0xFE must NACK. The live
+    state reads back (EEPROM write is deferred).
     """
     cur = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STYLE, 0xFF]))
     log(f"idle-style query -> {cur!r}")
@@ -1304,13 +1146,10 @@ def test_idle_style_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_glyph_script_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GLYPH_SCRIPT (cmd 30, protocol v9+) get/set round-trip.
 
-    Reads the current script (query byte 0xFF), sets TENGWAR (1) and reads it
-    back, then restores the original value. The write is deferred to the EEPROM
-    flush, so the live state is what we read back here. Selecting a script does
-    NOT require the fantasy font-pack bundle to be present — the firmware just
-    falls back to Latin legends when a glyph is missing — so this round-trip is
-    pack-agnostic. (No invalid-index NACK check here: from v10 the firmware
-    accepts any index and degrades gracefully — see test_glyph_script_expansion.)
+    Query 0xFF, set TENGWAR (1), read back, restore. The write is deferred to the
+    EEPROM flush, so the live state reads back. Pack-agnostic: a missing glyph
+    falls back to Latin. No NACK check: v10+ accepts any index (see
+    test_glyph_script_expansion).
     """
     cur = raw.send(bytes([POLY_CHANNEL, CMD_GLYPH_SCRIPT, 0xFF]))
     log(f"glyph-script query -> {cur!r}")
@@ -1346,14 +1185,10 @@ def test_glyph_script_round_trip(raw: RawHID, log: Callable[[str], None]) -> boo
 def test_glyph_script_expansion(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Protocol v10 open-ended glyph-script index (cmd 30).
 
-    v10 turns the glyph script into an OPEN-ENDED INDEX: it added 9 scripts
-    (runes, Aurebesh, SGA, Cirth, IBM VGA, C64, Amiga, APL, Braille; values 2..10)
-    AND made the firmware accept ANY index 0..0xFE — one it can't render just falls
-    back to the normal legend instead of NACKing, so new font faces never need a
-    protocol bump. This walks a few known scripts (incl. the max, C64KEYS=11), then
-    sets a deliberately-unknown high index (200) and asserts it is ACCEPTED and
-    stored verbatim (a pre-v10 firmware would NACK here) — that acceptance is the
-    whole point of the decoupling. Restores the original. Pack-agnostic.
+    v10 added scripts 2..10 and accepts ANY index 0..0xFE; one it cannot render
+    falls back to the normal legend, so new faces need no protocol bump. Walks
+    known scripts (incl. C64KEYS=11), then sets 200 and asserts it is ACCEPTED and
+    stored (pre-v10 NACKs). Restores the original. Pack-agnostic.
     """
     cur = raw.send(bytes([POLY_CHANNEL, CMD_GLYPH_SCRIPT, 0xFF]))
     if not _resp_ok(cur, CMD_GLYPH_SCRIPT, log, expect_status=ACK) or len(cur) < 4:
@@ -1385,12 +1220,10 @@ def test_glyph_script_expansion(raw: RawHID, log: Callable[[str], None]) -> bool
 def test_glyph_script_placement(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Protocol v26 glyph-script placement (cmd 30's second byte).
 
-    data[3] is an OP: 0 keeps the stored placement, 1 centres, 2 puts the glyph
-    top-left; the reply adds the placement (0 centre, 1 top-left) in data[4]. This
-    pins the three things a v25 board gets wrong or a careless change would break:
-    script 0xFF with an op changes the placement only; a plain script set (op 0,
-    the zero pad every older host sends) keeps the placement; an op of 3 is NACKed
-    and changes nothing. Restores the original script and placement.
+    data[3] is an OP: 0 keep, 1 centre, 2 top-left; the reply has the placement in
+    data[4] (0 centre, 1 top-left). Checks: script 0xFF with an op changes only the
+    placement; op 0 (what older hosts send) keeps it; op 3 is NACKed and changes
+    nothing. Restores script and placement.
     """
     def read():
         r = raw.send(bytes([POLY_CHANNEL, CMD_GLYPH_SCRIPT, 0xFF]))
@@ -1432,9 +1265,7 @@ def _look_request(macro_id: int, text=None, style: int = MACRO_STYLE_INDEX,
                   icon: int = 0) -> bytes:
     """Build a MACRO_LOOK report -- a query when `text` is None, else a set.
 
-    All four fields travel in ONE command because a keycap composes them together:
-    a host that could set a caption without also naming a style would leave the key
-    drawing a combination nobody asked for until the next write landed.
+    All four fields go in ONE command so a key never draws a half-written look.
     """
     n = 0xFF if text is None else len(text)
     header = bytes([POLY_CHANNEL, CMD_MACRO_LOOK, macro_id, n, style,
@@ -1446,8 +1277,7 @@ def _look_request(macro_id: int, text=None, style: int = MACRO_STYLE_INDEX,
 def _look_reply(response):
     """Decode a MACRO_LOOK reply into (caption, style, icon), or None if malformed.
 
-    The reply mirrors the request's layout, so this is also what pins the icon's
-    byte order: a swap turns U+1F4E7 into U+E7D40100 and the equality check fails.
+    Also pins the icon's byte order: a swap turns U+1F4E7 into U+E7D40100.
     """
     if response is None or len(response) < MACRO_LOOK_HEADER:
         return None
@@ -1463,39 +1293,21 @@ def test_macro_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Macros (cmds 36/37/38, protocol v15+): the info header, a windowed body
     read/write round-trip, and a keycap-look round-trip (caption, style, icon).
 
-    Unlike the overlay uploads next door these commands ALL reply, so this is a real
-    round-trip rather than a liveness guard: what is written to the shared body buffer
-    is read straight back out of it.
+    All three commands reply, so this is a real round-trip. It catches:
 
-    Three things it is specifically shaped to catch, all of which are arithmetic:
+    * a byte-order slip in the info header (2267-byte capacity read as 56066);
+    * a window offset that does not advance: the probe is longer than one window,
+      so it would come back as its first 58 bytes;
+    * a label cut to the advertised stride: the echo shows truncation, not rejection;
+    * an offset slip between the 4-byte icon and the 1-byte style.
 
-    * the info header is four fields packed little-endian across five bytes, so a
-      byte-order slip reads a 2267-byte capacity as 56066 and the editor sizes its
-      storage bar from that number;
-    * the body is written and read in report-sized WINDOWS, so an offset that fails to
-      advance re-reads window 0 forever and a body longer than one window silently
-      comes back as its own first 58 bytes. The probe is deliberately longer than one
-      window for exactly that reason;
-    * a label is cut to the stride the header advertises, and the reply echoes what was
-      actually stored -- which is how an over-long label proves it was truncated rather
-      than rejected;
-    * the look's icon is a 4-byte little-endian codepoint beside a 1-byte style, so a
-      byte-order or offset slip lands the style in the icon's low byte and back.
+    ⚠️ An UNKNOWN STYLE is ACCEPTED and stored as INDEX (OPEN range), the opposite
+    of glyph SIZE. INDEX always draws something, so an older keyboard still shows
+    the macro.
 
-    ⚠️ An UNKNOWN STYLE is ACCEPTED and stored as INDEX -- this range is OPEN, the
-    deliberate opposite of the glyph SIZE two tests down. A style names how the keycap
-    composes itself, and INDEX always draws something (it needs neither a font pack nor
-    a chosen icon), so a keyboard that does not know a style a newer host offers still
-    shows the macro. A size instead names a rendering tier the firmware must know, so an
-    unknown one is refused. The two assert opposite things on purpose.
-
-    ⚠️ MUTATE AND RESTORE, over a PROBE PREFIX -- not the whole buffer. It rewrites
-    the first ``probe_len`` bytes (enough to span more than one window) and macro 0's
-    label; everything past the prefix is never read or written. That prefix and the
-    label are saved first and put back in the ``finally``, so a failure mid-test still
-    leaves the keyboard as it was found -- and the restore is CHECKED, because a
-    silent restore failure would leave a rig with real macros quietly corrupted while
-    the test reported a pass.
+    ⚠️ MUTATE AND RESTORE over a probe prefix and macro 0's label only. Both are
+    saved first and restored in the ``finally``, and the restore is CHECKED: a
+    silent restore failure would corrupt a rig's real macros.
     """
     # ---- info header --------------------------------------------------------
     info = raw.send(bytes([POLY_CHANNEL, CMD_MACRO_INFO]))
@@ -1568,15 +1380,9 @@ def test_macro_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
         log(f"  {probe_len} bytes round-tripped across {-(-probe_len // chunk)} windows")
 
         # ---- an ESCAPED body round-trips too -----------------------------------
-        # The pattern above is printable ASCII, i.e. the one body shape that carries no
-        # 0x01 escape byte -- so it proves the windows and nothing about the encoding.
-        # A chord is `01 02 <kc>` / `01 03 <kc>` and a pause is `01 04 <ascii digits>`,
-        # and 0x01 is exactly the byte a buffer implementation is most likely to treat
-        # as special. The host has written these since the step editor landed; before
-        # that nothing on either side produced one, so nothing here had ever stored one.
-        #
-        # ⚠️ This asserts STORAGE, not playback. Playing it needs a keypress the rig
-        # has no fingers for; `make test:polykybd_macro_decode` covers the decoding.
+        # The pattern above has no 0x01 escape byte. A chord is `01 02 <kc>` /
+        # `01 03 <kc>`, a pause `01 04 <ascii digits>`.
+        # ⚠️ STORAGE only; `make test:polykybd_macro_decode` covers playback.
         chord = bytes([
             0x01, 0x02, 0xE0,       # hold  KC_LEFT_CTRL
             0x01, 0x02, 0xE1,       # hold  KC_LEFT_SHIFT
@@ -1611,10 +1417,8 @@ def test_macro_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
             log(f"  caption {text!r} round-tripped")
 
         # ---- style + icon ------------------------------------------------------
-        # A macro owns its whole keycap -- it cannot ride a modifier, because QMK
-        # carries the wrapped key in one byte and a macro keycode does not fit -- so
-        # the cell is free to be more than a legend. The three fields ride one
-        # command, and this is what proves one write does not clobber another's field.
+        # The three fields share one command; this proves one write does not
+        # clobber another field.
         for style in (MACRO_STYLE_ICON, MACRO_STYLE_TEXT, MACRO_STYLE_ICON_ONLY):
             if style >= styles:
                 log(f"  style {style} not drawable by this firmware ({styles}) — skipped")
@@ -1703,11 +1507,9 @@ def test_macro_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
                 if not _resp_ok(resp, CMD_MACRO_LOOK, log, expect_status=ACK):
                     log(f"  FAIL: could not restore macro 0's look {original_look!r}")
                     restored = False
-            # ⚠️ LAST, and the order is load-bearing: the firmware invalidates the buffer's
-            # FINAL byte on any window that does not carry it, so the prefix restore above
-            # re-marks it. Clearing the byte first and restoring the prefix after leaves the
-            # board with macros that silently refuse to play -- which is exactly what the
-            # first version of this did, caught by the offline fake mirroring the firmware.
+            # ⚠️ LAST: the firmware invalidates the buffer's FINAL byte on any window
+            # that does not carry it, so the prefix restore above re-marks it. The
+            # reverse order leaves macros that refuse to play.
             if capacity > 0 and not _macro_write(raw, log, capacity - 1, b"\x00", chunk):
                 log("  FAIL: could not clear the macro buffer's incomplete marker")
                 restored = False
@@ -1761,12 +1563,10 @@ def _rgb_get(raw: RawHID, value_id: int):
 
 def test_via_rgb_matrix(raw: RawHID, log: Callable[[str], None]) -> bool:
     """VIA's RGB matrix channel (legacy ids 0x07 / 0x08, protocol v39+): switch the
-    matrix off and on, and set/read back brightness, speed and colour. RAM only, so
-    nothing reaches EEPROM; every value is restored. An unknown value id and an
-    unknown channel must come back as id_unhandled (0xFF), not as a fake value.
+    matrix off and on, and set/read back brightness, speed and colour.
 
-    This checks the firmware's RGB state, not the LEDs: the camera phase check
-    covers what the LEDs show."""
+    RAM only; every value is restored. An unknown value id or channel must return
+    id_unhandled (0xFF). Checks firmware state, not the LEDs (the camera does)."""
     V = via_values
     start = {vid: _rgb_get(raw, vid) for vid in (V.EFFECT, V.BRIGHTNESS, V.SPEED, V.COLOR)}
     log(f"rgb matrix state -> {start}")
@@ -1823,12 +1623,12 @@ def test_via_rgb_matrix(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 def test_rgb_backlight_camera(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """The backlight of BOTH halves, seen by the camera (protocol v39+): white at
-    full brightness, then off, through VIA's RGB matrix channel. Each half's
-    mean luma at the LED positions must rise by camera.BACKLIGHT_MIN_DELTA. The
-    slave's LEDs follow the master's settings over the split link, so a dark
-    right half means the mirror or the slave's LED chain failed. Restores the
-    RGB state; the status watch is paused while it records."""
+    """The backlight of BOTH halves, seen by the camera (protocol v39+).
+
+    White at full brightness, then off, through VIA's RGB channel. Each half's
+    luma at the LEDs must rise by camera.BACKLIGHT_MIN_DELTA; a dark right half
+    means the split mirror or the slave's LED chain failed. Restores the RGB
+    state; the status watch is paused while it records."""
     V = via_values
     start = {vid: _rgb_get(raw, vid) for vid in (V.EFFECT, V.BRIGHTNESS, V.COLOR)}
     if any(v is None for v in start.values()):
@@ -1964,15 +1764,9 @@ def test_tap_terms_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """TAP_TERMS (cmd 44, protocol v29+): set/read-back of the tapping term and the
     Flow Tap term, the range boundaries, and the NACKs of the CLOSED ranges.
 
-    The values reach QMK through get_tapping_term() / get_flow_tap_term(); the rig
-    cannot press a key, so this checks the setting, not the tap-hold behaviour. The
-    write is deferred to the EEPROM flush, so the live state is what reads back;
-    reboot_persistence (test_runner.py) covers the EEPROM.
-
-    The NACK cases are the point: an accepted out-of-range value would be stored
-    and used for every tap-hold key. A report with one bad field must change
-    NEITHER term, because the firmware validates both before applying either.
-    Restores the original terms.
+    Checks the setting, not tap-hold behaviour. The live state reads back;
+    reboot_persistence covers the EEPROM. A report with one bad field must change
+    NEITHER term (validate-first). Restores the original terms.
     """
     first = tap_terms.parse_reply(raw.send(tap_terms.query_request()))
     log(f"tap-terms query -> {first}")
@@ -2036,14 +1830,9 @@ def test_agent_keys_commands(raw: RawHID, log: Callable[[str], None]) -> bool:
     """AGENT KEYS (cmd 45, protocol v31+): QUERY, SET_KEYS, READ_EVENTS and the
     NACKs of the closed ranges.
 
-    The rig cannot press a key, so AI mode itself, the key events and the cards on
-    the keycaps are not observable here. What this checks: QUERY finds the ten
-    number keys and ESC on the active default layer (both shipped default layers
-    have them), the event ring is empty with no presses, a valid SET_KEYS is
-    ACKed, and every out-of-range field (a state past 5, an unknown flag bit, a
-    slot of 600 or more, an unknown op) is NACKed. Nothing reads the states back,
-    so "a NACK changes nothing" is the firmware's validate-first order, not
-    measured here. The master must still answer GET_ID afterwards. Restores all
+    QUERY must find the ten number keys and ESC on the default layer, the event
+    ring is empty, a valid SET_KEYS ACKs, and every out-of-range field (state > 5,
+    unknown flag, slot >= 600, unknown op) NACKs. GET_ID afterwards. Restores all
     keys to empty.
     """
     ak = agent_keys
@@ -2130,10 +1919,8 @@ def test_agent_card_upload(raw: RawHID, log: Callable[[str], None]) -> bool:
     """AGENT CARD (cmd 46, protocol v31+): the six 60-byte segments of one card go
     straight into a pool slot and are relayed to the slave.
 
-    Nothing reads a pool slot back, so this is the reply plus a liveness guard:
-    every valid segment is ACKed, a segment past 5 and a slot of 600 or more are
-    NACKed, and the master still answers GET_ID after six split relays. Whether
-    the relay reached the slave is the console test below. Writes zeros back.
+    Reply plus liveness only (nothing reads a pool slot back): valid segments ACK,
+    segment > 5 and slot >= 600 NACK, GET_ID after six relays. Writes zeros back.
     """
     ak = agent_keys
     ok = _agent_card_segments(raw, log, fill=0x5A)
@@ -2169,10 +1956,9 @@ AGENT_CARD_REFUSED = "ai: refused card segment"
 def test_agent_card_reaches_the_slave(raw: RawHID, log: Callable[[str], None]) -> bool:
     """AGENT CARD relay (cmd 46, v31+): no segment fails its split relay.
 
-    ai_hid_card() prints ``ai: card slot N segment S did not reach the slave``
-    when the relay to the slave fails, ungated. A refused segment prints
-    ``ai: refused card segment``, which this test provokes first, so the console
-    is shown to carry the ai: lines before their absence counts. ``needs_console``.
+    A failed relay prints ``ai: card slot N segment S did not reach the slave``
+    (ungated). The test first provokes ``ai: refused card segment`` to prove the
+    console carries ai: lines. ``needs_console``.
     """
     ak = agent_keys
     mark = TAP.mark()
@@ -2211,14 +1997,9 @@ def test_key_attention(raw: RawHID, log: Callable[[str], None]) -> bool:
     """KEY ATTENTION (cmd 47, protocol v32+): START and CANCEL, and the NACKs of
     the closed ranges.
 
-    The rig has no camera, so the ripple on the keycaps is not observable here.
-    What this checks: a START on a key with a display is ACKed, the period is
-    ACKed at both ends of its closed range 23..100 and NACKed just outside it, an
-    unknown op is NACKed, a matrix position out of range (row 255, col 8) and a
-    key without a display are NACKed, and CANCEL is ACKed. Nothing reads the
-    request back, so "a NACK changes nothing" is the firmware's validate-first
-    order, not measured here. The master must still answer GET_ID afterwards.
-    Ends with CANCEL, so no endless ripple is left running.
+    START on a display key ACKs; the period ACKs at 23 and 100 and NACKs outside;
+    unknown op, row 255 / col 8, and a key without a display NACK; CANCEL ACKs.
+    GET_ID afterwards. Ends with CANCEL so no ripple is left running.
     """
     ka = key_attention
     row, col = KEY_ATTN_TEST_KEY
@@ -2277,12 +2058,10 @@ def _run_attention_cases(raw, log, cases, what_ran):
 def test_key_guide(raw: RawHID, log: Callable[[str], None]) -> bool:
     """KEY GUIDE (cmd 47 op 2, protocol v34+): the ripple along a path of layer keys.
 
-    The rig cannot press keys or see the keycaps, so the layer-following is the
-    unit-tested part (make test:polykybd_attn_guide). What this checks: the MIDI
-    guide's own request is ACKed, one step and four steps are ACKed, and the
-    firmware NACKs a period outside 23..100, zero or five steps, a target layer of
-    13, two steps on one layer, a step on the target layer, and a key without a
-    display. CANCEL ends it; the master must still answer GET_ID afterwards.
+    Layer-following is unit-tested (make test:polykybd_attn_guide). Here: the
+    MIDI guide's request, one and four steps ACK; period outside 23..100, zero or
+    five steps, target layer 13, two steps on one layer, a step on the target
+    layer and a key without a display NACK. Ends with CANCEL and GET_ID.
     """
     ka = key_attention
     steps, target = KEY_GUIDE_STEPS, KEY_GUIDE_TARGET
@@ -2329,18 +2108,14 @@ def _host_tut_poll(raw, log):
 
 
 def test_first_run_tutorial(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """FIRST-RUN TUTORIAL (TIER_TUTORIAL, POLYKYBD_DEBUG images): start it with
-    Fn + TO(_SL), KC_SETTINGS_MORE and KC_EDEN, answer chapter 1 with the three letters
-    the console names and chapter 2 with left and then right Shift, let the board
-    reveal and the language preview run to the key tour (or the finale), then hold Esc
-    to skip. Every step is followed through the firmware's `Tutorial phase <NAME>`
-    lines, so a press the tutorial did not accept fails at the step that did not come.
+    """FIRST-RUN TUTORIAL (TIER_TUTORIAL, POLYKYBD_DEBUG images): start it, answer
+    chapters 1 and 2, run to the key tour, then hold Esc to skip.
 
-    GET_LANG must report the same language before and after: the preview writes other
-    languages onto the board, and poly_reported_lang() / the skip must hide and undo
-    that. Ends with a GET_ID liveness check.
+    Each step follows the `Tutorial phase <NAME>` lines, so an unaccepted press
+    fails at the step that did not come. GET_LANG must match before and after
+    (the language preview must be undone). Ends with GET_ID.
 
-    What it does NOT cover: the key tour itself, and anything a camera would see."""
+    Not covered: the key tour itself, and anything a camera would see."""
     run = first_run_tutorial.TutorialRun(raw, TAP, log)
     before = run.read_lang()
     log(f"  language before: {before!r}")
@@ -2373,17 +2148,11 @@ def test_host_tutorial(raw: RawHID, log: Callable[[str], None]) -> bool:
     """HOST TUTORIAL (cmd 49, protocol v35+): every op's ACK and NACK, INFO, the POLL
     flags, and one condition matched by the real master.
 
-    The rig has no camera and cannot press keys (cmd 14 needs debug_enable), so the
-    status text, the darkened keys, the reveal and a KEY condition are not observable.
-    What this checks: INFO reports 7 ops, 4 conditions, a 10 s watchdog and 59 text
-    bytes; TEXT is ACKed for ASCII and NACKed for a byte outside 0x20..0x7E and for a
-    length past the report; SPOTLIGHT is ACKed on and off and NACKed for an unknown
-    flag; REVEAL is NACKed for a key without a display and for row 255; ARM is NACKed
-    for 5 conditions, layer 13 and kind 0. A LAYER condition on the board's own
-    default layer (cmd 22) must read as matched on the next POLL: the master's layer
-    state, not a host echo. END clears everything, and POLL then reads flags 0. The
-    relay of TEXT and SPOTLIGHT to the slave is not observable here. Ends with END;
-    the master must still answer GET_ID.
+    INFO: 7 ops, 4 conditions, 10 s watchdog, 59 text bytes. TEXT ACKs ASCII, NACKs
+    bytes outside 0x20..0x7E and an over-long length. SPOTLIGHT ACKs on/off, NACKs
+    an unknown flag. REVEAL NACKs a key without a display and row 255. ARM NACKs 5
+    conditions, layer 13 and kind 0. A LAYER condition on the default layer (cmd 22)
+    must read as matched on the next POLL. END clears it (flags 0). Ends with GET_ID.
     """
     ht = host_tutorial
     row, col = KEY_ATTN_TEST_KEY
@@ -2470,8 +2239,8 @@ def test_host_tutorial_watchdog(raw: RawHID, log: Callable[[str], None]) -> bool
     """HOST TUTORIAL watchdog (cmd 49, v35+): with no cmd 49 report for 10 s the master
     ends the session by itself, so a host that crashed does not leave the board dark.
 
-    Sets TEXT and a SPOTLIGHT, sends only GET_ID for 11 s (GET_ID is not cmd 49 and must
-    not feed the watchdog), then POLLs: flags must read 0. Extended tier: it waits 11 s.
+    Sends only GET_ID for 11 s (it must not feed the watchdog), then POLL must read
+    flags 0. Extended tier.
     """
     ht = host_tutorial
     row, col = KEY_ATTN_TEST_KEY
@@ -2682,21 +2451,14 @@ def test_combos_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_glyph_size_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GLYPH_SIZE (cmd 34, protocol v13+) get/set round-trip + out-of-range NACK.
 
-    The keycap legend size selects how large a key's MAIN legend is drawn (0 small
-    = the original face, 1 medium, 2 large); the shift/AltGr previews are
-    unaffected. Query byte is 0xFF. The write is deferred to the EEPROM flush, so
-    the live state is what reads back here.
+    Sizes: 0 small, 1 medium, 2 large (main legend only). Query byte 0xFF. The
+    write is deferred to the EEPROM flush, so the live state reads back here.
 
-    ⚠️ The NACK check is the POINT of this test, not a bounds nicety. This range is
-    CLOSED where the glyph SCRIPT next door is open-ended: an unknown script index
-    is accepted and degrades to the normal legend, but an unknown SIZE would be
-    stored, synced and persisted while still rendering small — a setting that
-    silently does nothing. If a firmware change ever makes cmd 34 accept anything,
-    this is what catches it. test_glyph_script_expansion asserts the OPPOSITE for
-    cmd 30; the two together pin the deliberate asymmetry.
+    ⚠️ The NACK check is the point. This range is CLOSED, unlike the glyph SCRIPT
+    (cmd 30): an unknown size would be stored and synced while still drawing
+    small. test_glyph_script_expansion asserts the opposite for cmd 30.
 
-    Pack-agnostic: selecting a bigger size with no `latinbig` bundle flashed just
-    renders the small face, so the get/set state round-trips regardless.
+    Pack-agnostic: without a `latinbig` bundle a bigger size draws the small face.
     """
     cur = raw.send(bytes([POLY_CHANNEL, CMD_GLYPH_SIZE, 0xFF]))
     log(f"glyph-size query -> {cur!r}")
@@ -2753,11 +2515,9 @@ def test_os_round_trip(raw: RawHID, log: Callable[[str], None], os_count: int = 
                        desktops: tuple = ()) -> bool:
     """SET_OS (cmd 29, protocol v7+) get/set round-trip + invalid NACK.
 
-    The active host-OS identity is its own state (independent of the unicode mode).
-    Query (0xFF) replies status '.', byte[3] = active OS, byte[4] = auto-mode flag.
-    This pins a couple of OSes (flags bit0 = manual pin) and reads them back, then
-    re-engages auto mode (0xFE) and confirms the auto flag, checks an out-of-range
-    value NACKs, and finally restores whatever was found (side-effecting but tidy).
+    Query (0xFF): byte[3] = active OS, byte[4] = auto flag. Pins two OSes (flags
+    bit0 = manual), re-engages auto (0xFE), checks an out-of-range NACK, and
+    restores the original state.
     """
     cur = raw.send(bytes([POLY_CHANNEL, CMD_SET_OS, 0xFF]))
     log(f"OS query -> {cur!r}")
@@ -2837,10 +2597,8 @@ def test_os_round_trip(raw: RawHID, log: Callable[[str], None], os_count: int = 
 def test_overlay_flags_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """OVERLAY_FLAGS on/off (cmd 11/12) round-trips a flag and restores default.
 
-    Sets DISPLAY_OVERLAYS (bit 0) on, then off again, leaving the default
-    (off). Both ACK, and because DISPLAY_OVERLAYS is in
-    OVERLAY_SYNCED_STATE_FLAGS each toggle force-syncs state to the slave over
-    the split link, so this also lightly exercises that master→slave path.
+    DISPLAY_OVERLAYS (bit 0) is in OVERLAY_SYNCED_STATE_FLAGS, so each toggle
+    also syncs state to the slave.
     """
     on = raw.send(bytes([POLY_CHANNEL, CMD_OVERLAY_FLAGS_ON, DISPLAY_OVERLAYS_BIT]))
     log(f"overlay flags on (0x01) -> {on!r}")
@@ -2868,16 +2626,14 @@ def _slot_tags_published(raw: RawHID, log: Callable[[str], None]) -> dict:
 
 
 def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """USER LANGUAGE SLOTS (cmd 51, protocol v48 form): store a language with a new tag
-    in the last slot, find its fixed code ("qcZZ") in the packed list, check its fixed
-    language number (254), switch to it, read its legends back and wait until the other
-    half holds the same slot. A 3-letter tag ("haw-NZ") reads back the same. Then the
-    refusals: a built-in's tag without override, a legend with a placement code. Then an
-    override of a built-in, which must not add a list entry. Restores the slot and the
-    language at the end.
+    """USER LANGUAGE SLOTS (cmd 51, protocol v48 form): store, find, switch to and read back a user language.
 
-    The rig cannot read the keycaps, so this checks the stored slot and the language
-    switch, not the drawing.
+    Last slot, fixed code "qcZZ", language number 254; waits until the other half
+    holds the slot. A 3-letter tag ("haw-NZ") reads back the same. Refusals: a
+    built-in's tag without override, a legend with a placement code. An override
+    of a built-in must not add a list entry. Restores slot and language.
+
+    Checks the stored slot and the switch, not the drawing.
     """
     slot = user_lang.SLOTS - 1
     info = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
@@ -3038,17 +2794,11 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_language_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """CHANGE_LANG (cmd 9) switches language, reads it back, then restores it.
 
-    Reads the current language (cmd 7), picks a different one from the packed
-    list (cmd 27), switches to it, confirms GET_LANG reflects the change, then
-    always restores the original in a ``finally``. Exercises the ``save_user_latin``
-    EEPROM path and the slave language sync called out as a remaining risk in
-    the firmware notes, while leaving the rig's language unchanged.
+    Exercises the ``save_user_latin`` EEPROM path and the slave language sync.
+    The original language is restored in a ``finally``.
     """
-    # All reads/writes here are retried: a preceding test (overlay upload) or the
-    # CHANGE_LANG below (save_user_latin EEPROM write + slave lang sync) can leave
-    # the master in a brief busy window that drops a single HID reply — the same
-    # transient _master_alive() tolerates for uploads. A genuine hang still fails
-    # every attempt (and would also wedge the next test's GET_ID).
+    # Retried: the EEPROM write and slave sync can drop one HID reply. A hang
+    # still fails every attempt.
     cur = _send_with_retry(raw, bytes([POLY_CHANNEL, CMD_GET_LANG]), CMD_GET_LANG, log)
     if not _resp_ok(cur, CMD_GET_LANG, log):
         log("  FAIL: could not read current language to begin round-trip")
@@ -3088,23 +2838,17 @@ def test_language_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 # --- every layout drawn once (extended) ---------------------------------------
-#
-# The demo-mode crash of 2026-10-01: hy-AM's Shift legend U+2014 was in no font,
-# the missing-glyph fallback read '!' out of IconsFont (first in g_all_fonts, at
-# U+100000), the glyph index underflowed and the master HardFaulted a few seconds
-# after the demo switched to Armenian. language round-trip above only ever draws
-# ONE other layout, so nothing on the rig had drawn the other 158.
+# 2026-10-01 demo-mode crash: hy-AM's Shift legend U+2014 was in no font, the
+# missing-glyph fallback underflowed the glyph index and the master HardFaulted.
+# language round-trip draws only ONE other layout.
 
 LANG_SWEEP_DWELL_S  = 0.4   # after CHANGE_LANG: let the master redraw its keycaps
 LANG_SWEEP_REBOOT_S = 8.0   # how long a silent master gets to come back as '*'
-# How long to keep asking while the interface stays PRESENT and only the reads time
-# out. The rig's Pi 4 drops raw HID replies on its own: the master receives the
-# request and sends the reply, and the host never gets it, two in a row. Measured
-# 2026-10-12: 4 to 23 such stalls per 2000 requests on the rig, 0 in 2000 from a
-# Windows desktop with the same request pattern, on firmware from 1.5.0 to 1.8.9.
-# Each lost reply costs a 3 s read timeout plus the 0.5 s pause, so 8 s covered two
-# losses and a third failed the sweep. 20 s covers five. A reboot makes the
-# interface vanish (send() raises), and that path keeps the 8 s above.
+# How long to keep asking while the interface stays PRESENT and only reads time
+# out. The rig's Pi 4 drops raw HID replies itself (2026-10-12: 4 to 23 per 2000
+# requests on the rig, 0 in 2000 from Windows, fw 1.5.0..1.8.9). Each lost reply
+# costs 3.5 s; 8 s covered two, 20 s covers five. A reboot (interface gone)
+# keeps the 8 s.
 LANG_SWEEP_LOST_REPLY_S = 20.0
 
 
@@ -3123,15 +2867,11 @@ def _probe_after_switch(raw: RawHID, log: Callable[[str], None],
                         lost_reply_s: float = LANG_SWEEP_LOST_REPLY_S) -> str:
     """'alive', 'rebooted' or 'no-reply' for the master right after a CHANGE_LANG.
 
-    GET_ID goes out with ``attempts=1`` because it consumes the fresh-boot marker:
-    the first GET_ID after a reboot answers '*', and a retry inside send() would
-    swallow it and answer '.', hiding the crash. A reboot also re-enumerates USB,
-    so send() can raise while the interface is gone; that is polled through too.
+    GET_ID uses ``attempts=1``: a retry would consume the '*' marker and hide the
+    crash. send() raising during re-enumeration is polled through.
 
-    While the interface never went away and only the reads timed out, the probe
-    keeps asking for ``lost_reply_s`` instead of ``reboot_s``: that is the rig's
-    own lost-reply pattern (see LANG_SWEEP_LOST_REPLY_S), not the master. A master
-    that hangs still ends as 'no-reply', only later."""
+    While the interface stays present and only reads time out, it waits
+    ``lost_reply_s`` (see LANG_SWEEP_LOST_REPLY_S) instead of ``reboot_s``."""
     start = time.monotonic()
     timeouts = bad = unplugged = 0
     gone = False
@@ -3185,9 +2925,8 @@ def _sweep_languages(raw: RawHID, log: Callable[[str], None], codes,
                      lost_reply_s: float = LANG_SWEEP_LOST_REPLY_S):
     """Switch to each code in turn and check the master survived the redraw.
 
-    Stops at the first reboot or silent master: that language is the finding,
-    and driving a board that just crashed through 100 more switches only adds
-    noise. A NACK or a wrong read-back is recorded and the sweep goes on."""
+    Stops at the first reboot or silent master. A NACK or wrong read-back is
+    recorded and the sweep goes on."""
     results = []
     for code in codes:
         req = bytes([POLY_CHANNEL, CMD_CHANGE_LANG]) + code.encode("ascii")
@@ -3215,24 +2954,16 @@ def _sweep_languages(raw: RawHID, log: Callable[[str], None], codes,
 def test_language_sweep(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Every layout in the packed list (cmd 27) is switched to (cmd 9) and drawn.
 
-    After each switch the master gets ``LANG_SWEEP_DWELL_S`` to redraw, then a
-    single-attempt GET_ID tells a live master ('.') from one that crashed and
-    rebooted ('*'), and GET_LANG confirms the switch. The two halves' crash
-    records (cmd 39) are read before and after, so a fault that rebooted quietly,
-    or one on the slave the master pulled, still fails here and is printed. The
-    console scan at the end of the suite covers a slave fault the master never
-    pulled. The original language is restored in a ``finally``.
+    After each switch and ``LANG_SWEEP_DWELL_S``, a single-attempt GET_ID tells a
+    live master ('.') from a rebooted one ('*'), and GET_LANG confirms the switch.
+    Crash records (cmd 39) are read before and after. The original language is
+    restored in a ``finally``.
 
-    What it draws: each keycap's base legend plus the Shift preview and the AltGr
-    hint drawn beside it (where the layout does not hide them), so three of the
-    four LUT columns per layout. Caps only
-    shows with Caps Lock on, and the rig cannot hold a modifier: key injection
-    (cmd 14) needs debug mode, which only the physical DB_TOGG key sets. The
-    firmware's dev/tools/check_glyph_coverage.py checks all four columns of all
-    layouts against the fonts on every PR; this test is the hardware half.
+    Draws base legend, Shift preview and AltGr hint (three of four LUT columns).
+    Caps needs a held modifier, which the rig cannot do. dev/tools/
+    check_glyph_coverage.py checks all four columns on every PR.
 
-    EXTENDED tier: about 160 switches at roughly half a second each, and each
-    CHANGE_LANG writes the language to EEPROM (save_user_latin)."""
+    EXTENDED tier: ~160 switches, each one an EEPROM write."""
     cur = _send_with_retry(raw, bytes([POLY_CHANNEL, CMD_GET_LANG]), CMD_GET_LANG, log)
     if not _resp_ok(cur, CMD_GET_LANG, log):
         log("  FAIL: could not read the current language")
@@ -3287,11 +3018,9 @@ def boot_loop_rounds(env=None) -> int:
 def classify_boot_round(master_body, slave_body) -> tuple:
     """(ok, detail) for the cmd 39 bodies read after one reboot. Pure.
 
-    A deliberate reboot never archives a record (the firmware's shutdown_user()
-    disarms the watchdog first), so a FRESH record on either half means this boot
-    went wrong: typically the late-boot guard recovering a stall, which leaves
-    `kind=watchdog phase=boot`. An unreadable master body is a failure too; a
-    missing slave body is not, since the master may not have pulled it yet."""
+    A deliberate reboot never archives a record (shutdown_user() disarms the
+    watchdog), so a FRESH record means this boot went wrong. An unreadable master
+    body fails; a missing slave body does not (not pulled yet)."""
     if master_body is None:
         return False, "master crash record unreadable"
     for side, body in (("master", master_body), ("slave", slave_body)):
@@ -3301,15 +3030,12 @@ def classify_boot_round(master_body, slave_body) -> tuple:
 
 
 def _wait_for_reboot(raw: RawHID, deadline_s: float) -> str:
-    """'fresh' (GET_ID answered '*'), 'back' ('.' after the interface went away,
-    so the '*' was lost to a read), 'not-rebooted' ('.' with no gap at all) or
-    'no-reply'. Single-attempt GET_ID, polled through re-enumeration: see
-    _probe_after_switch for why a retry would hide the marker.
+    """'fresh', 'back', 'not-rebooted' or 'no-reply' after a reboot.
 
-    Only a MISSING interface counts as the board having gone away: send() raises
-    while the master re-enumerates. A read timeout with the interface present is
-    just a slow reply, and a '.' after one proves no reboot. Any status byte but
-    '*' or '.' is a failed probe, never evidence."""
+    'back' = '.' after the interface went away (the '*' was lost to a read).
+    Single-attempt GET_ID (see _probe_after_switch). Only a MISSING interface
+    counts as gone; a timeout with the interface present is a slow reply. Any
+    status byte but '*' or '.' is a failed probe."""
     deadline = time.monotonic() + deadline_s
     gone = False
     while time.monotonic() < deadline:
@@ -3341,10 +3067,9 @@ def read_os_state(raw: RawHID):
 def reply_outcome(resp, cmd: int) -> str:
     """What one ``RawHID.send()`` answer to ``cmd`` was. Pure.
 
-    "ACK" or "NACK" for a reply to ``cmd``; "no reply" when every attempt timed
-    out (``send()`` returned None); else a short description of what came back.
-    A caller that only checks for ACK reports a lost reply as a refusal, which
-    hid the cause of one suspend/wake failure (qmk run 48733539491)."""
+    "ACK", "NACK", "no reply" (send() returned None) or a short description.
+    Reporting a lost reply as a refusal hid one suspend/wake failure (qmk run
+    48733539491)."""
     if not resp:
         return "no reply"
     if len(resp) < 3 or resp[0] != POLY_CHANNEL:
@@ -3383,11 +3108,9 @@ SUSPEND_RETURN_S = 20.0
 def suspend_round_verdict(state: str, stall_lines: list):
     """Why one suspend/wake round failed, or None. Pure.
 
-    ``state`` is :func:`_wait_for_reboot`'s answer after the wake.
-    ``back`` (the interface went away and returned) is the normal case, since
-    the wake rebinds usbhid; ``not-rebooted`` only means the first probe came
-    after the rebind. ``fresh`` is a reset while suspended: the watchdog
-    recovering a wedged bus, which is the shipped bug."""
+    ``back`` is normal (the wake rebinds usbhid); ``not-rebooted`` means the first
+    probe came after the rebind. ``fresh`` is a reset while suspended, the shipped
+    bug."""
     if state == "fresh":
         return ("the master answered '*' after the wake: it reset while suspended "
                 "(watchdog — read its crash record)")
@@ -3401,17 +3124,13 @@ def suspend_round_verdict(state: str, stall_lines: list):
 def test_boot_loop(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Reboot (cmd 43) N times and stop at the first boot that went wrong.
 
-    The rig's twin of the host's boot-loop diagnostic. After each reboot a
-    single-attempt GET_ID waits for the master to come back, then cmd 39 is read
-    on both halves; the slave's for up to BOOT_LOOP_SLAVE_WAIT_S, until the master
-    has pulled it. It FAILS on a fresh crash record (printed decoded) or a reboot
-    that does not come back within BOOT_LOOP_RETURN_S, and logs each round's boot
-    time. It hunts the intermittent stall in the 63%..75% boot window that the
-    late-boot watchdog guard recovers from (fw 1.3.2 field record 1:0x16e1).
+    After each reboot: single-attempt GET_ID, then cmd 39 on both halves (the
+    slave's for up to BOOT_LOOP_SLAVE_WAIT_S). FAILS on a fresh crash record or no
+    return within BOOT_LOOP_RETURN_S. Hunts the stall in the 63%..75% boot window
+    (fw 1.3.2 field record 1:0x16e1).
 
-    EXTENDED tier: N reboots at several seconds each (HIL_BOOT_LOOP_ROUNDS,
-    default 20, at most 50). Runs after the crash-record test, which clears the
-    archive, so an older record cannot read as this run's."""
+    EXTENDED tier (HIL_BOOT_LOOP_ROUNDS, default 20, max 50). Runs after the
+    crash-record test, which clears the archive."""
     rounds = boot_loop_rounds()
     log(f"  {rounds} reboot(s)")
     boot_times = []
@@ -3463,12 +3182,8 @@ def test_boot_loop(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_plain_overlay_keeps_master_alive(raw: RawHID, log: Callable[[str], None]) -> bool:
     """A full uncompressed overlay upload (cmd 10) doesn't wedge the master.
 
-    Streams a blank overlay to KC_A as the 6 × 60-byte segments PolyKybdHost
-    sends, matching the production framing exactly. These reports get no
-    firmware reply, so success is the master still answering GET_ID afterwards.
-    Guards the "overlay upload wedges the master" symptom class and exercises
-    the uncompressed upload + display-refresh + master→slave overlay split-sync
-    path (USER_SYNC_OVERLAY_DATA).
+    6 x 60-byte segments to KC_A, as PolyKybdHost sends them. No reply, so success
+    is GET_ID afterwards. Also exercises the slave sync (USER_SYNC_OVERLAY_DATA).
     """
     blank = bytes(PLAIN_SEG_BYTES)
     reports = [
@@ -3490,12 +3205,9 @@ def test_plain_overlay_keeps_master_alive(raw: RawHID, log: Callable[[str], None
 def test_compressed_overlay_keeps_master_alive(raw: RawHID, log: Callable[[str], None]) -> bool:
     """RLE-compressed overlay uploads (cmd 16) don't trigger the core1 hang.
 
-    Pushes a blank RLE-compressed overlay (a single 23-byte stream per key) to
-    several keycodes. With USE_CORE1 the firmware decompresses on core1 while
-    core0 busy-waits for the per-fragment handshake — the exact path of the
-    documented core1 hang. If core1 wedges, core0 never returns to the USB loop
-    and the GET_ID below times out. This is the highest-value regression guard
-    for the ``cpsid i`` workaround in ``multicore_exec.c``.
+    core1 decompresses while core0 busy-waits for the handshake: the path of the
+    documented core1 hang. A wedge makes the GET_ID below time out. Guards the
+    ``cpsid i`` workaround in ``multicore_exec.c``.
     """
     reports = [
         bytes([POLY_CHANNEL, CMD_START_COMPRESSED_OVERLAY, kc, 0x00]) + _BLANK_OVERLAY_RLE
@@ -3522,19 +3234,12 @@ _TWO_PACKET_OVERLAY_RLE = _rle_compress(bytes([0xAA] * 8) + bytes(OVERLAY_BYTES 
 def test_compressed_overlay_two_packets(raw: RawHID, log: Callable[[str], None]) -> bool:
     """A compressed overlay that spans TWO packets (cmd 16 then cmd 17).
 
-    ⚠️ The existing single-packet guard never reaches cmd 17 at all: a fully blank
-    overlay compresses to 23 bytes, which fits the 60-byte cmd-16 payload, so the
-    continuation opcode — the one every *real* (non-blank) image uses — had zero
-    coverage. The two packets take different firmware paths on purpose:
+    ⚠️ A blank overlay fits one cmd-16 packet, so cmd 17 had no coverage.
 
-    * cmd 16 resets the fragment context, reads keycode+modifier out of the report
-      and hands 60 bytes from ``&data[4]`` to the decompressor as ``first``;
-    * cmd 17 falls through with the *retained* context and hands 62 bytes from
-      ``&data[2]`` as a continuation, with ``core1_bit_index`` deciding the length.
+    * cmd 16 resets the fragment context and passes 60 bytes from ``&data[4]``;
+    * cmd 17 keeps the context and passes 62 bytes from ``&data[2]``.
 
-    So this exercises fragment-context retention across reports and the second,
-    differently-framed core1 hand-off, on top of the decompression itself. Silent
-    like every overlay upload, so success is the master still answering GET_ID.
+    Success is GET_ID afterwards.
     """
     stream = _TWO_PACKET_OVERLAY_RLE
     if not (COMPRESSED_START < len(stream) <= COMPRESSED_START + COMPRESSED_MAX):
@@ -3561,9 +3266,7 @@ def _roi_header(keycode: int, modifier: int, x: int, y: int, xx: int, yy: int,
                 compressed: bool = False) -> bytes:
     """Build the 5-byte ROI header cmd 18 carries.
 
-    The inverse of the firmware's ``set_fragment_context_from_buffer``
-    (base/overlay.c), which packs the 6-bit ``y`` across two bytes to keep the
-    header at five bytes::
+    Inverse of ``set_fragment_context_from_buffer`` (base/overlay.c)::
 
         [0] keycode
         [1] modifier (low nibble) | (y & 0x3c) << 2      -- y bits 2..5
@@ -3585,22 +3288,12 @@ def _roi_header(keycode: int, modifier: int, x: int, y: int, xx: int, yy: int,
 def test_roi_overlay_keeps_master_alive(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Partial-region overlay updates (cmd 18/19) don't wedge the master.
 
-    The ROI pair was the last overlay path with **no** liveness guard at all,
-    despite going through the same core1 hand-off as the compressed one — a
-    *different* command though (``CORE1_CMD_ROI_UPDATE``, preceded by
-    ``core1_roi_start()``'s ``CORE1_CMD_RESET_BIT_IDX``), so the existing
-    decompression guard does not cover it.
+    ROI uses its own core1 command (``CORE1_CMD_ROI_UPDATE``), so the compressed
+    guard does not cover it. Two shapes, success = GET_ID afterwards:
 
-    Two shapes, both silent (success = the master still answers GET_ID):
-
-    1. A well-formed full-width strip large enough to need a **continuation**
-       (cmd 19), so the ``first``/continue framing split (57 vs 62 payload bytes)
-       is exercised the way a real partial refresh does it.
-    2. A deliberately **out-of-bounds** header (x/xx/yy past the 72x40 keycap).
-       ``set_fragment_context_from_buffer`` clamps those — an OOB write into the
-       adjacent overlay pool is the documented hazard — and logs
-       ``ROI overlay: … clamped``. This is the ROI twin of the cmd-33
-       bad-width case: assert the guard holds rather than that the pixels landed.
+    1. A full-width strip that needs a continuation (cmd 19; 57 vs 62 payload bytes).
+    2. An out-of-bounds header. ``set_fragment_context_from_buffer`` must clamp it
+       (an OOB write into the pool is the hazard) and logs ``ROI overlay: … clamped``.
     """
     rows = 13                                   # 72 x 13 px = 117 payload bytes
     payload = bytes((SCREEN_WIDTH * rows) // 8)  # blank region — harmless to render
@@ -3633,11 +3326,9 @@ def test_roi_overlay_keeps_master_alive(raw: RawHID, log: Callable[[str], None])
 def _pack_mapping_values(values: list[int], data_bytes: int, width: int) -> bytes:
     """Pack ``values`` LSB-first at ``width`` bits into ``data_bytes`` bytes.
 
-    Mirrors PolyKybdHost ``bit_packing.pack_values`` and the inverse of the
-    firmware's ``set_packed_overlay_mapping`` (fill_overlay.c): value *i* occupies
-    bits ``[i*width, i*width+width-1]``, little-endian. The second and third byte
-    are only touched when the value genuinely extends there, so a narrow width at
-    the tail of the buffer can't index past it.
+    Mirrors PolyKybdHost ``bit_packing.pack_values`` (inverse of the firmware's
+    ``set_packed_overlay_mapping``). Bytes 2 and 3 are touched only when the value
+    reaches them, so the tail cannot index past the buffer.
     """
     buf = bytearray(data_bytes)
     mask = (1 << width) - 1
@@ -3656,13 +3347,9 @@ def _pack_mapping_values(values: list[int], data_bytes: int, width: int) -> byte
 def _overlay_map_w_report(width: int) -> tuple[bytes, int]:
     """One full cmd-33 report at ``width``, plus the pair count it carries.
 
-    Fills every value slot — there is no count field in the report, so the
-    firmware decodes all ``(61*8)//width`` of them and the sender must mean every
-    one. ``from`` values are drawn from the band that genuinely *needs* this
-    width (``2**(width-1) .. 2**width-1``, clamped to the flat index space), so
-    the report exercises the width it claims rather than riding narrow values in
-    a wide field. Consecutive values walk every bit offset, which is the point
-    for the odd widths — see the test docstring.
+    No count field: the firmware decodes all ``(61*8)//width`` values, so every
+    slot is filled. ``from`` values come from ``2**(width-1) .. 2**width-1`` so the
+    report needs the width it claims.
     """
     pairs = (OVERLAY_MAP_W_BYTES * 8 // width) // 2
     lo = min(1 << (width - 1), OVERLAY_MAP_IDX_CNT - 1)
@@ -3677,11 +3364,9 @@ def _overlay_map_w_report(width: int) -> tuple[bytes, int]:
 
 
 # --- Icon library fills (cmd 42, protocol v20) ------------------------------------
-#
-# (pool slot, icon id) pairs in cmd 33's packing; each half draws the icon from its
-# own flash (the PlyI bundle in font-pack slot 8). Unlike the other bulk overlay
-# commands it is REPLIED: 'P' 42 '.' when every pair applied on both halves, else
-# 'P' 42 '!' and byte 3 = the first pair the host must upload itself.
+# (pool slot, icon id) pairs in cmd 33's packing, drawn from each half's PlyI
+# bundle (slot 8). REPLIED: '.' when every pair applied on both halves, else '!'
+# and byte 3 = the first pair the host must upload itself.
 ICON_FILL_MIN_PROTOCOL = 20
 ICONS_BUNDLE_SLOT      = 8
 NUM_OVERLAY_SLOTS      = 600
@@ -3710,26 +3395,21 @@ def _icon_fill_verdict(response) -> tuple[str, int] | None:
 def test_icon_fill_replies(raw: RawHID, log: Callable[[str], None]) -> bool:
     """cmd 42 (v20) answers every report with the verdict the host acts on.
 
-    The rig flashes firmware by UF2 and may or may not hold ``icons.plyi`` in slot 8,
-    so the assertions hold either way and the test says which case it ran:
+    The rig may or may not hold ``icons.plyi`` in slot 8; the assertions hold
+    either way and the log says which case ran:
 
-    1. GET_ID's version block lists slot 8 (nine bundles on v20). Without it the
-       host never flashes the icon library at all.
-    2. One pair (slot 0, icon 0): '.' when the library is present on both halves,
-       else '!' at pair 0 -- the host then uploads the image itself.
-    3. A width outside 8..16 is refused at pair 0, before any pair is read.
-    4. A pool slot past the pool (700 of 600), as pair 1 behind a good pair 0: '!'
-       at pair 0 either way. With the library the master stops at pair 1, but the
-       slave refuses the whole report (its ack is one byte, no index), and a refused
-       bridge is reported as pair 0 -- the conservative answer, since re-uploading a
-       good pair only costs a report.
+    1. GET_ID's version block lists slot 8. Without it the host never flashes the
+       icon library.
+    2. One pair (slot 0, icon 0): '.' with the library on both halves, else '!' at
+       pair 0 (the host then uploads the image itself).
+    3. A width outside 8..16 is refused at pair 0.
+    4. Pool slot 700 (of 600) as pair 1 behind a good pair 0: '!' at pair 0 either
+       way. The slave refuses the whole report (its ack has no index), and a
+       refused bridge reports pair 0.
 
-    ⚠️ Pixels are not checked: nothing reads the pool back. The blit and the pair
-    decoding are the firmware unit test's job (``make test:polykybd_icon_lib``).
-    Side effects undone in a finally, and a cleanup the keyboard does not ACK
-    fails the test: cmd 11 ``RESET_BUFFERS|MAPPING_RESET|USAGE_RESET`` clears the
-    pool slot the fill wrote (there is no way to read the old image back) and
-    returns the mapping and usage bits to the power-on identity.
+    ⚠️ Pixels are not checked; that is ``make test:polykybd_icon_lib``. Cleanup in
+    a finally (cmd 11 ``RESET_BUFFERS|MAPPING_RESET|USAGE_RESET``); a cleanup the
+    keyboard does not ACK fails the test.
     """
     response = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]))
     versions = parse_fontpack_versions(response)
@@ -3767,12 +3447,11 @@ def test_icon_fill_replies(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 # --- PRC overlays (cmd 41, protocol v19) ----------------------------------------
-#
-# A cmd 41 report carries whole images as records: a 6-byte big-endian bit field
+# A record: a 6-byte big-endian bit field
 #   keycode 8 | modifier 4 | top 6 | left 7 | height-1 6 | width-1 7 | len 6 | 0 4
-# then `len` payload bytes. A keycode byte of 0 (the zero padding) ends the list.
-# Mirrors the firmware's prc_parse_record() (base/prc_codec.c) and the host's
-# prc_codec.pack_record(); tests/hil_tests_test.py pins it against both.
+# then `len` payload bytes. A keycode byte of 0 ends the list. Mirrors
+# prc_parse_record() (base/prc_codec.c) and the host's prc_codec.pack_record();
+# tests/hil_tests_test.py pins it against both.
 PRC_MIN_PROTOCOL = 19
 PRC_RECORD_HDR   = 6
 PRC_REPORT_BYTES = 64 - 2        # records after 'P' + the command byte
@@ -3831,20 +3510,15 @@ def _prc_malformed_reports() -> list:
 def test_prc_overlay_keeps_master_alive(raw: RawHID, log: Callable[[str], None]) -> bool:
     """PRC overlay records (cmd 41, v19) decode on both halves without wedging.
 
-    ⚠️ **A liveness guard, not a pixel check.** cmd 41 is silent and nothing reads
-    the pool back, so success is "the master still answers GET_ID". Whether the
-    decode is RIGHT is the firmware unit test's job (``make test:polykybd_prc_codec``
-    decodes the host's golden vectors and compares all 360 bytes).
+    ⚠️ **A liveness guard, not a pixel check.** cmd 41 is silent; success is "the
+    master still answers GET_ID". Decode correctness is
+    ``make test:polykybd_prc_codec``.
 
     Three shapes:
 
-    1. Two real records in one report: KC_A (decoded on the master) and KC_P (a
-       right-half key on split72's base layer, so with the default layout the
-       record crosses the split link on USER_SYNC_COMPRESSED_DATA with
-       PRC_BRIDGE_FLAG and the slave decodes it; a language that remaps P through
-       translate_a_to_z can move it).
-    2. A full 72x40 box with an empty payload: every pixel is decoded from zero
-       bytes, the longest decode a single record can ask for.
+    1. KC_A (master) and KC_P (a right-half key, so the record crosses the split
+       link with PRC_BRIDGE_FLAG; a language that remaps P can move it).
+    2. A full 72x40 box with an empty payload: the longest decode one record can ask for.
     3. The three malformed records the parser refuses (reserved bits, a box past
        the frame, a length past the report).
     """
@@ -3899,18 +3573,13 @@ def _wait_prc_console_quiet(quiet_s: float, timeout: float) -> bool:
 def test_prc_malformed_record_is_refused(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The firmware REFUSES a malformed PRC record, and says so on the console.
 
-    The liveness test above shows a malformed record does not wedge the master; it
-    cannot tell a refusal from a record decoded into garbage. The firmware logs
-    ``Warning: malformed PRC record at byte N`` (uprintf, not debug-gated) when it
-    stops at a record it cannot parse, so the console can. The inverse is checked
-    too: a valid report must produce no such line, or the parser would be refusing
-    good records and every PRC keycap would stay blank. ``needs_console``.
+    The liveness test cannot tell a refusal from a garbage decode. The firmware
+    prints ``Warning: malformed PRC record at byte N`` (uprintf, not debug-gated).
+    A valid report must produce no such line. ``needs_console``.
 
-    ⚠️ **Wait for a quiet console first.** The liveness test before this one sends
-    the same three malformed reports and does not wait for their warnings. Those
-    arrive late, so without the wait each refusal below matched the PREVIOUS
-    report's warning, and this test's own third warning then arrived after the
-    valid report and was blamed on it (2 of 4 rig runs, 2026-11-06/07).
+    ⚠️ **Wait for a quiet console first.** The previous test's warnings arrive
+    late; without the wait each refusal matched the previous report's warning
+    (2 of 4 rig runs, 2026-11-06/07).
     """
     if not _wait_prc_console_quiet(PRC_QUIET_S, timeout=4 * PRC_QUIET_S + PRC_SETTLE_S):
         log("  FAIL: PRC warnings kept arriving before any report was sent")
@@ -3947,32 +3616,21 @@ def test_prc_malformed_record_is_refused(raw: RawHID, log: Callable[[str], None]
 def test_overlay_mapping_widths(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Variable-width overlay mapping (cmd 33, v12) survives every width it uses.
 
-    ⚠️ **This is a liveness/robustness guard, not a round-trip.** cmd 33 is
-    silent by design (it sits in the no-reply overlay-activity group with cmd 21),
-    and no command reads ``display_to_pool`` back — so the test cannot assert the
-    mapping *landed*, only that decoding it does not wedge the master. That is
-    still the coverage that matters here, because the bugs this command shipped
-    with were all in the bit arithmetic:
+    ⚠️ **A liveness guard, not a round-trip.** cmd 33 is silent and nothing reads
+    ``display_to_pool`` back, so the test only shows the decode does not wedge
+    the master. The bugs this command shipped with were in the bit arithmetic:
 
-    * The decoder walks a **different byte pattern per width**. ``gcd(width,8)``
-      decides it: at 8 every value is one whole byte at offset 0; at 10 the
-      offsets stay in {0,2,4,6} and never reach a third byte; **only the odd
-      widths 9 and 11 walk all eight offsets and read a third byte**. Those two
-      are new in v12 and are exactly where the pre-v12 fixed expression computed
-      ``0xff >> (8 - n)`` — a shift by −2 at offset 7, unreachable at 10 bits.
-    * Width 8 is where an unconditional second-byte read ran past the last data
-      byte.
+    * ``gcd(width,8)`` decides the byte pattern. Only the odd widths 9 and 11 walk
+      all eight offsets and read a third byte; there the pre-v12 expression
+      computed ``0xff >> (8 - n)``, a shift by -2 at offset 7.
+    * At width 8 an unconditional second-byte read ran past the last data byte.
 
-    So each of 8/9/10/11 gets a **full** report (every value slot filled, ``from``
-    drawn from the band that needs that width, including the ``>= 1024``
-    GUI-combo band that only protocol 12 can address), and the master must still
-    answer GET_ID after each. Then two out-of-range widths (7 and 17) confirm the
-    ``OVERLAY_MAP_WIDTH_MIN/MAX`` guard clause drops the report instead of
-    slicing garbage — the firmware logs ``REJECTED overlay mapping report: bad
-    width``, visible in the captured console output on a failure.
+    So each of 8/9/10/11 gets a full report (including the ``>= 1024`` GUI-combo
+    band), and the master must answer GET_ID after each. Widths 7 and 17 must be
+    dropped by the ``OVERLAY_MAP_WIDTH_MIN/MAX`` guard (the firmware logs
+    ``REJECTED overlay mapping report: bad width``).
 
-    Side effects are undone: the mapping and usage bits are reset to the
-    power-on identity via cmd 11 ``MAPPING_RESET|USAGE_RESET`` in a finally.
+    Cleanup in a finally: cmd 11 ``MAPPING_RESET|USAGE_RESET``.
     """
     try:
         for width in OVERLAY_MAP_TEST_WIDTHS:
@@ -4021,18 +3679,14 @@ def test_mapping_flags_ride_cmd_33(raw: RawHID, log: Callable[[str], None]) -> b
     """cmd 33 (v21) decodes a report whose width byte carries the prepare and
     enable flags, and still refuses a bad width hidden under them.
 
-    A firmware older than v21 reads 0x60|9 as width 105 and drops the report with
-    ``REJECTED overlay mapping report: bad width 105``: the host would then send
-    every warm switch's mappings into nothing, and every keycap would keep the old
-    app's icons. So the firmware must print no such line for a flagged report. The
-    width-7 report is the positive control: it must produce the line, which proves
-    the console is live at the moment the silence is measured. ``needs_console``.
+    Pre-v21 firmware reads 0x60|9 as width 105 and prints ``REJECTED overlay
+    mapping report: bad width 105``; every keycap would keep the old app's icons.
+    So a flagged report must print no such line. The width-7 report is the
+    positive control: it proves the console is live. ``needs_console``.
 
-    Nothing reads the mapping or the overlay flags back, so the test cannot show
-    that the reset and the enable RAN, only that the report was accepted. Cleanup
-    in a finally: cmd 11 resets mapping and usage, cmd 12 clears the DISPLAY and
-    MIRROR bits the two flags set, and a cleanup the keyboard does not ACK fails
-    the test.
+    The test shows only that the report was accepted, not that the reset and
+    enable ran. Cleanup in a finally (cmd 11, cmd 12 DISPLAY|MIRROR); a cleanup the
+    keyboard does not ACK fails the test.
     """
     report, pairs = _overlay_map_w_report(9)
     flagged = bytes([report[0], report[1], report[2] | MAPPING_FLAG_RESET | MAPPING_FLAG_SHOW]) + report[3:]
@@ -4085,10 +3739,8 @@ MAPPING_OUT_OF_POOL_LINE       = "REJECTED overlay mapping from"
 def _overlay_map_offset_report(width: int, offset: int) -> tuple[bytes, int]:
     """One full cmd-33 report whose every `to` is a real slot plus ``offset``.
 
-    ``from`` values come from 0..(pairs-1), real display positions. The slots
-    are spread evenly over 0..NUM_OVERLAY_SLOTS-1, both ends included, so with
-    offset 600 the `to` values cover the whole no-legend range 600..1199; with
-    1200 every `to` is out of the pool."""
+    Slots are spread over 0..NUM_OVERLAY_SLOTS-1, so offset 600 covers the
+    no-legend range 600..1199 and offset 1200 is out of the pool."""
     pairs = (OVERLAY_MAP_W_BYTES * 8 // width) // 2
     values: list[int] = []
     for i in range(pairs):
@@ -4102,16 +3754,13 @@ def test_mapping_no_legend_pairs(raw: RawHID, log: Callable[[str], None]) -> boo
     """cmd 33 (v25) accepts a `to` offset by 600 as a no-legend pair, and still
     refuses a `to` past 1199.
 
-    The rig has no camera, so it cannot see that the legend is gone. What it can
-    see: a full width-11 report of no-legend pairs (decoded on both halves) leaves
-    the master alive and prints no ``REJECTED overlay mapping from`` line; v24
-    firmware prints one per pair. A report whose `to` values are 1200..1799 must
-    still be refused with that line. That refusal is the positive control: it
-    proves the console is live when the silence is measured. ``needs_console``.
+    The rig cannot see the legend. It checks that a full width-11 report of
+    no-legend pairs prints no ``REJECTED overlay mapping from`` line (v24 prints one
+    per pair). `to` values 1200..1799 must still print it: the positive control.
+    ``needs_console``.
 
-    Cleanup in a finally: cmd 11 resets mapping and usage (which also clears the
-    no-legend bits, stored in the mapping table), and a cleanup the keyboard does
-    not ACK fails the test.
+    Cleanup in a finally: cmd 11 resets mapping and usage (and the no-legend
+    bits); a cleanup the keyboard does not ACK fails the test.
     """
     passed = False
     try:
@@ -4147,28 +3796,20 @@ def test_mapping_no_legend_pairs(raw: RawHID, log: Callable[[str], None]) -> boo
                 + ("ok" if ok else "FAILED — rig left with test mappings until next boot"))
     return passed and ok
 
-# GET_ID stress pass/fail tuning. ``send_repeated`` already retries transient
-# host-side USB errors internally, so each no-answer counted here is a *sustained*
-# silence (~retries x timeout). Two failure shapes must be told apart:
-#   * isolated no-answers = the documented post-overlay "deaf window" — the master
-#     finishes an EEPROM write + a full keycap refresh and, since the split-sync
-#     re-fire fix (qmk #80), may bridge a few extra frames to the slave before it
-#     services HID again. The device recovers within a send or two. EXPECTED.
-#   * a long run of consecutive no-answers = a genuine freeze (the core1 hang):
-#     once core0 wedges it answers nothing from that point on. REGRESSION.
-# So tolerate a small number of isolated misses but fail on a freeze signature.
+# GET_ID stress tuning. ``send_repeated`` already retries transient USB errors, so
+# each no-answer here is a sustained silence. Two shapes:
+#   * isolated no-answers = the post-overlay "deaf window" (EEPROM write + keycap
+#     refresh, plus extra bridged frames since qmk #80). EXPECTED.
+#   * a long run of consecutive no-answers = a freeze (core1 hang). REGRESSION.
 STRESS_FREEZE_RUN = 3   # >= this many consecutive no-answers ⇒ treat as a freeze
 
 
 def classify_get_id_stress(oks: list[bool]) -> tuple[bool, int, int]:
     """Pure pass/fail decision for a GET_ID stress burst from per-send OK flags.
 
-    The burst size is ``len(oks)`` — classify what was actually received, so the
-    flags list and the nominal count can't drift apart. Returns
-    ``(passed, misses, longest_miss_run)``. Fails only on a freeze signature —
-    more than ``max(2, len(oks) // 10)`` total no-answers, or a run of
-    ``>= STRESS_FREEZE_RUN`` consecutive no-answers (a permanent core1 hang
-    answers nothing from the hang point on). Isolated transient misses pass."""
+    Returns ``(passed, misses, longest_miss_run)``. Fails on more than
+    ``max(2, len(oks) // 10)`` misses, or a run of ``>= STRESS_FREEZE_RUN``
+    consecutive misses."""
     max_misses = max(2, len(oks) // 10)
     misses = run = longest = 0
     for ok in oks:
@@ -4184,20 +3825,11 @@ def classify_get_id_stress(oks: list[bool]) -> tuple[bool, int, int]:
 def test_get_id_stress(raw: RawHID, log: Callable[[str], None], n: int = 50) -> bool:
     """N rapid GET_IDs on one persistent connection; reports latency.
 
-    Catches the master freezing under load (the core1-hang symptom and any
-    descriptor/dispatch flakiness). Runs all N exchanges on a single open handle
-    — the way the real host talks to the device — rather than reopening the
-    hidraw node per send: rapid open/close churn trips a host-side USB "Protocol
-    error" (EPROTO) on the Pi that has nothing to do with firmware health.
-    ``send_repeated`` retries such transient errors (and counts them).
+    Catches the master freezing under load. One open handle, as the real host
+    does: reopening hidraw per send trips a host-side EPROTO on the Pi.
 
-    A single isolated no-answer is NOT failed: the immediately-preceding overlay
-    test leaves the master in its transient deaf window — the post-overlay EEPROM
-    write + full keycap refresh, which the split-sync re-fire fix (#80) can
-    lengthen — so an occasional GET_ID times out and then recovers. Only a freeze *signature*
-    (``classify_get_id_stress``) fails. A settle/liveness check first drains the
-    deaf window and still catches a hang carried over from the overlay test.
-    Logs min/avg/max round-trip so a slow-down trend is visible across runs.
+    Isolated misses pass: the previous overlay test leaves a deaf window (#80).
+    Only a freeze signature (``classify_get_id_stress``) fails. Logs min/avg/max.
     """
     if not _master_alive(raw, log):
         log("  FAIL: master not answering GET_ID before stress burst (hang carried "
@@ -4234,12 +3866,9 @@ def _hid_burst(raw: RawHID, log: Callable[[str], None], n: int, what: str,
                timeout_ms: int = 3000) -> tuple:
     """``n`` GET_IDs on one handle while ``what`` is happening; classify + report.
 
-    Returns ``(passed, median_ms)``. Pass/fail uses the same freeze signature as
-    the GET_ID stress test — isolated misses are tolerated, a run of consecutive
-    no-answers is not — because that is the difference between "the main loop is
-    busy" (expected while an animation owns the CPU) and "the main loop is gone".
-    The latency numbers are *reported*, not asserted, since the rig has no
-    published baseline for them yet; see the note in test_idle_eden_screensaver.
+    Returns ``(passed, median_ms)``. Same freeze signature as the stress test:
+    "main loop busy" passes, "main loop gone" fails. Latency is reported, not
+    asserted (no baseline yet).
     """
     responses, latencies, transient = raw.send_repeated(
         bytes([POLY_CHANNEL, CMD_GET_ID]), n, timeout_ms=timeout_ms)
@@ -4260,22 +3889,13 @@ def _hid_burst(raw: RawHID, log: Callable[[str], None], n: int, what: str,
 def test_replay_animation(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The startup animation replays on demand (cmd 31), and the keyboard survives it.
 
-    Cmd 31 had no coverage at all, and it is not merely an ACK to tick off: while
-    the one-shot intro runs it owns the keycaps and renders a frame per
-    housekeeping pass, deliberately **unsliced** (unlike the looping idle
-    screensaver — see test_idle_eden_screensaver). So the properties worth
-    asserting are the ones a wedged or non-terminating animation would break:
+    The intro renders a frame per housekeeping pass, unsliced. Asserts:
 
     1. the command ACKs;
-    2. HID keeps being serviced *between* frames — a burst that goes entirely
-       unanswered means the render never hands the main loop back, which is a
-       hang, not a slow frame;
-    3. the animation **ends by itself** and the master returns to normal
-       responsiveness within a bounded time.
+    2. HID is serviced between frames (a fully unanswered burst is a hang);
+    3. the animation ends by itself within a bounded time.
 
-    The measured HID latency during the animation is logged rather than asserted:
-    it is the number that would move if the frame cost changed, and nobody has a
-    rig baseline for it yet.
+    Latency during the animation is logged, not asserted (no baseline yet).
     """
     resp = raw.send(bytes([POLY_CHANNEL, CMD_REPLAY_ANIM]))
     if not _resp_ok(resp, CMD_REPLAY_ANIM, log, expect_status=ACK):
@@ -4315,30 +3935,17 @@ def test_idle_eden_screensaver(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Idle actually ENGAGES on demand (cmd 15 start), and the Eden screensaver
     keeps servicing HID while it owns the keycaps.
 
-    Three things had no coverage before this and all three have a bug history:
+    * **cmd 15 start**: the old signed arithmetic underflowed for the first
+      FADE_OUT_TIME ms of uptime, so idle never started. The rig sends commands
+      inside that window.
+    * **the idle transition**, confirmed by ``Transition to idle [style=…]`` on
+      the console (``needs_console``).
+    * **the sliced Eden render**: an unsliced frame is ~150 ms without a matrix
+      scan (the "Eden doesn't wake on the first keypress" bug). HID round-trip
+      time is the proxy.
 
-    * **cmd 15 with a non-zero payload** (start idle). Only *stop* was tested. The
-      start path backdates the activity timestamp by a full fade-out interval, and
-      the old signed arithmetic **underflowed for the first FADE_OUT_TIME ms of
-      uptime** — clamped to 0, so idle silently never started. The rig fires its
-      commands within seconds of boot, i.e. inside exactly that window, which
-      makes it the natural place to catch a regression of it.
-    * **the idle transition itself**, confirmed from the firmware console
-      (``Transition to idle [style=…]``) rather than assumed. Without that line the
-      test would pass whether or not anything happened — hence ``needs_console``.
-    * **the sliced Eden render**. The looping screensaver renders keycaps until
-      ``EDEN_IDLE_SLICE_MS`` is spent and then *returns*, resuming mid-frame next
-      pass. Rendered whole instead, a frame is ~150 ms during which the matrix is
-      not scanned — the shipped "Eden doesn't wake on the first keypress" bug. We
-      cannot inject a keypress, so HID round-trip time is the proxy.
-
-    ⚠️ The latency is **reported, not asserted**. A sliced frame should keep
-    round-trips in the tens of ms and an unsliced one push them toward the ~150 ms
-    frame cost, so the median is the number to watch — but the rig has never
-    published a baseline for it, and shipping a threshold guessed from the source
-    is how a check becomes flaky and then ignored. Read the logged median across a
-    few runs, then promote it to an assertion. The freeze signature (no answers at
-    all) IS asserted, because that needs no baseline.
+    ⚠️ Latency is **reported, not asserted**: no rig baseline yet, and a guessed
+    threshold makes the check flaky. The freeze signature IS asserted.
     """
     cur = raw.send(bytes([POLY_CHANNEL, CMD_IDLE_STYLE, 0xFF]))
     if not _resp_ok(cur, CMD_IDLE_STYLE, log, expect_status=ACK) or len(cur) < 4:
@@ -4392,12 +3999,9 @@ def test_idle_eden_screensaver(raw: RawHID, log: Callable[[str], None]) -> bool:
 def _link_soak_report() -> bytes:
     """One cmd-21 mapping report whose pairs are all OFF-SCREEN.
 
-    Every cmd-21 report costs exactly one bridged frame, which is what makes it
-    the cheapest way to generate measurable split-link traffic. The ``from``
-    values are drawn from the high modifier-variant band (>= 90*10), which
-    ``overlay_from_index_visible`` reports as off-screen, so the firmware stages
-    them silently instead of requesting a display refresh per report — the soak
-    then measures the *link*, not the renderer.
+    Each cmd-21 report bridges one frame. ``from`` values >= 90*10 are off-screen,
+    so the firmware requests no refresh and the soak measures the link, not the
+    renderer.
     """
     per_report = (HID_DATA_MAX * 8) // OVERLAY_MAP_IDX_BITS   # 49 values
     values = []
@@ -4410,12 +4014,9 @@ def _link_soak_report() -> bytes:
     return bytes([POLY_CHANNEL, CMD_SEND_OVERLAY_MAPPING]) + data
 
 
-# measure_split_link outcomes. Deliberately THREE, not a bool: "the console
-# produced no summary" is a failure to MEASURE, and a caller that cannot assume
-# a live console (the runner, straight after an apply reboot) must not report it
-# as a dead slave. The distinction is sound because the master prints the
-# summary from send_to_bridge regardless of whether the slave answers — a dead
-# slave still yields two summaries, with transport_fail climbing.
+# measure_split_link outcomes. THREE, not a bool: "no summary" is a failure to
+# MEASURE, and the runner (right after an apply reboot) must not report it as a
+# dead slave. The master prints the summary even when the slave does not answer.
 LINK_OK         = "ok"
 LINK_FAULT      = "fault"
 LINK_NO_SUMMARY = "no-summary"
@@ -4424,12 +4025,8 @@ LINK_NO_SUMMARY = "no-summary"
 def measure_split_link(raw: RawHID, log: Callable[[str], None]) -> str:
     """Bridge a soak of real traffic and assert the link's error DELTA is clean.
 
-    Extracted from :func:`test_split_link_health` so the *runner* can ask the
-    same question at a moment a graded test cannot reach — immediately after a
-    firmware APPLY, once the master has rebooted onto the new image. Both
-    callers must measure the link the same way; two implementations of "is the
-    link healthy" would be free to disagree about the one thing that matters
-    here (that ``nack`` is not a fault).
+    Shared with the runner, which asks right after a firmware APPLY; both must
+    agree that ``nack`` is not a fault.
 
     Returns one of ``LINK_OK`` / ``LINK_FAULT`` / ``LINK_NO_SUMMARY``.
     Restores the mapping table either way.
@@ -4486,30 +4083,19 @@ def measure_split_link(raw: RawHID, log: Callable[[str], None]) -> str:
 def test_split_link_health(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The master↔slave link carries a burst of real traffic with no wire errors.
 
-    The split link is the subsystem with the worst field record in this project
-    (the stuck-idle slave, the missing overlay after an MRU switch, the discarded
-    ``send_to_bridge`` ack) and until now **CI never looked at it**: the firmware
-    prints a health counter and the rig only echoed it into the log.
+    cmd 21 bridges one frame per report, and the firmware prints
+    ``Split link: N tx crc_err=… nack=… transport_fail=… giveup=…`` every 200
+    frames. ~450 reports give at least two summaries; their delta is the error
+    rate of this test's traffic.
 
-    Mechanism: cmd 21 bridges exactly one frame per report, and the firmware
-    prints ``Split link: N tx crc_err=… nack=… transport_fail=… giveup=…`` every
-    200 frames. So sending ~450 of them guarantees at least two summaries, i.e.
-    one fully-measured window, and the delta between them is the error rate of
-    traffic *this test caused* — which is the only honest way to read it:
+    ⚠️ **Absolutes are useless.** A healthy rig has a BOOT burst (crc_err/giveup in
+    the tens); the delta excludes it.
 
-    ⚠️ **Absolutes are useless here.** A healthy rig has a documented BOOT burst
-    (crc_err/giveup in the tens) from the window before the link settles, so any
-    check on the cumulative counters would either fail every run or be set so high
-    it never fires. The delta excludes it by construction.
+    ⚠️ **``nack`` is not an error**: ``SYNC_BUSY``/``SYNC_NACK_REFUSED`` means the
+    wire worked. ``SYNC_BUSY`` arrives on every erase re-poll. The firmware's
+    ``err%`` and ``classify_link_health`` both exclude it.
 
-    ⚠️ **``nack`` is not an error** — a ``SYNC_BUSY``/``SYNC_NACK_REFUSED`` reply
-    means the wire worked and the slave said something other than yes. ``SYNC_BUSY``
-    arrives on every erase re-poll of a flash. The firmware's own ``err%`` excludes
-    it for exactly this reason, and so does ``classify_link_health``.
-
-    This also happens to be the only coverage cmd 21 (the fixed 10-bit mapping
-    older hosts still send) has — cmd 33 got a test at v12 and its predecessor
-    never did.
+    Also the only coverage of cmd 21.
     """
     # This test carries ``needs_console``, so the console IS live here and
     # LINK_NO_SUMMARY means the reports never reached the firmware — a failure.
@@ -4517,13 +4103,9 @@ def test_split_link_health(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 # --- firmware crash record (console line + cmd 39) ---------------------------
-#
-# The firmware records a HardFault / unhandled exception / watchdog timeout into
-# NOLOAD RAM, reboots, and announces it ONCE per boot on the console as
-# ``crash: side=<master|slave> kind=… pc=… … fw=…`` (lib/drivers/crash_record.c). Until
-# now a crash on the rig looked like a boot-burst flake or a dead HID reply; the
-# console line is the firmware's own confession, and a run that shows it must
-# not go green whatever the other tests say.
+# The firmware records a HardFault / exception / watchdog timeout in NOLOAD RAM,
+# reboots, and prints ``crash: side=<master|slave> kind=… pc=… … fw=…`` once per
+# boot (lib/drivers/crash_record.c). A run that shows it must not go green.
 
 CRASH_LINE_MARK = "crash: side="
 CRASH_HID_FLAG_PRESENT = 1 << 0
@@ -4542,14 +4124,10 @@ _CRASH_PHASES    = {0: "unknown", 1: "boot", 2: "loop", 3: "hid", 4: "bridge",
 def describe_crash_record(body: bytes) -> str:
     """One line naming what a cmd 39 record says: kind, phase and its argument.
 
-    The test used to log only the first 8 reply bytes and then CLEAR the record,
-    so a fresh record failed the run while destroying the one thing that says
-    where the board stopped. A BOOT-phase argument is ``step << 8 | sub`` (sub
-    0xE1..0xE3 = the status-panel paint, the keycap logo, the final dwell), so
-    it is printed as ``step.sub`` to match ``polyctl crash show``. Bit 12 is not
-    part of the step: boot_diag.c sets it once core1 has reached core1_entry()
-    (on the sub-step paint marks, and on 0xE1..0xE3 since fw 1.3.2), so 0x15E2
-    prints as ``boot 5.0xE2 core1=1``, not ``boot 21.0xE2``."""
+    A BOOT-phase argument is ``step << 8 | sub`` (sub 0xE1..0xE3 = status panel,
+    keycap logo, final dwell), printed as ``step.sub`` like ``polyctl crash show``.
+    Bit 12 is not part of the step: boot_diag.c sets it once core1 reached
+    core1_entry(), so 0x15E2 prints as ``boot 5.0xE2 core1=1``."""
     rec = body[1:1 + struct.calcsize(_CRASH_REC_FMT)]
     if len(rec) < struct.calcsize(_CRASH_REC_FMT):
         return f"record too short ({len(rec)} bytes)"
@@ -4596,15 +4174,11 @@ HAND_LINE_MARK = "hand: "
 # the time the handedness test asked (rig, 2026-10-07). See ConsoleTap.pin().
 TAP.pin(HAND_LINE_MARK)
 TAP.pin(CRASH_LINE_MARK)
-# ⚠️ ANCHORED, and the optional tail is NOT decoration. boot_diag.c prints
+# ⚠️ ANCHORED, and the optional tail is required. boot_diag.c prints
 #   "hand: %s (%s) slot=%u/%u writer=0x%02X%s"
-# where the last %s is " [EEPROM byte repaired from the stamp]" whenever
-# poly_hand_ee_repaired() is true — a real state, seen on hardware, not a
-# hypothetical. Anchoring with a bare `$` (as a review suggested) would turn
-# every EEPROM-repair boot into a graded FAIL, and nothing here would have
-# caught it: no test covered that banner until this comment was written.
-# Anchoring anyway, WITH the suffix spelled out, is what rejects a trailing
-# garbage line such as `writer=0x550` while keeping the repaired form passing.
+# where the last %s is " [EEPROM byte repaired from the stamp]" when
+# poly_hand_ee_repaired() is true (seen on hardware). A bare `$` would FAIL every
+# repair boot. The spelled-out suffix rejects garbage such as `writer=0x550`.
 _HAND_RE = re.compile(
     r"hand:\s+(LEFT|RIGHT)\s+\((flash stamp|stamped from EEPROM|EEPROM, UNSTAMPED)\)"
     r"\s+slot=(\d+)/(\d+)\s+writer=0x([0-9A-Fa-f]{2})"
@@ -4624,27 +4198,16 @@ _HAND_WRITERS = {0x00, 0x55}
 def classify_hand_line(lines) -> tuple:
     """(ok, message) for the boot banner's ``hand:`` line.
 
-    Pure, so it is unit-testable without a keyboard.
+    Asserts INTERNAL CONSISTENCY, not a side: the HIL role is fixed at compile
+    time, so demanding LEFT or RIGHT would test the bench, not the firmware.
 
-    The assertion is INTERNAL CONSISTENCY, not a particular side: the rig's
-    halves take whatever handedness their flash holds, and the HIL role is fixed
-    at compile time anyway (``POLYKYBD_HIL=left|right``), so demanding LEFT or
-    RIGHT here would be asserting the bench's state rather than the firmware's
-    behaviour.
+    The SOURCE and the record descriptors must agree:
 
-    What must hold is that the SOURCE and the record descriptors agree:
+    * ``flash stamp`` / ``stamped from EEPROM``: a real page index, count >= 1.
+    * ``EEPROM, UNSTAMPED``: "no record" (slot 255, count 0).
 
-    * ``flash stamp`` / ``stamped from EEPROM`` — a record answered or was just
-      written, so it has a real page index and the sector holds at least one.
-    * ``EEPROM, UNSTAMPED`` — nothing was found, so the descriptors must still
-      read "no record" (slot 255, count 0).
-
-    That is exactly the class of bug this firmware keeps producing: a state whose
-    display and effect disagree. A ``stamp_read()`` that reported a hit while the
-    descriptors said "nothing there" (or the reverse) is a broken CRC check, a
-    broken slot scan, or a migration that did not re-scan — and all three would
-    otherwise be invisible, because handedness resolves to *something* either way
-    and the board comes up looking fine.
+    A mismatch is a broken CRC check, slot scan or migration, which is otherwise
+    invisible because handedness resolves to something either way.
     """
     hits = [ln.strip() for ln in lines if HAND_LINE_MARK in ln]
     if not hits:
@@ -4673,21 +4236,11 @@ def classify_hand_line(lines) -> tuple:
 def test_handedness_banner(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Handedness resolution reports itself consistently (boot banner ``hand:``).
 
-    READ-ONLY: it parses a line the firmware already printed at boot. No device
-    writes, no reboot, and nothing persistent is touched — which matters because
-    the handedness stamp lives in its own flash sector and SURVIVES a reflash, so
-    a test that wrote it would leave the rig stamped until someone noticed.
+    READ-ONLY: the stamp survives a reflash, so a test that wrote it would leave
+    the rig stamped. Setting handedness (cmd 25, reboots) stays on the backlog.
 
-    ``docs/FUTURE_TESTS.md`` listed handedness as blocked on "EEPROM read-back /
-    flash-time handedness set". The read-back half of that is no longer missing:
-    the banner now carries ``slot=N/M writer=0xNN`` (qmk ``poly_hand_stamp_slot``
-    / ``_count`` / ``_writer``), so the resolution can be checked from the console
-    without EEPROM access. Setting handedness still needs flash control, and cmd
-    25 additionally reboots, so the write half stays on the backlog.
-
-    ``min_fw`` because those fields did not exist before; older firmware prints a
-    bare ``hand: LEFT (flash stamp)`` and would fail the parse rather than SKIP.
-    ``needs_console`` because without the tap it asserts nothing.
+    ``min_fw``: older firmware prints a bare ``hand: LEFT (flash stamp)`` and
+    would fail the parse. ``needs_console``.
     """
     ok, msg = classify_hand_line(TAP.find_all(HAND_LINE_MARK, mark=_SESSION_MARK))
     log(("  " if ok else "  FAIL: ") + msg)
@@ -4697,13 +4250,9 @@ def test_handedness_banner(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_no_crash_record(raw: RawHID, log: Callable[[str], None]) -> bool:
     """No keyboard half crashed during this run (console ``crash:`` line absent).
 
-    Reads the console tap from the start of THIS run (``begin_session``), so a
-    fault anywhere in the run — during the flash-and-enumerate, inside another
-    test, on the SLAVE (the master pulls the slave's record and prints it as
-    ``side=slave``) — is caught here even when every other test passed around
-    it. It is the LAST entry of the suite, whatever tiers ran, so every other
-    test is inside its window. ``needs_console``: without the tap it can
-    assert nothing and would report a green it did not earn."""
+    Reads the tap from the start of THIS run, so a fault anywhere (flash, another
+    test, the slave as ``side=slave``) is caught. The LAST entry of the suite.
+    ``needs_console``."""
     ok, msg = classify_crash_lines(TAP.find_all(CRASH_LINE_MARK, mark=_SESSION_MARK))
     log(("  " if ok else "  FAIL: ") + msg)
     return ok
@@ -4712,13 +4261,10 @@ def test_no_crash_record(raw: RawHID, log: Callable[[str], None]) -> bool:
 def test_crash_record_command(raw: RawHID, log: Callable[[str], None]) -> bool:
     """CRASH_RECORD (cmd 39, protocol v16+): read both halves, clear, read back.
 
-    ``data[2]`` 0 = this half's archived record, 1 = the slave's (as pulled over
-    the split link), 2 = clear the archive; anything else NACKs. A reply carries
-    ``[flags][48-byte record]``; bit0 = a record is present, bit1 = it is FRESH
-    (recorded by the boot before this one). A fresh record on the rig IS a crash
-    in this run's flash-and-boot and fails; an archived (non-fresh) one is older
-    history, logged and then cleared so the next run starts clean and the clear
-    sub-op is exercised for real."""
+    ``data[2]``: 0 = this half, 1 = the slave, 2 = clear; else NACK. Reply:
+    ``[flags][48-byte record]``, bit0 = present, bit1 = FRESH (previous boot).
+    A fresh record is a crash in this run and fails; an archived one is logged and
+    cleared."""
     def read(which: int):
         resp = raw.send(bytes([POLY_CHANNEL, CMD_CRASH_RECORD, which]))
         log(f"crash-record read {which} -> {resp[:8]!r}…" if resp else f"crash-record read {which} -> None")
@@ -4765,15 +4311,11 @@ def test_crash_record_command(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 def _build_empty_fontpack(abi: int) -> bytes:
-    """A minimal valid 32-byte 'empty' PlyF pack (font_count 0) — the wipe sentinel.
-    Mirrors PolyKybdHost hid_fontpack.build_empty_pack(): header only, body CRC of an
-    empty body. Flashing it to a slot empties that bundle (font_count 0 is a valid
-    pack the firmware accepts → the slot contributes no fonts).
+    """A minimal valid 32-byte 'empty' PlyF pack (font_count 0), the wipe sentinel.
 
-    `abi` is the firmware's FONTPACK_ABI_VERSION (_fontpack_abi()): the firmware
-    refuses any other value. It went from 2 to 3 when the font records changed to
-    absolute addresses; an empty pack has no records, so only the number differs.
-    Asking the keyboard keeps this test right for both."""
+    Mirrors PolyKybdHost hid_fontpack.build_empty_pack(). `abi` is the firmware's
+    FONTPACK_ABI_VERSION, which it requires exactly (2 -> 3 when font records
+    became absolute addresses)."""
     import binascii
     body_crc = binascii.crc32(b"") & 0xFFFFFFFF
     # <4sHHIIIIII: magic, abi, flags, content_version, font_count, font_table_off,
@@ -4831,12 +4373,11 @@ def _doom_slot_begin(raw: RawHID, log: Callable[[str], None],
 
 def _doom_slot_flash(raw: RawHID, log: Callable[[str], None],
                      payload: bytes, bundle_id: int) -> bytes | None:
-    """BEGIN/CHUNK/COMMIT `payload` to one doom pseudo-bundle slot over HID; returns
-    the raw COMMIT reply (the caller checks ACK vs NACK) or None on a transport
-    failure. A BEGIN NACK (firmware without the doom slots) is returned as-is so the
-    caller reports a clear failure — the shipping HIL firmware always builds the
-    slots (qmk-test.yml POLYKYBD_DOOM_PACK=yes), so a NACK now means the routing
-    broke."""
+    """BEGIN/CHUNK/COMMIT `payload` to one doom pseudo-bundle slot over HID.
+
+    Returns the raw COMMIT reply, or None on a transport failure. A BEGIN NACK is
+    returned as-is: the HIL image always builds the slots (POLYKYBD_DOOM_PACK=yes),
+    so a NACK means the routing broke."""
     ready, reply = _doom_slot_begin(raw, log, payload, bundle_id)
     if not ready:
         return reply
@@ -4853,16 +4394,12 @@ def _doom_slot_flash(raw: RawHID, log: Callable[[str], None],
 
 
 def test_doomwad_slot_roundtrip(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """Flash a tiny stub WHX (valid 'IWHX' magic, 2 chunks) to the DOOMWAD pseudo
-    bundle (0x7F) and assert COMMIT ACKs — the COMMIT success gate re-reads the
-    just-written slot and checks the WHX magic in place, so a '.' proves the whole
-    routing chain: pseudo-bundle -> FW_TARGET_DOOMWAD -> the game-data slot at the
-    top of the resource region, on both halves (the BEGIN bridges the slave).
+    """Flash a stub WHX (2 chunks) to the DOOMWAD pseudo bundle (0x7F); COMMIT must ACK.
 
-    Side effect: overwrites the rig's game-data slot with the stub (harmless — the
-    rig never starts the game; a real install rewrites the slot). On firmware
-    without the doom slots the BEGIN NACKs -> FAIL (the shipping HIL image always
-    has the slots, so a NACK is a real routing regression, not tolerated any more)."""
+    The COMMIT gate checks the WHX magic in the written slot, so '.' proves the
+    routing pseudo-bundle -> FW_TARGET_DOOMWAD -> game-data slot on both halves.
+    Side effect: the rig's game-data slot holds the stub (the rig never starts the
+    game). A BEGIN NACK is a FAIL, not tolerated."""
     stub = b"IWHX" + bytes(range(60))   # 64 bytes -> exercises a 2-chunk transfer
     reply = _doom_slot_flash(raw, log, stub, DOOMWAD_BUNDLE_ID)
     if not (reply and len(reply) >= 3 and reply[2] == ord('.')):
@@ -4873,11 +4410,11 @@ def test_doomwad_slot_roundtrip(raw: RawHID, log: Callable[[str], None]) -> bool
 
 
 def test_doompack_commit_magic_gate(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """The DOOMPACK (0x7E) COMMIT gate is an O(1) in-place header check: 'PlyX'
-    magic + image_size fits the slot. Assert both directions: a bad-magic image
-    must NACK, then a minimal valid PlyX header (image_size 0) must ACK — so the
-    slot is left in a well-formed (empty) state, which the game-entry loader
-    refuses gracefully (fire-demo fallback), never a crash."""
+    """The DOOMPACK (0x7E) COMMIT gate checks 'PlyX' magic and that image_size fits.
+
+    A bad-magic image must NACK; a minimal valid header (image_size 0) must ACK.
+    That leaves the slot empty but well-formed: the loader falls back to the fire
+    demo, never crashes."""
     bad = b"NOPE" + b"\x00" * 60
     reply = _doom_slot_flash(raw, log, bad, DOOMPACK_BUNDLE_ID)
     if reply is None:
@@ -4899,48 +4436,30 @@ def test_doompack_commit_magic_gate(raw: RawHID, log: Callable[[str], None]) -> 
 
 
 # --- signed DOOM engine-pack round trip (FW-9, TIER_DOOM) --------------------
-# The magic gate above proves the flash TRANSPORT and the COMMIT header check.
-# These three tests prove the LOAD-time Ed25519 gate in doom_pack_load.c: a pack
-# signed with the key the HIL image was built against loads and the engine runs;
-# a tampered or unsigned pack is refused and the fire demo runs instead. All three
-# read the ungated `doom:` printf console lines (needs_console) — the verdict is
-# NOT observable over HID, only on the console (and the idle-transition line is
-# uprint/debug-gated, so we key off the doom loader's own printf lines).
+# These tests check the load-time Ed25519 gate in doom_pack_load.c: a correctly
+# signed pack loads and runs; a tampered or unsigned pack is refused and the fire
+# demo runs. The verdict is visible only in the ungated `doom:` printf lines
+# (needs_console), not over HID.
 #
-# CI (qmk-test.yml `doom` opt-in) builds the HIL images against an EPHEMERAL key
-# and ships ONE .plyx signed with it via --plyx-valid; the rig derives the tampered
-# and unsigned variants below, so only one artifact crosses and the derivation is
-# unit-tested. Without --plyx-valid these SKIP (the TIER_DOOM gate).
+# CI (qmk-test.yml `doom`) signs ONE .plyx with an ephemeral key and passes it via
+# --plyx-valid; the rig derives the tampered and unsigned variants. Without
+# --plyx-valid these SKIP.
 DOOM_SIG_SIZE = 64  # doom_pack_abi.h DOOM_PACK_SIG_SIZE — the trailing Ed25519 sig
 
-# --- FW-9 follow-up: narrowing the intermittent post-doom slave wedge ---------
-# On a doom-slot reflash AFTER the doom engine has run, the SLAVE half sometimes
-# wedges: the master erases its 52 sectors, then FONTPACK_BEGIN reports the slave
-# not ready (slave_ack=0xe4 = SYNC_GIVEUP) and the flash fails with the board dead.
-# It is a coin-flip, and the qmk-side capture proved the slave never runs doom
-# itself (its core1 is the plain RLE service throughout) — so the doom linkage is
-# a CROSS-LINK effect of the master's IDDQD session (the doom-mirror RLE stream to
-# the slave / the ~150 ms per-frame busy window), not doom on the slave.
+# --- FW-9 follow-up: the intermittent post-doom slave wedge ---------------------
+# A doom-slot reflash AFTER the doom engine has run sometimes wedges the SLAVE:
+# FONTPACK_BEGIN reports it not ready (slave_ack=0xe4 = SYNC_GIVEUP). The slave
+# never runs doom itself, so this is a cross-link effect of the master's IDDQD
+# session.
 #
-# This soak isolates ONE variable: it flashes the SAME ~211 KB engine pack to the
-# doom slot repeatedly with NO IDDQD run between the flashes — the "repeated big
-# pack flashes ALONE" arm. It runs BEFORE the three IDDQD load tests, so none of
-# its flashes is preceded by a doom run. Paired with those tests (the "flash +
-# run" arm), the two outcomes discriminate the trigger:
-#   * this soak WEDGES  -> repeated erases alone suffice; the doom mirror/run is
-#     NOT required, so the fault is the fw_staging erase halt/restart vs the
-#     slave's plain RLE-service core1 (look there, independent of doom).
-#   * this soak is CLEAN but the IDDQD tests wedge -> the doom RUN (IDDQD + the
-#     mirror stream to the slave) is what primes it; look at the doom-mirror path.
-# It flashes MORE times than the IDDQD arm and drops the run, so if flashes alone
-# could trigger it, this arm should trigger it MORE readily, not less.
+# This soak flashes the same ~211 KB pack repeatedly with NO IDDQD run, BEFORE the
+# IDDQD tests. Outcomes:
+#   * soak WEDGES -> repeated erases alone suffice (fw_staging erase vs the slave's
+#     RLE-service core1).
+#   * soak CLEAN, IDDQD tests wedge -> the doom run / mirror stream primes it.
 #
-# ⚠️ COST: each full ~211 KB doom-slot flash is ~5 min of bridged chunk streaming
-# on the rig (measured run #923: 3773 chunks, and slow even on the FIRST flash
-# before any doom run — the stream cost is the bridged-flash baseline, not a
-# post-doom effect). So this soak alone adds ~N×5 min to the doom job. 3 keeps it
-# ~15 min for a P(catch)≈0.66 at a per-flash wedge rate ~0.3; raise it for more
-# confidence at ~5 min/step if the rig has the time.
+# ⚠️ COST: each flash is ~5 min of bridged streaming (run #923: 3773 chunks). 3
+# repeats ~ 15 min for P(catch) ~ 0.66 at a per-flash wedge rate ~0.3.
 DOOM_FLASH_SOAK_REPEATS = 3
 
 _DOOM_VALID_PLYX: "bytes | None" = None
@@ -4976,11 +4495,10 @@ def _doom_strip_sig(pack: bytes) -> bytes:
 
 
 def classify_doom_verdict(lines) -> str:
-    """Reduce the captured `doom:` console lines to one verdict token: 'loaded'
-    (accept), 'invalid' / 'unsigned' (the two FW-9 refusals), or 'none' (the loader
-    logged no signature verdict at all). Pure so it can be unit-tested against the
-    firmware's exact strings without hardware. The two refusals are checked before
-    'loaded' so a stray earlier 'loaded' from a prior attempt can't mask a refusal."""
+    """Reduce captured `doom:` lines to 'loaded', 'invalid', 'unsigned' or 'none'.
+
+    The refusals are checked before 'loaded', so an earlier 'loaded' from a prior
+    attempt cannot mask a refusal."""
     joined = "\n".join(lines)
     if "signature is INVALID" in joined:
         return "invalid"
@@ -4992,13 +4510,11 @@ def classify_doom_verdict(lines) -> str:
 
 
 def _doom_idle_verdict(raw: RawHID, log: Callable[[str], None], pack: bytes):
-    """Flash `pack` to the DOOMPACK slot, engage the IDDQD screensaver, and return
-    ``(committed, lines)`` — whether COMMIT ACKed, and the console lines the loader
-    emitted while trying to load it. The IDDQD idle is what triggers the load; the
-    loader logs its verdict via ungated printf, and `attract screensaver up` fires
-    on BOTH the accept and the fire-demo-fallback paths, so it is the anchor to
-    wait on before reading the verdict out of the captured lines. Stops idle and
-    restores the previous style in a finally."""
+    """Flash `pack` to DOOMPACK, engage IDDQD, return ``(committed, lines)``.
+
+    The IDDQD idle triggers the load. `attract screensaver up` prints on both the
+    accept and the fire-demo path, so it is the line to wait for before reading the
+    verdict. Restores idle and style in a finally."""
     reply = _doom_slot_flash(raw, log, pack, DOOMPACK_BUNDLE_ID)
     if not (reply and len(reply) >= 3 and reply[2] == ord('.')):
         log(f"  FAIL: DOOMPACK COMMIT rejected: {reply!r}")
@@ -5029,19 +4545,12 @@ def _doom_idle_verdict(raw: RawHID, log: Callable[[str], None], pack: bytes):
 
 
 def test_doompack_flash_only_soak(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """Flash the valid engine pack to the doom slot DOOM_FLASH_SOAK_REPEATS times
-    back-to-back with NO IDDQD run in between — the "repeated big pack flashes
-    alone" arm of the post-doom wedge narrowing (see DOOM_FLASH_SOAK_REPEATS).
+    """Flash the valid pack DOOM_FLASH_SOAK_REPEATS times with NO IDDQD run between.
 
-    Each flash exercises the same 52-sector deferred erase + ~211 KB stream +
-    COMMIT that the IDDQD tests do, and bridges the slave (halting/restarting its
-    core1) — but the slave's core1 is never driven by the doom-mirror RLE stream,
-    because no IDDQD idle is engaged. A wedge here (a BEGIN that never becomes
-    ready / a run of no-replies, i.e. slave_ack=0xe4 on the master console) is the
-    finding that repeated erases alone suffice; a clean run across every repeat
-    points the finger at the doom RUN instead. Runs BEFORE the three IDDQD tests
-    so none of its flashes is post-doom-run. Leaves a valid loadable pack in the
-    slot (the accept test re-flashes it anyway)."""
+    The "repeated flashes alone" arm of the post-doom wedge search (see
+    DOOM_FLASH_SOAK_REPEATS). A wedge here (BEGIN never ready, slave_ack=0xe4) means
+    erases alone suffice; a clean run points at the doom run. Leaves a valid pack
+    in the slot."""
     if _DOOM_VALID_PLYX is None:
         log("  FAIL: TIER_DOOM ran without a --plyx-valid pack (runner misconfigured)")
         return False
@@ -5087,11 +4596,11 @@ def test_doompack_signed_load(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 def test_doompack_tampered_refused(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """A pack whose signature bit is flipped is REFUSED at load — header/image/CRC
-    all still valid, so the loader reaches the Ed25519 check and takes the
-    'signature is INVALID' branch, then runs the fire demo instead of branching into
-    the image. This is the core FW-9 property: an unauthenticated pack does not
-    execute."""
+    """A pack with one signature bit flipped is REFUSED at load.
+
+    Header, image and CRC stay valid, so the loader reaches the Ed25519 check,
+    reports 'signature is INVALID' and runs the fire demo. The core FW-9 property:
+    an unauthenticated pack does not execute."""
     if _DOOM_VALID_PLYX is None:
         log("  FAIL: TIER_DOOM ran without a --plyx-valid pack (runner misconfigured)")
         return False
@@ -5136,20 +4645,15 @@ def _fontpack_abort(raw: RawHID) -> None:
 
 
 def test_fontpack_wipe_roundtrip(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """Flash the 32-byte empty-pack sentinel to bundle slot 0 over the REAL HID
-    transport (BEGIN/CHUNK/COMMIT, cmds 0x50-0x52) and assert COMMIT succeeds.
+    """Flash the 32-byte empty-pack sentinel to bundle slot 0 over HID; COMMIT must succeed.
 
-    This is the only HIL test that exercises the actual per-bundle font-pack flash
-    path: the deferred-erase staging, the master-slave bridge, and — the key
-    assertion — the COMMIT success gate (`fontpack_slot_present`), which a field bug
-    once made falsely NACK on a wipe (it gated on the whole-pack `fontpack_present()`,
-    false once every slot is empty). A NACK here is exactly that regression. Then
-    re-reads GET_ID and confirms slot 0 now advertises content_version 0.
+    The only HIL test of the real font-pack flash path (deferred erase, bridge,
+    COMMIT gate `fontpack_slot_present`). A field bug once made COMMIT NACK on a
+    wipe because it gated on the whole-pack `fontpack_present()`. Then checks that
+    GET_ID reports slot 0 at content_version 0.
 
-    Side effect: empties the 'symbol' bundle (slot 0) on the rig. That is harmless on
-    the unattended rig (no host attached) and a real PolyKybdHost re-flashes it on the
-    next connect. The empty-pack flash erases only ~2 sectors, so it is fast. v6+ only
-    (gated in TESTS)."""
+    Side effect: empties the 'symbol' bundle on the rig; the host re-flashes it on
+    the next connect. v6+ only."""
     import binascii
     SLOT = 0
     abi = _fontpack_abi(raw, log)
@@ -5218,32 +4722,17 @@ def test_fontpack_wipe_roundtrip(raw: RawHID, log: Callable[[str], None]) -> boo
 def test_layer_names(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_LAYER_NAMES (cmd 35, protocol v14+): the layers the host may remap, named.
 
-    The host layout editor labels its layer tabs from this. It used to label them
-    from a file generated out of the firmware's keys_com/layers.h at build time, which went
-    stale silently and described an enum the firmware no longer had — so the point
-    of the command is that a name the keyboard states itself cannot drift.
+    ⚠️ The cross-check against id_dynamic_keymap_get_layer_count is the point of
+    this test. Both answers come from the same firmware constant so the editor
+    cannot size its tabs from one and label them from the other. Nothing else
+    catches cmd 35 reporting DYNAMIC_KEYMAP_LAYER_COUNT instead of the write cap.
 
-    ⚠️ The cross-check against id_dynamic_keymap_get_layer_count is the POINT of this
-    test. The firmware answers both from the same constant precisely so the editor
-    cannot size its tab strip from one and label it from the other; if the two ever
-    disagree, the editor draws a tab it has no name for. Nothing else would catch a
-    change that made cmd 35 report DYNAMIC_KEYMAP_LAYER_COUNT instead of the write cap.
+    Payload: [total][count] then count NUL-terminated names. The total bounds the
+    parse, so the zero fill is never read.
 
-    The payload is [total][count] then count NUL-terminated names. The total is
-    read first and bounds everything after it, so the report's zero fill is never
-    examined and an unnamed layer stays expressible.
-
-    Read-only, so there is nothing to restore.
-
-    ``send_and_read_all`` has no built-in retry, and this was the ONE test in its
-    neighbourhood without tolerance for the master's transient deaf windows: on
-    qmk#236's first HIL run the tests on either side each *recovered 1 read
-    timeout* via ``send()``'s retry while this one failed with "no reply" — a
-    false red on a command whose reply is perfectly idempotent (no one-shot
-    marker). Same remedy as the packed language list above: retry the whole
-    exchange (fresh handle each time) when NOTHING arrives. A reply that arrives
-    but fails validation is a real protocol fault and still fails immediately
-    without burning retries.
+    ``send_and_read_all`` has no retry, and qmk#236 failed here with "no reply" on
+    a transient deaf window. The reply is idempotent, so the whole exchange is
+    retried when nothing arrives. A reply that fails validation fails at once.
     """
     packets: list[bytes] = []
     for attempt in range(3):
@@ -5322,21 +4811,15 @@ def test_layer_names(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 
-# Ordered cheap → expensive and dependency-aware:
-#   * the structural enumerate check first (no HID traffic);
-#   * fresh-boot BEFORE any other GET_ID — it must see and consume the one-shot
-#     '*' marker, which is why "raw HID GET_ID" that follows accepts a plain ACK;
-#   * read-only queries and error/bounds paths next (no persistent state change);
-#   * mutate+restore round-trips, then the upload/soak guards which are the most
-#     likely to disrupt the device, last.
+# Ordered cheap -> expensive and dependency-aware:
+#   * fresh-boot BEFORE any other GET_ID: it must consume the one-shot '*' marker;
+#   * read-only queries and error paths next;
+#   * mutate+restore round-trips, then the upload/soak tests, last.
 
 # --- bulk pipe (CDC) -------------------------------------------------------------
-# The firmware's second USB channel (qmk keyboards/polykybd/docs/protocol/bulk-pipe.md): a CDC
-# interface whose bulk endpoints carry large host->master transfers. What the rig
-# can observe: the keyboard's OWN counters read back over the pipe (byte count,
-# chained CRC, bad frames, its clock), so a pass means every byte arrived intact
-# and the keyboard measured the rate itself. No rate threshold is asserted yet:
-# the numbers are logged for a baseline first (docs/FUTURE_TESTS.md).
+# qmk keyboards/polykybd/docs/protocol/bulk-pipe.md. The rig reads back the
+# keyboard's own counters (bytes, chained CRC, bad frames, clock). No rate
+# threshold yet: the numbers are logged for a baseline (docs/FUTURE_TESTS.md).
 PIPE_SOAK_BYTES = 2_000_000
 PIPE_FRAME_PAYLOAD = 4096
 
@@ -5344,10 +4827,8 @@ PIPE_FRAME_PAYLOAD = 4096
 def test_bulk_pipe_soak(raw: RawHID, log: Callable[[str], None]) -> bool:
     """2 MB over the bulk pipe arrive intact, by the keyboard's own count and CRC.
 
-    Also a liveness check across channels: raw HID (GET_ID) still answers after
-    the stream, which is what a stuck main loop or a wedged USB stack would break.
-    Gated by ``bulk_pipe.skip_reason`` (no port = firmware without the pipe; port
-    not writable = rig provisioned before the dialout/udev step of setup.sh).
+    Raw HID (GET_ID) must still answer afterwards: a stuck main loop or USB stack
+    would break that. Gated by ``bulk_pipe.skip_reason``.
     """
     port = bulk_pipe.find_port()
     if port is None:
@@ -5374,12 +4855,11 @@ def test_bulk_pipe_soak(raw: RawHID, log: Callable[[str], None]) -> bool:
     return True
 
 def test_bulk_pipe_fw_chunk_probe(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """FW_CHUNK (pipe protocol 2) answers outside a staging session: an empty frame
-    is the host's cursor probe and must come back NACKed with the keyboard's
-    cursor; a frame with data outside a session must be refused too (nothing is
-    written when no BEGIN opened staging). Read-only: no BEGIN is sent. The real
-    transfer runs in the firmware-apply job (``fw_update.stage_and_verify``, which
-    logs the pipe time and rate). Gated by ``bulk_pipe.fw_chunk_skip_reason``.
+    """FW_CHUNK (pipe protocol 2) answers outside a staging session.
+
+    An empty frame (cursor probe) must be NACKed with the cursor; a data frame must
+    be refused too. No BEGIN is sent. The real transfer runs in the firmware-apply
+    job. Gated by ``bulk_pipe.fw_chunk_skip_reason``.
     """
     port = bulk_pipe.find_port()
     if port is None:
@@ -5425,18 +4905,13 @@ def resource_pipe_payload(size: int = RESOURCE_PIPE_PAYLOAD_SIZE) -> bytes:
 
 
 def test_bulk_pipe_resource_slot(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """A resource slot staged over the bulk pipe: FONTPACK_BEGIN over HID selects the
-    DOOMWAD pseudo bundle, every byte of a 96 KB WHX stub goes over FW_CHUNK frames
-    (pipe protocol 2, the same frames the firmware update uses), and FONTPACK_COMMIT
-    over HID must ACK. The COMMIT gate verifies the staged CRC on both halves and
-    the WHX magic in place, so a '.' proves the pipe wrote the whole image into the
-    slot BEGIN selected, master and slave, not into the firmware staging area.
+    """A resource slot staged over the bulk pipe (BEGIN and COMMIT over HID, 96 KB over FW_CHUNK).
 
-    The pipe must finish on its own here: the host falls back to HID when it stops,
-    and a test that did the same would pass with a pipe that never worked. The HID
-    path of the same slot is ``doom game-data slot round-trip`` just above. Side
-    effect: the rig's game-data slot holds the stub (harmless, the rig never starts
-    the game). Gated by ``bulk_pipe.fw_chunk_skip_reason``."""
+    The COMMIT gate checks the staged CRC on both halves and the WHX magic in
+    place, so '.' proves the pipe wrote the slot BEGIN selected, not the firmware
+    staging area. The pipe must finish on its own: no HID fallback, or a broken
+    pipe would pass. Side effect: game-data slot holds the stub. Gated by
+    ``bulk_pipe.fw_chunk_skip_reason``."""
     payload = resource_pipe_payload()
     ready, reply = _doom_slot_begin(raw, log, payload, DOOMWAD_BUNDLE_ID)
     if not ready:
@@ -5622,12 +5097,9 @@ TESTS = [
     # LAST: it empties the 'symbol' bundle (a host re-flashes it on the next connect).
     # v6+ only; a pre-v6 board SKIPs it (no font-pack flash transport).
     {"name": "font-pack wipe round-trip (v6 flash)", "fn": test_fontpack_wipe_roundtrip, "min_protocol": 6},
-    # Doom easter egg resource slots (pseudo bundles 0x7F/0x7E over the same flash
-    # transport). Not visible in GET_ID (no protocol bump — the transport is the
-    # v6 fontpack flow). The doom firmware is now the shipping shape: qmk-test.yml
-    # builds the HIL images with POLYKYBD_DOOM_PACK=yes, so every HIL run has the
-    # slots — the xfail markers were removed once the rig XPASSed them (qmk #122).
-    # These now hard-PASS on doom firmware and hard-FAIL if the slot routing breaks.
+    # Doom resource slots (pseudo bundles 0x7F/0x7E, v6 fontpack transport; not in
+    # GET_ID). HIL images build them (POLYKYBD_DOOM_PACK=yes), so these hard-FAIL
+    # if the routing breaks (xfail removed in qmk #122).
     {"name": "doom game-data slot round-trip (WHX stub)", "fn": test_doomwad_slot_roundtrip,
      "min_protocol": 6},
     {"name": "doom engine-pack slot magic gate", "fn": test_doompack_commit_magic_gate,
@@ -5638,20 +5110,13 @@ TESTS = [
     {"name": "resource slot staged over the bulk pipe (pipe v2)",
      "fn": test_bulk_pipe_resource_slot, "min_protocol": 6,
      "skip_if": bulk_pipe.fw_chunk_skip_reason},
-    # FW-9 follow-up: narrow the intermittent post-doom slave wedge. This soak
-    # flashes the doom slot DOOM_FLASH_SOAK_REPEATS× back-to-back with NO IDDQD run — the
-    # "repeated erases alone" arm. It runs BEFORE the three IDDQD tests (so none of
-    # its flashes is post-doom-run); a wedge here vs a clean-here-but-wedge-there
-    # discriminates whether the doom RUN is required to prime the fault. TIER_DOOM
-    # (needs the signed --plyx-valid pack and is slow, same as the load tests).
+    # Post-doom wedge search: flash-only soak, BEFORE the IDDQD tests so none of
+    # its flashes follows a doom run. TIER_DOOM (needs --plyx-valid; slow).
     {"name": "doom engine-pack flash-only soak (no IDDQD run)",
      "fn": test_doompack_flash_only_soak, "min_protocol": 6,
      "needs_console": True, "tier": TIER_DOOM},
-    # FW-9: the LOAD-time Ed25519 gate on the executable engine pack. TIER_DOOM
-    # (its own opt-in): they flash a ~230 KB signed .plyx and drive the IDDQD
-    # screensaver, and need a signed pack CI builds only on the `hil-doom` label. The
-    # tampered/unsigned variants are derived from the signed one on the rig. LAST,
-    # after the magic gate: they leave a real (or refused) pack in the slot.
+    # FW-9 load-time Ed25519 gate. TIER_DOOM (needs the signed pack, `hil-doom`
+    # label). LAST: they leave a real or refused pack in the slot.
     {"name": "doom signed engine-pack loads (FW-9 accept)",
      "fn": test_doompack_signed_load, "min_protocol": 6,
      "needs_console": True, "tier": TIER_DOOM},
