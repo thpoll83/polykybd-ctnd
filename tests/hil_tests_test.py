@@ -1014,6 +1014,13 @@ class PackedLangListTest(unittest.TestCase):
         dev = self.FakeDevice(49, pairs, 2)
         self.assertEqual(hil_tests._read_packed_lang_codes(dev, lambda m: None), ["enUS", "deDE"])
 
+    def test_an_unknown_protocol_fails_instead_of_guessing_the_width(self):
+        dev = self.FakeDevice(49, self._pair("enUS"), 1)
+        dev.send = lambda data, timeout_ms=3000, attempts=3: None   # GET_ID never answers
+        msgs = []
+        self.assertIsNone(hil_tests._read_packed_lang_codes(dev, msgs.append))
+        self.assertTrue(any("count width is unknown" in m for m in msgs))
+
     def test_more_than_255_languages(self):
         pairs = (self._pair("enUS") + self._pair("deDE")) * 150
         dev = self.FakeDevice(49, pairs, 300)

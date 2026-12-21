@@ -647,8 +647,17 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
     master's boot-time busy window. So: longer timeouts, and the whole exchange
     is retried (fresh handle) when the payload is empty or short. A complete
     payload that does not decode fails at once."""
-    proto = _device_protocol(raw)
-    count_bytes = 2 if proto is not None and proto >= LANG16_MIN_PROTOCOL else 1
+    # The count's width depends on the protocol, so an unknown protocol fails here
+    # rather than parsing a v49 list with a 1-byte count (the pairs would shift).
+    proto = None
+    for _ in range(max(1, attempts)):
+        proto = _device_protocol(raw)
+        if proto is not None:
+            break
+    if proto is None:
+        log("  FAIL: GET_ID gave no protocol, so the cmd 27 count width is unknown")
+        return None
+    count_bytes = 2 if proto >= LANG16_MIN_PROTOCOL else 1
     last_err = "no packed-list packets received"
     for attempt in range(max(1, attempts)):
         packets = raw.send_and_read_all(
