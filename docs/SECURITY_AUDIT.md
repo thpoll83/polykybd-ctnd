@@ -213,7 +213,7 @@ does not run.
 
 **Accepted.** A flash already monopolises the device by design, this only extends it by
 the user's decision time, and the failure mode is an honest error rather than a stale
-answer (see the `polyctl fw version` note in `PolyKybdHost/CLAUDE.md` — returning a cached
+answer (see the `polyctl fw version` note in `polykybd-claude/docs/repos/PolyKybdHost.md` — returning a cached
 value instead was the actual bug). Worth revisiting only if the daemon ever needs to serve
 something time-critical during a flash.
 
