@@ -709,11 +709,36 @@ def test_get_lang(raw: RawHID, log: Callable[[str], None]) -> bool:
     return True
 
 
+LANG16_MIN_PROTOCOL = 49   # cmd 27 starts with a 2-byte count (LE) from protocol 49
+
+
+def _device_protocol(raw: RawHID):
+    """The PROTOCOL_VERSION the device advertises in GET_ID, or None."""
+    resp = raw.send(bytes([POLY_CHANNEL, CMD_GET_ID]))
+    if not resp or len(resp) < 3 or resp[0] != POLY_CHANNEL or resp[1] != CMD_GET_ID:
+        return None
+    return (parse_device_caps(_reply_text(resp)) or {}).get("protocol")
+
+
+def _decode_lang_pairs(pairs: bytes, count: int, on_skip=None) -> list:
+    """Decode `count` (ISO 639, ISO 3166) index pairs with the frozen table's
+    decode_packed, which takes a 1-byte count: the pairs go to it in groups of 255."""
+    out = []
+    for first in range(0, count, 255):
+        n = min(255, count - first)
+        group = bytes([n]) + bytes(pairs[2 * first:2 * (first + n)])
+        skip = None if on_skip is None else \
+            (lambda pos, li, ci, first=first: on_skip(first + pos, li, ci))
+        out += decode_packed(group, on_skip=skip)
+    return out
+
+
 def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
                             attempts: int = 3):
     """Read GET_LANG_LIST_PACKED (cmd 27) and decode it to a list of 'llCC' codes.
 
-    The list is a count byte + two ISO index bytes per language, possibly split
+    The list is a count (1 byte; 2 bytes LE from protocol 49) + two ISO index bytes
+    per language, possibly split
     across several reports; the leading count makes the total length deterministic
     (no reliance on a read timeout). Decodes via the shared frozen
     station/iso_lang_country.py table. The payload is binary, so reports are
@@ -738,6 +763,8 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
     than failing on a single slow transfer. A *complete* payload that won't decode
     (bad index) is a real table fault, not a timing blip, so that fails
     immediately without burning the retries."""
+    proto = _device_protocol(raw)
+    count_bytes = 2 if proto is not None and proto >= LANG16_MIN_PROTOCOL else 1
     last_err = "no packed-list packets received"
     for attempt in range(max(1, attempts)):
         packets = raw.send_and_read_all(
@@ -757,11 +784,11 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
                 detail = header_err[0].strip()  # _resp_ok messages start with "FAIL: "
                 detail = detail[5:].strip() if detail.startswith("FAIL:") else detail
                 last_err = f"non-ACK / garbled header packet: {detail}"
-            elif not payload:
-                last_err = "packed reply had only headers, no payload (count byte missing)"
+            elif len(payload) < count_bytes:
+                last_err = "packed reply had only headers, no payload (count missing)"
             else:
-                count = payload[0]
-                total = 1 + 2 * count
+                count = int.from_bytes(payload[:count_bytes], "little")
+                total = count_bytes + 2 * count
                 if len(payload) < total:
                     # Almost certainly the master's boot-time busy window cut the
                     # read short — retry the whole exchange before giving up.
@@ -769,8 +796,8 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
                 else:
                     skipped = []  # index pairs the frozen table couldn't resolve
                     try:
-                        codes = decode_packed(
-                            payload[:total],
+                        codes = _decode_lang_pairs(
+                            payload[count_bytes:total], count,
                             on_skip=lambda pos, li, ci: skipped.append((pos, li, ci)))
                     except (KeyError, IndexError) as e:
                         log(f"  FAIL: could not decode packed list: {e}")
@@ -778,7 +805,7 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
                     if len(codes) != count:
                         # A drifted index pair is dropped by decode_packed, so name it
                         # (frozen-table-vs-firmware drift) instead of a bare count miss.
-                        log(f"  FAIL: decoded {len(codes)} codes but count byte says "
+                        log(f"  FAIL: decoded {len(codes)} codes but the count says "
                             f"{count} (unknown/skipped index pairs: {skipped})")
                         return None
                     if attempt:
@@ -2888,6 +2915,12 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
     if info["lang_number"] != user_lang.FIRST_LANG + slot:
         log(f"  FAIL: slot {slot} has language number {info['lang_number']}, "
             f"not {user_lang.FIRST_LANG + slot}")
+        return False
+    proto = _device_protocol(raw)
+    if proto is not None and proto >= user_lang.LANG16_MIN_PROTOCOL and \
+            info["lang_number16"] != user_lang.FIRST_LANG16 + slot:
+        log(f"  FAIL: slot {slot} has 16-bit language number {info['lang_number16']}, "
+            f"not {user_lang.FIRST_LANG16 + slot} (protocol {proto})")
         return False
     original_slot = None
     if info["filled"]:
