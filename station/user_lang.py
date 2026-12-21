@@ -22,7 +22,9 @@ from typing import Iterator, Optional, Tuple
 
 CMD_USER_LANG = 51
 USER_LANG_MIN_PROTOCOL = 48
-FIRST_LANG = 252
+FIRST_LANG = 252            # the slots' byte form, info [24] (their numbers in v48)
+FIRST_LANG16 = 8189         # the slots' language numbers from protocol 49, info [28..29]
+LANG16_MIN_PROTOCOL = 49
 TAG_BYTES = 9
 _TAG_RE = re.compile(r"([a-z]{2,3})(?:-([A-Z][a-z]{3}))?-([A-Z]{2})")
 
@@ -112,14 +114,22 @@ def parse_status(resp) -> Optional[Tuple[int, int, int]]:
 
 def parse_info(resp) -> Optional[dict]:
     """{"available", "filled", "override", "other_half", "tag" (the 9-byte record),
-    "base_lang", "lang_number", "slots"}, or None."""
+    "base_lang", "lang_number", "base_lang16", "lang_number16", "slots"}, or None.
+
+    "base_lang" and "lang_number" are the byte form ([19], [24]: 0xFF none, 252 + slot).
+    From protocol 49 the reply also has the 16-bit values at [26..27] and [28..29]
+    (0xFFFF none, 8189 + slot); before that those bytes are 0 and both are None. A
+    slot's 16-bit number is never 0, so a 0 there means an older firmware."""
     if not _is_reply(resp, 25) or resp[3] != ST_OK:
         return None
     flags = resp[9]
+    wide = len(resp) >= 30 and (resp[28] | resp[29]) != 0
     return {"available": bool(flags & INFO_AVAILABLE), "filled": bool(flags & INFO_FILLED),
             "override": bool(flags & INFO_OVERRIDE), "other_half": bool(flags & INFO_OTHER_HALF),
             "tag": bytes(resp[10:19]), "base_lang": resp[19],
-            "lang_number": resp[24], "slots": resp[5]}
+            "lang_number": resp[24], "slots": resp[5],
+            "base_lang16": (resp[26] | resp[27] << 8) if wide else None,
+            "lang_number16": (resp[28] | resp[29] << 8) if wide else None}
 
 
 def parse_read(resp) -> Optional[bytes]:

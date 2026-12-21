@@ -977,6 +977,58 @@ class LayerNamesRetryTest(unittest.TestCase):
         self.assertEqual(dev.exchanges, 1)
 
 
+class PackedLangListTest(unittest.TestCase):
+    """cmd 27 has a 1-byte count before protocol 49 and a 2-byte count (LE) from it."""
+
+    class FakeDevice:
+        def __init__(self, proto: int, pairs: bytes, count: int):
+            self.proto = proto
+            width = 2 if proto >= hil_tests.LANG16_MIN_PROTOCOL else 1
+            payload = count.to_bytes(width, "little") + pairs
+            self.reports = []
+            for off in range(0, len(payload), 61):
+                body = payload[off:off + 61]
+                self.reports.append((bytes([POLY_CHANNEL, hil_tests.CMD_GET_LANG_LIST_PACKED, ACK])
+                                     + body).ljust(64, b"\x00"))
+
+        def send(self, data, timeout_ms: int = 3000, attempts: int = 3):
+            ident = f"Split72 1.23.4 P{self.proto} HW1 ".encode()
+            return (bytes([POLY_CHANNEL, hil_tests.CMD_GET_ID, ACK]) + ident).ljust(64, b"\x00")
+
+        def send_and_read_all(self, data, **kwargs):
+            return list(self.reports)
+
+    # The index pair the frozen table has for a code.
+    @staticmethod
+    def _pair(code: str) -> bytes:
+        from station.iso_lang_country import LANG_CODES, COUNTRY_CODES
+        return bytes([LANG_CODES.index(code[:2]), COUNTRY_CODES.index(code[2:])])
+
+    def test_one_byte_count_before_protocol_49(self):
+        pairs = self._pair("enUS") + self._pair("deDE")
+        dev = self.FakeDevice(48, pairs, 2)
+        self.assertEqual(hil_tests._read_packed_lang_codes(dev, lambda m: None), ["enUS", "deDE"])
+
+    def test_two_byte_count_from_protocol_49(self):
+        pairs = self._pair("enUS") + self._pair("deDE")
+        dev = self.FakeDevice(49, pairs, 2)
+        self.assertEqual(hil_tests._read_packed_lang_codes(dev, lambda m: None), ["enUS", "deDE"])
+
+    def test_an_unknown_protocol_fails_instead_of_guessing_the_width(self):
+        dev = self.FakeDevice(49, self._pair("enUS"), 1)
+        dev.send = lambda data, timeout_ms=3000, attempts=3: None   # GET_ID never answers
+        msgs = []
+        self.assertIsNone(hil_tests._read_packed_lang_codes(dev, msgs.append))
+        self.assertTrue(any("count width is unknown" in m for m in msgs))
+
+    def test_more_than_255_languages(self):
+        pairs = (self._pair("enUS") + self._pair("deDE")) * 150
+        dev = self.FakeDevice(49, pairs, 300)
+        codes = hil_tests._read_packed_lang_codes(dev, lambda m: None)
+        self.assertEqual(len(codes), 300)
+        self.assertEqual(codes[255:257], ["deDE", "enUS"])
+
+
 class DoomSlotFlashBeginTest(unittest.TestCase):
     """The doom-slot FONTPACK_BEGIN poll: a cheap erase-busy ``~`` (~0.3 s) and an
     expensive no-reply (~45 s, 3 attempts x 15 s). A dead board must fail after

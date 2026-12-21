@@ -46,7 +46,17 @@ class UserLangPackingTest(unittest.TestCase):
         self.assertEqual((info["filled"], info["override"], info["other_half"], info["tag"],
                           info["base_lang"], info["lang_number"]),
                          (True, False, True, b"la\0\0\0\0\0VA", 0xFF, 253))
+        self.assertIsNone(info["lang_number16"])
         self.assertIsNone(ul.parse_info(bytes(resp[:10])))
+
+    def test_parse_info_16_bit_numbers(self):
+        resp = bytearray(64)
+        resp[0:5] = bytes([ord("P"), 51, ord("."), 0, 2])
+        resp[5], resp[9] = 3, ul.INFO_AVAILABLE | ul.INFO_FILLED | ul.INFO_OVERRIDE
+        resp[19], resp[24] = 5, 254
+        resp[26:30] = bytes([0x2C, 0x01, 0xFF, 0x1F])   # base 300, number 8191
+        info = ul.parse_info(bytes(resp))
+        self.assertEqual((info["base_lang16"], info["lang_number16"]), (300, ul.FIRST_LANG16 + 2))
         self.assertIsNone(ul.parse_info(b"P\x30." + bytes(61)))
 
 
