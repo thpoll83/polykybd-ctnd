@@ -94,22 +94,14 @@ class FlashController:
                 f"uhubctl gave no answer within {UHUBCTL_TIMEOUT_S} s (port {port})") from exc
 
     def _flash_with_picotool(self, firmware_path: str, log, device=None) -> None:
-        # picotool talks to the RP2040 bootrom over the PICOBOOT USB interface
-        # (VID:PID 2e8a:0003), which the bootrom exposes whenever the chip is in
-        # BOOTSEL mode. This is independent of whether valid firmware is already
-        # flashed (a blank board powers straight into BOOTSEL) and independent of
-        # any OS mass-storage auto-mount — so it works even when no firmware is
-        # present, and is not affected by the desktop "Removable Medium Found"
-        # prompt that prevents /media/**/RPI-RP2 from appearing.
-        #
-        # picotool accepts .uf2, .bin and .elf. It writes diagnostics to stdout,
-        # not stderr.
+        # picotool talks to the bootrom's PICOBOOT interface (2e8a:0003), which
+        # works with no firmware present and without the RPI-RP2 mass-storage
+        # mount. It accepts .uf2, .bin and .elf and logs to stdout.
         #
         # ``device`` is the (bus, address) of the half this flash put into
-        # BOOTSEL. Without it picotool refuses to choose when the OTHER half is in
-        # BOOTSEL too ("Command requires a single RP-series device to be
-        # targeted", exit 248), and every run then aborts at the first flash
-        # until someone resets that half by hand (qmk#363, 2026-10-29).
+        # BOOTSEL. Without it picotool refuses when the OTHER half is in BOOTSEL
+        # too ("Command requires a single RP-series device to be targeted", exit
+        # 248) and every run aborts at the first flash (qmk#363, 2026-10-29).
         target = _picotool_target(device)
         log(f"[flash] loading with picotool: {firmware_path}"
             + (f" (bus {device[0]} address {device[1]})" if device else ""))
@@ -169,18 +161,12 @@ class FlashController:
         and return its (bus, address); raise a clear, side-specific error if none
         shows within ``timeout``.
 
-        ``before`` is the BOOTSEL set taken just before this half was reset. The
-        reset re-enumerates the half, so it comes back at a new address even when
-        it was in BOOTSEL already, and the new entry is this half whatever state
-        the other one is in.
+        ``before`` is the BOOTSEL set taken just before this half was reset; the
+        reset gives the half a new address, so the new entry is this half.
 
-        Replaces a blind ``sleep`` before picotool: a board enumerates ~0.5–2 s
-        after reset, but the second half flashed (the first reboots and churns the
-        shared USB) can take longer, and a disconnected / held-in-reset half never
-        shows at all. Polling tolerates the slow case and turns the latter into an
-        actionable message instead of picotool's generic 'no RP-series devices'.
-        The caller keeps BOOTSEL asserted throughout so the bootrom keeps
-        sampling it."""
+        A board enumerates ~0.5-2 s after reset, the second half can take longer,
+        and a disconnected half never shows: polling handles both. The caller
+        keeps BOOTSEL asserted throughout."""
         deadline = time.monotonic() + timeout
         scanned, scan_error = False, None
         while time.monotonic() < deadline:

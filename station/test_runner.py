@@ -40,12 +40,9 @@ CMD_GLYPH_SCRIPT = 0x1E  # 30: glyph script; v26 adds the placement op byte
 GLYPH_PLACEMENT_MIN_PROTOCOL = 26
 ACK              = ord(".")
 
-# VIA-style "reset dynamic keymap" report. Unlike the 'P'-channel commands above,
-# this is a bare report whose first byte is the VIA command id (no 'P' marker):
-# the firmware routes data[0]==0x06 to legacy_command_kb(), which calls
-# dynamic_keymap_reset(), bridges the reset to the slave over the split link, and
-# echoes the request back unchanged (no "P<cmd>." ACK). Same id PolyKybdHost uses
-# in PolyKybd.reset_dynamic_keymap(). See keyboards/polykybd/lib/hid/hid_com.c.
+# VIA "reset dynamic keymap": a bare report, first byte 0x06 (no 'P' marker). The
+# firmware resets both halves and echoes the request (no "P<cmd>." ACK). Same as
+# PolyKybdHost's PolyKybd.reset_dynamic_keymap(). See lib/hid/hid_com.c.
 VIA_DYNAMIC_KEYMAP_RESET = 0x06
 
 # USB suspend with Eden on core1 (see TestRunner.suspend_wake_eden).
@@ -61,11 +58,9 @@ SUSPEND_OS_PINS = (1, 2)
 SUSPEND_EDEN_RUN_S = 1.5   # Eden keycap jobs flowing on core1 before the suspend
 SUSPEND_HOLD_S = 3.0       # the firmware runs its suspend tick (and flush) in here
 # The firmware prints a recorded stall on the first raw HID report after the wake
-# (core1_stall_report() in hid_com.c), which is the GET_ID probe, and repeats it on
-# the next report at least 10 s later (CORE1_STALL_REPORT_GAP_MS), 3 copies in all.
-# The console reattaches about a second after the rebind, so the first copy can be
-# lost. Probing for this long, once a second, makes the second copy reach a live
-# console.
+# (core1_stall_report()) and again >= 10 s later (CORE1_STALL_REPORT_GAP_MS), 3
+# copies in all. The console reattaches ~1 s after the rebind and can miss the
+# first, so probe long enough to catch the second.
 SUSPEND_STALL_WAIT_S = 12.0
 STALL_PATTERN = "core1 stalled"
 
@@ -73,13 +68,9 @@ STALL_PATTERN = "core1 stalled"
 def should_restore_slave(apply_result: dict, two_masters: bool) -> bool:
     """Whether to put the slave's own image back after the apply, UNGRADED.
 
-    An apply on this rig turns the slave into a second master (it installs the
-    master's image, see :meth:`TestRunner.firmware_apply_roundtrip`). The graded
-    follow-up, :meth:`TestRunner.post_apply_split_link`, restores it, but only
-    when the caller opts in, which a plain push to PolyKybd does not. Without
-    a restore the rig then stays with two masters until the next run's flash:
-    the right half dark, no split link, and the UI's phase measurement running
-    into a 90 s BEGIN timeout (2026-11-26, after the fwapply job of a merge).
+    An apply turns the rig's slave into a second master. Without a restore the
+    rig keeps two masters until the next flash: right half dark, no split link,
+    the UI's phase measurement hits a 90 s BEGIN timeout (2026-11-26).
 
     Only after a PASSED apply: a failed one leaves state someone has to read.
     """
@@ -89,30 +80,16 @@ def should_restore_slave(apply_result: dict, two_masters: bool) -> bool:
 def should_reflash_slave(apply_result: dict, enabled: bool) -> bool:
     """Whether to finish the link question by re-flashing the slave.
 
-    Pure, and extracted rather than left inline, because it is the switch that
-    decides whether :meth:`TestRunner.post_apply_split_link` runs at all — and a
-    one-line gate nobody exercises is how the first cut of the post-apply link
-    check shipped inert (it read a console the suite had already stopped, so it
-    returned UNVERIFIED on every run while looking correct in the diff).
+    Pure so it is tested: the first post-apply link check shipped inert (it read
+    a stopped console and returned UNVERIFIED on every run).
 
-    Two conditions, and neither is cosmetic:
+    * a FAILED apply has nothing to follow up; a re-flash would overwrite the
+      state someone has to read;
+    * a link already measured healthy needs no re-flash. (On this rig it never
+      is: the slave becomes a second master.)
 
-    * a FAILED apply has nothing to follow up — the diagnosis is the apply's,
-      and re-flashing the slave would overwrite the state someone has to read;
-    * a link the apply already measured as healthy is answered. Re-flashing
-      there costs a full BOOTSEL cycle to learn what is already known.
-
-    On this rig the second is effectively always false (an apply converts the
-    slave into a second master, so the in-apply check can only report
-    UNVERIFIED), but that is a property of the rig's per-side images, not of the
-    contract — a single-image rig would take the skip.
-
-    ``enabled`` is the caller's opt-in and is checked FIRST, so the whole
-    follow-up is off unless asked for. It defaults off because this runs inside
-    the apply job, and ``require_fwapply_run.py`` gates publishing on that job's
-    conclusion being ``success`` — so anything that can fail here can refuse a
-    release. It has never executed against the rig; turning it on per-merge is a
-    decision to make after a clean proof run, not before one.
+    ``enabled`` is checked FIRST and defaults off: this runs in the apply job,
+    which ``require_fwapply_run.py`` requires green for a release.
     """
     return (enabled
             and apply_result.get("status") == "pass"
@@ -135,23 +112,17 @@ class TestRunner:
     def raw(self) -> RawHID:
         """The shared Raw HID channel.
 
-        Exposed so a sibling runner (``station.perf_runner``) can drive the device
-        through the same handle bookkeeping — notably ``timeouts_recovered`` /
-        ``timeouts_failed`` — instead of opening a second, uncoordinated one."""
+        ``station.perf_runner`` uses it so ``timeouts_recovered`` /
+        ``timeouts_failed`` count on one handle."""
         return self._raw
 
     def flash_halves(self, left_uf2: str, right_uf2: str) -> None:
         """Validate the per-side image pairing, then flash both halves.
 
-        Split out of :meth:`flash_and_test` so the perf runner reuses the exact
-        same ordering and the same HIL-pairing guard rather than reimplementing
-        them (a swapped pair silently makes both halves master)."""
-        # HIL images are built per side (POLYKYBD_HIL=left/right). If either path
-        # looks like a HIL image, enforce the per-side contract before touching
-        # hardware — flashing one master image (or a swapped pair) to both halves
-        # makes both enumerate as master, the failure this build exists to prevent.
-        # Production deploys (non-_hil names, often the same image to both halves)
-        # are intentionally not constrained.
+        Shared with the perf runner (a swapped pair makes both halves master)."""
+        # If either path is a HIL image, enforce the per-side pairing: one master
+        # image on both halves makes both enumerate as master. Production deploys
+        # (non-_hil names) are not constrained.
         left_name, right_name = os.path.basename(left_uf2), os.path.basename(right_uf2)
         if ("_hil" in left_name or "_hil" in right_name) and not (
             left_name.endswith("_hil_left.uf2") and right_name.endswith("_hil_right.uf2")
@@ -173,10 +144,7 @@ class TestRunner:
                        tutorial: bool = False) -> dict:
         """Flash both halves and run ``tests`` against the master.
 
-        ``extended`` opts the run into the slow tier — the animation/idle checks,
-        the split-link soak, the USB suspend rounds and the reboot power cycle,
-        together a minute or two — which is otherwise skipped so the per-push gate stays fast. See
-        ``hil_tests.TIER_EXTENDED``.
+        ``extended`` opts into the slow tier (``hil_tests.TIER_EXTENDED``).
         """
         results = []
         self._two_masters_after_apply = False   # set again by this run's apply, if any
@@ -189,12 +157,9 @@ class TestRunner:
             self.log("[runner] waiting for keyboard to enumerate...")
             time.sleep(3)
 
-            # The QMK HID console (debug log streaming) is diagnostic only — it
-            # requires CONSOLE_ENABLE in the firmware. Current PolyKybd builds do
-            # stream [qmk] lines, but a build with it off, or any transient open
-            # failure, must not fail the test run — so treat startup as
-            # best-effort. (When it IS enabled the reader thread is live, which is
-            # why HIDConsole.stop() must join it before closing the handle.)
+            # The HID console is diagnostic only (needs CONSOLE_ENABLE), so start
+            # it best-effort. A live reader is why HIDConsole.stop() must join it
+            # before closing the handle.
             console_started = False
             try:
                 # Echo every chunk into the run log AND into the shared tap, so a
@@ -220,14 +185,8 @@ class TestRunner:
             # times out HID reads, so the marker-sensitive GET_ID tests don't run
             # inside it (see wait_for_master_ready).
             self.wait_for_master_ready()
-            # Clear any dynamic keymap left in the keyboard's EEPROM by a previous
-            # firmware whose layer layout differs from the freshly-flashed build.
-            # A UF2/HID flash does not erase the wear-leveled EEPROM, and the
-            # firmware has no build-date magic that auto-resets it, so a stale
-            # keymap survives the flash and can make the rig behave as if it were
-            # running the old layout. Reset it before the suite so every run starts
-            # from the compiled defaults. Best-effort — a failure here is logged
-            # but does not abort the run.
+            # A flash does not erase EEPROM, so a keymap from an older layer
+            # layout survives. Reset to the compiled defaults. Best-effort.
             self._reset_keymap()
             # The keymap reset triggers a master->slave sync; wait for that (and
             # the post-cold-flash split-sync settling in general) to clear before
@@ -239,14 +198,9 @@ class TestRunner:
                 name = test.get("name", "unnamed")
                 if watch is not None:
                     watch.phase = name
-                # Capability gate: skip (do NOT fail) a test the flashed firmware
-                # can't yet satisfy — e.g. a protocol-v3 command checked before
-                # the v3 firmware is deployed. The device advertises its
-                # fw/protocol version in GET_ID, so a gated test un-skips itself
-                # automatically once a firmware meeting the requirement is
-                # flashed. Caps are read lazily (only when a gated test is first
-                # reached) which is after test_fresh_boot_marker has consumed the
-                # one-shot '*' marker, so the gate's GET_ID doesn't disturb it.
+                # Capability gate: SKIP a test the flashed firmware cannot satisfy
+                # yet. Caps are read lazily, after test_fresh_boot_marker consumed
+                # the '*' marker.
                 if (test.get("min_protocol") is not None or test.get("max_protocol") is not None
                         or test.get("min_fw")
                         or test.get("needs_console") or test.get("tier")
@@ -288,11 +242,8 @@ class TestRunner:
                     elif passed:
                         status = "pass"
                     elif timed_out:
-                        # The check failed on a dropped reply (even after send()'s
-                        # one retry), not on wrong data — a transient rig USB/link
-                        # hiccup. Record it as a non-failing WARNING so the run
-                        # stays green but the blip is on the record. A genuine
-                        # wrong value/status (response present) still FAILs.
+                        # Failed on a dropped reply (after send()'s retries), not on
+                        # wrong data: a non-failing WARN. Wrong data still FAILs.
                         status = "warn"
                     else:
                         status = "fail"
@@ -343,13 +294,10 @@ class TestRunner:
                 # — the last line is usually the interesting one.
                 TAP.flush()
 
-            # Firmware-update coverage: drive the keyboard's own HID update path
-            # (BEGIN -> CHUNK -> COMMIT) with the built .bin. This is the one
-            # path the UF2/BOOTSEL flash never exercises, and the most split-link-
-            # sensitive code in the firmware. Stage + verify only (no APPLY), so
-            # it's non-destructive — the keyboard keeps running its current image.
-            # Run after the console is stopped (BEGIN tears USB down during the
-            # master's staging erase) and regardless of the suite outcome.
+            # Firmware-update coverage: BEGIN -> CHUNK -> COMMIT with the built
+            # .bin, the path UF2 flashing never uses. Stage + verify only (no
+            # APPLY). Runs after the console is stopped (BEGIN's erase tears USB
+            # down), whatever the suite outcome.
             if bin_path:
                 self.log("[runner] firmware update (HID stage+verify) — driving "
                          "BEGIN/CHUNK/COMMIT…")
@@ -407,11 +355,8 @@ class TestRunner:
                         # After every graded check, so the restore changes none of them.
                         restore_slave = True
 
-            # Persistence across a power cycle — LAST, because it reboots the
-            # master (see reboot_persistence). Skipped when the suite already
-            # failed: a rig that is misbehaving should not also be power-cycled,
-            # and the reboot's own diagnosis would be unreadable next to the
-            # earlier failures.
+            # Persistence across a power cycle, LAST (it reboots the master).
+            # Skipped when the suite already failed.
             if not (tests and extended):
                 if tests:
                     self.log("[runner] reboot-persistence check skipped — extended "
@@ -732,21 +677,12 @@ class TestRunner:
     def _masters_after_apply(self, unknown: int = 1) -> int:
         """How many halves enumerate as master, waiting for the count to SETTLE.
 
-        Two IS both halves being master — the same signal ``test_single_master``
-        grades — and after an apply on THIS rig that is the expected outcome
-        rather than a fault. See the note in :meth:`firmware_apply_roundtrip`.
+        Two = both halves are master, which after an apply on THIS rig is
+        expected (see :meth:`firmware_apply_roundtrip`).
 
-        ⚠️ **A single snapshot is not enough, and waiting for it implicitly is
-        what makes the result fragile.** Everything the runner does between the
-        apply and this point — the sleep, ``wait_for_master_ready``,
-        ``settle_master`` — probes the MASTER only, so it happens to outlast the
-        slave's delayed reboot rather than waiting for it. A firmware timing
-        change that lets those finish sooner would leave two intermediate states
-        indistinguishable from real outcomes: measuring the still-healthy
-        *pre-reboot* slave and reporting "both halves came back" (a false GREEN,
-        the worse one), or catching the reset mid-measurement and grading a
-        fault. So this polls until the count stops moving instead of trusting
-        one reading. Raised by Greptile on ctnd#87.
+        ⚠️ A single snapshot is not enough: the slave reboots after the master, so
+        one reading can see the pre-reboot slave (false GREEN) or a half
+        mid-reset. Polls until the count stops changing (Greptile, ctnd#87).
         """
         last, streak = None, 0
         deadline = time.monotonic() + self._MASTERS_SETTLE_S
@@ -754,16 +690,11 @@ class TestRunner:
             try:
                 count = len(enumerate_raw_interfaces())
             except Exception as exc:
-                # ⚠️ The two callers need OPPOSITE defaults here, which is why
-                # this is a parameter and not a constant. For the apply
-                # round-trip, reporting one master sends the caller down the
-                # *measuring* path rather than silently exempting the run — a
-                # hiccup must not buy a free pass. For post_apply_split_link the
-                # count is evidence that the RE-FLASH took, and an exception is
-                # evidence of nothing: reading it as 1 there lets an unresolved
-                # USB state be measured and its transport failures attributed to
-                # the applied firmware, failing the job that gates releases for
-                # a rig fault. Raised by Greptile on ctnd#90.
+                # ⚠️ The two callers need OPPOSITE defaults. The apply round-trip
+                # takes 1 so it measures instead of exempting the run. For
+                # post_apply_split_link an exception proves nothing, and reading it
+                # as 1 would blame the applied firmware for a rig fault
+                # (Greptile, ctnd#90).
                 self.log(f"[runner] could not enumerate Raw HID interfaces: {exc}")
                 return unknown
             streak = streak + 1 if count == last else 1
@@ -779,12 +710,10 @@ class TestRunner:
     def _commit_console(self, enabled: bool) -> dict:
         """``stage_and_verify`` keyword arguments that open the firmware console for
         the signature and COMMIT, and stop it again after. Empty when ``enabled`` is
-        false (the console never started, so there is nothing to reopen).
+        false.
 
-        COMMIT has failed with no reply 9 times (docs/RIG_INCIDENTS.md), and the
-        console is off for the whole firmware-update section, so the log had nothing
-        from the keyboard for those seconds. USB is back by the time the last chunk
-        is delivered: only BEGIN's erase tears it down."""
+        COMMIT has failed with no reply 9 times (docs/RIG_INCIDENTS.md) with no
+        keyboard log. Only BEGIN's erase tears USB down."""
         if not enabled:
             return {}
 
@@ -803,16 +732,11 @@ class TestRunner:
     def _reattach_console(self) -> bool:
         """Re-open the firmware console after a flash, for the checks that need it.
 
-        ⚠️ The suite STOPS the console before the whole firmware-update section
-        (``BEGIN`` tears USB down during the master's staging erase), so anything
-        after that point reads a ``TAP`` nothing is feeding. That is what makes
-        this necessary and it is easy to miss: the post-apply link check would
-        otherwise report ``LINK_NO_SUMMARY`` on every run — present, passing,
-        and asserting nothing, which is the exact shape of non-coverage this
-        whole change exists to remove.
+        ⚠️ The suite STOPS the console before the firmware-update section, so
+        without this the post-apply link check reads a dead ``TAP`` and reports
+        ``LINK_NO_SUMMARY`` every run.
 
-        Best-effort, like the initial start: a console that will not come back
-        must not fail a firmware test. Returns whether the reader is live.
+        Best-effort; returns whether the reader is live.
         """
         try:
             self._console.stop()
@@ -830,52 +754,30 @@ class TestRunner:
                                  console: bool = False) -> dict:
         """Stage a SIGNED image over HID, APPLY it, and require the board to come back.
 
-        This is the check that would have caught #258 — a HID update that reported
-        complete success and then locked the master up mid-copy, leaving the running
-        image part-erased and only BOOTSEL+UF2 to recover it. Nothing on the rig
-        could see it: ``stage_and_verify`` deliberately stops at COMMIT, so the
-        applier — the code that actually overwrites the running firmware — had never
-        been executed here at all.
+        Guards #258: an update reported success and then locked the master up
+        mid-copy (only BOOTSEL+UF2 recovered it). ``stage_and_verify`` stops at
+        COMMIT, so the applier never ran on the rig. The cause was a ``uint8_t``
+        page buffer at an unaligned link-time address (``STMIA`` HardFault with
+        PRIMASK set): any ``.bss`` change can bring it back, so only a real apply
+        guards it.
 
-        It is also the shape of bug that no amount of source review finds. The cause
-        was a ``uint8_t`` page buffer whose *link-time address* happened to be
-        unaligned, so an ``STMIA`` HardFaulted the core with PRIMASK set. Nothing
-        changed in the applier's code; a commit elsewhere moved its buffer. That is
-        reachable from **any** change that alters ``.bss``, which is why the only
-        durable guard is executing a real apply on real hardware.
+        ⚠️ Preconditions, both enforced:
 
-        ⚠️ Two preconditions, both enforced rather than assumed:
+        * **The image must be SIGNED** (FW-2): an unsigned image prompts on the
+          keycaps. CI signs with an *ephemeral* key, never the production key.
+        * **It must be the image the master already runs**, compared against the
+          flashed ``.uf2`` bytes. Anything else makes both halves master.
 
-        * **The image must be SIGNED.** Since FW-2 the keyboard puts an
-          ACCEPT/REJECT prompt on its own keycaps for an unsigned image, and the rig
-          has no fingers. CI signs the HIL image with an *ephemeral* key (the
-          ``build-doom`` pattern) — never the production key, which belongs to
-          ``release.yml`` alone.
-        * **It must be the image the master is already running.** Applying anything
-          else reboots the master onto VBUS master-detection, and both halves then
-          enumerate as master until the next UF2 flash. The guard compares the
-          candidate against the ``.uf2`` the rig itself flashed, so it cannot be
-          defeated by a filename.
-        
-        ⚠️ **"The master came back" is NOT the whole assertion, and used to be.**
-        An apply reboots BOTH halves — the slave copies its own staged image and
-        resets a few seconds after the master — so the split link has to
-        re-establish afterwards, and nothing here looked at it: the suite's link
-        soak runs long *before* the update. A field report (2026-09-03) had the
-        master enumerate perfectly while the link went totally silent —
-        ``transport_fail`` climbing 201 of 201 frames with ``crc_err=0``, i.e. the
-        slave answering nothing at all rather than answering corrupt. Every
-        assertion this test made would have passed. So the apply now ends by
-        bridging real traffic and measuring the link, which is the only thing on
-        the rig that can see the slave at all.
+        ⚠️ "The master came back" is not enough. An apply reboots BOTH halves. A
+        field report (2026-09-03) had a perfect master and a silent link
+        (``transport_fail`` 201 of 201, ``crc_err=0``). So the apply ends by
+        bridging traffic and measuring the link.
         """
         name = "firmware apply round-trip (HID update + reboot)"
 
         # -- Precondition: this really is the running image. ------------------
-        # Compared against the UF2 the rig flashed, not its name. The UF2 payload
-        # is the raw image plus 0xFF padding to a 256-byte block boundary, so the
-        # .bin is a prefix of it -- and the padding lands inside the last sector,
-        # which is erased to 0xFF anyway.
+        # The UF2 payload is the image plus 0xFF padding to 256 bytes, so the
+        # .bin is a prefix of it (the padding is in the erased last sector).
         try:
             with open(apply_bin, "rb") as fh:
                 img = fh.read()
@@ -928,15 +830,9 @@ class TestRunner:
             console_live = self._reattach_console() if console else False
             settled = self.settle_master()
             if not settled:
-                # Reported, not failed. Measured on two consecutive runs (0.17.4
-                # and 0.18.0), the master answers GET_LANG in a uniform ~450 ms
-                # for the full 30 s window after an apply — 66 probes, worst
-                # 446 ms, byte-identical across both — where the same master
-                # after an ordinary RUN-pin power cycle settles in 15 probes.
-                # That is a real and reproducible difference between the two
-                # reboot paths; what causes it is NOT established, so this says
-                # what was measured and stops there rather than naming a
-                # mechanism the rig cannot see.
+                # Reported, not failed. After an apply the master answers GET_LANG
+                # at a uniform ~450 ms for the full 30 s (0.17.4 and 0.18.0); after
+                # a RUN-pin reset it settles in 15 probes. The cause is unknown.
                 self.log("[runner] note: the master did not settle after the apply. "
                          "This is expected on the apply path (it reproduces run to "
                          "run) and is NOT expected after a plain power cycle — if "
@@ -951,12 +847,9 @@ class TestRunner:
                     "neither the old one nor the new one. Recover with BOOTSEL+UF2, "
                     "then read the banner's 'apply:' lines -- the in-flash progress "
                     "log survives the recovery and names the sector it stopped at")
-            # ⚠️ The key is "fw" -- both producers (hil_tests.parse_device_caps and
-            # fw_update.caps_from_image) use it, and this read said "version" until
-            # a reviewer caught it. That silently disabled the one check that
-            # catches the board coming back on the OLD image, which is exactly the
-            # partial-apply shape this whole test exists for. Pinned by
-            # CapsKeyContractTest so a rename on either side fails a test instead.
+            # ⚠️ The key is "fw" (hil_tests.parse_device_caps and
+            # fw_update.caps_from_image). It read "version" once, which disabled
+            # the old-image check. Pinned by CapsKeyContractTest.
             got = caps.get("fw")
             if want.get("fw") and got and got != want["fw"]:
                 raise RuntimeError(
@@ -977,46 +870,25 @@ class TestRunner:
                          "(console lines can be dropped) -- the board is up and on "
                          "the right version, which is the assertion that counts")
             else:
-                # ⚠️ Expected, and NOT evidence about the firmware. The console is
-                # stopped before BEGIN and only reattached above, i.e. after the
-                # board has already rebooted — so a banner printed during boot is
-                # missed by construction. This note used to offer "the console did
-                # not come up, or this firmware predates the in-flash apply log",
-                # neither of which was the reason, and that reading closed the
-                # question for months.
+                # ⚠️ Expected, not evidence about the firmware: the console is
+                # reattached after the reboot, so the boot banner is missed.
                 self.log("[runner] note: no apply banner seen — expected, since the "
                          "console is reattached only after the reboot, so a line "
                          "printed during boot is missed. The re-enumeration and "
                          "link checks are the assertions that count")
 
             # -- The other half of the board. -------------------------------
-            # Everything above this point is a statement about the MASTER. The
-            # slave reboots too, and only the split-link counters can say
-            # whether it came back; see the docstring.
-            # ⚠️ On THIS RIG the apply necessarily destroys the slave, and that
-            # is structural, not a firmware fault. The slave installs its own
-            # STAGED image, and the staged bytes are the ones the master bridged
-            # during CHUNK — i.e. the master's image. On a real keyboard both
-            # halves run one identical image and the role is decided at runtime
-            # by VBUS, so that is exactly right. Here the halves run DIFFERENT
-            # images by construction (POLYKYBD_HIL=left/right), so the slave
-            # applies the left/master image, no longer calls usb_disconnect(),
-            # and comes back as a second master: no slave, so 100%
-            # transport_fail. Measured on run 33733020495 — 12930 of 12930
-            # frames, crc_err=0.
+            # ⚠️ On THIS RIG the apply makes the slave a second master. The
+            # slave installs its staged image, which is the master's (bridged
+            # during CHUNK). The rig's halves run different images
+            # (POLYKYBD_HIL=left/right), so the slave no longer calls
+            # usb_disconnect(): 100% transport_fail (run 33733020495, 12930 of
+            # 12930 frames, crc_err=0).
             #
-            # That is directly observable rather than assumed: two enumerated
-            # Raw HID interfaces IS both halves being master (the same signal
-            # `test_single_master` uses). So the two cases stay distinguishable
-            # — one master plus a dead link is a REAL slave failure and still
-            # fails; two masters is this rig's own apply semantics and is
-            # reported, not graded.
-            # Whether the UNVERIFIED outcome has already been explained. Without
-            # it the note below fires on every path and blames the console for a
-            # two-master run — which run 33745711432 disproved in its own log,
-            # since the apply banner it printed a second earlier is only readable
-            # THROUGH that console. A diagnostic that states something the same
-            # log falsifies is worse than none.
+            # Two Raw HID interfaces show this directly. One master plus a dead
+            # link still fails; two masters is reported, not graded.
+            # `explained`: whether UNVERIFIED is already explained, so the note
+            # below does not blame the console (run 33745711432 disproved that).
             explained = False
             masters = self._masters_after_apply()
             self._two_masters_after_apply = masters > 1
@@ -1033,13 +905,9 @@ class TestRunner:
             else:
                 link = (measure_split_link(self._raw, self.log)
                         if console_live else LINK_NO_SUMMARY)
-                # ⚠️ Re-check before grading a fault. The slave reboots a few
-                # SECONDS after the master, so a single enumeration above can
-                # catch it mid-boot and read one interface where there will
-                # shortly be two — and the soak itself takes long enough for it
-                # to finish. Without this the race lands as a FALSE RED on a
-                # gate that runs on every merge, which is the failure this
-                # whole commit exists to prevent.
+                # ⚠️ Re-check: the slave reboots seconds after the master, so the
+                # first count can read one interface where there will be two. Else
+                # a false RED on a per-merge gate.
                 if link != LINK_OK and self._masters_after_apply() > 1:
                     self._two_masters_after_apply = True
                     # ⚠️ Only claim a measurement when one actually ran. With no
@@ -1057,23 +925,14 @@ class TestRunner:
                 self.log("[runner] the split link is carrying traffic again — both "
                          "halves came back from the apply")
             elif link == LINK_NO_SUMMARY:
-                # NOT a failure. The counters come from the firmware console, and
-                # the reader has to survive the apply's re-enumeration to see them
-                # (HIDConsole reopens for exactly this). No summary means the
-                # measurement did not happen — reporting that as a dead slave
-                # would be a false red on a console problem.
+                # NOT a failure: no summary means no measurement (console lost
+                # across re-enumeration), not a dead slave.
                 #
-                # ⚠️ The `explained` test belongs INSIDE this arm, not on it.
-                # Hung off the `elif`, an already-explained NO_SUMMARY falls
-                # through to the `else` and raises — turning the note fix into a
-                # hard failure of the whole apply test. Caught by
-                # test_two_masters_after_the_apply_is_reported_not_graded.
-                # ⚠️ A dead console is reported REGARDLESS of `explained`. It
-                # is its own fault, not an alternative explanation for this run:
-                # when the console does not come back the counters are unreadable
-                # for every later check too, and suppressing the note because the
-                # master count also explains this run's outcome loses the only
-                # signal that says so. Raised by Greptile on ctnd#88.
+                # ⚠️ The `explained` test belongs INSIDE this arm. On the `elif`
+                # an explained NO_SUMMARY falls to the `else` and raises
+                # (test_two_masters_after_the_apply_is_reported_not_graded).
+                # ⚠️ A dead console is reported REGARDLESS of `explained`: it
+                # breaks every later check too (Greptile, ctnd#88).
                 if not console_live:
                     self.log("[runner] note: the post-apply split-link check could "
                              "not read the firmware's 'Split link:' counters (the "
@@ -1091,11 +950,8 @@ class TestRunner:
                     "failed to come back shows up")
 
             self.log(f"[test] PASS: {name} — applied {got} and the keyboard came back")
-            # `link` rides along so the caller can tell a run that already
-            # measured a healthy link from one left UNVERIFIED — the second
-            # is what post_apply_split_link exists to finish, and re-flashing
-            # the slave for the first would cost a flash cycle to learn
-            # nothing.
+            # `link` tells the caller whether the link was already measured
+            # healthy, so post_apply_split_link can skip the re-flash.
             return {"name": name, "status": "pass", "link": link}
         except Exception as exc:
             self.log(f"[test] FAIL: {name}: {exc}")
@@ -1113,11 +969,9 @@ class TestRunner:
     def restore_slave_image(self, right_uf2: str) -> bool:
         """Re-flash the slave with its own image after the apply left two masters.
 
-        Not a test: it adds no result and cannot fail the run, because the
-        fwapply job gates releases (``require_fwapply_run.py``). It only restores
-        the rig's two-image state, so the next user of the rig (a UI measurement,
-        the next CI job) finds a working split link. Returns whether one master
-        answers afterwards.
+        Not a test: adds no result and cannot fail the run (the fwapply job gates
+        releases). Restores the split link for the next rig user. Returns whether
+        one master answers afterwards.
         """
         self.log("[runner] restoring the slave's own image (the apply left two "
                  "masters); not graded")
@@ -1142,30 +996,15 @@ class TestRunner:
     def post_apply_split_link(self, right_uf2: str, console: bool = False) -> dict:
         """Re-flash the SLAVE, then measure the split link against the applied master.
 
-        ⚠️ **Read what this proves narrowly.** It is NOT "the slave survived its
-        own apply". That question is structurally unanswerable on this rig and no
-        amount of assertion strength changes it: the slave installs its own
-        STAGED image, and the staged bytes are the master's (bridged during
-        CHUNK). On a real keyboard both halves run one identical image and the
-        role is decided at runtime by VBUS, so that is exactly right; here the
-        halves run DIFFERENT images by construction, so the slave comes back as a
-        second master. :meth:`firmware_apply_roundtrip` measures and reports that.
+        ⚠️ This does NOT prove the slave survived its own apply: on this rig it
+        cannot (see :meth:`firmware_apply_roundtrip`).
 
-        What this DOES answer is the other half of the field report that prompted
-        it (2026-09-03): the master enumerated perfectly while the link stayed
-        silent — ``transport_fail`` climbing on every frame with ``crc_err=0``.
-        Giving the master a freshly-flashed slave and then bridging real traffic
-        asks whether the **applied master image** can still bring a split link up
-        at all. A master that came back subtly wrong — a broken transport, a
-        mis-sized shared-memory struct, a dead PIO — fails here and passes every
-        other assertion in the apply round-trip.
+        It asks whether the **applied master image** can bring a split link up
+        (field report 2026-09-03: perfect master, silent link). A broken transport,
+        mis-sized shared struct or dead PIO fails here and nowhere else. It also
+        restores the rig's two-image state.
 
-        It also restores the rig's two-image invariant, which an apply otherwise
-        leaves broken until the next run's flash.
-
-        Extended tier only, because its caller is: the apply round-trip needs
-        ``--extended`` (and the fwapply CI job passes it), so this costs the
-        default tier nothing.
+        Extended tier only, like its caller.
         """
         name = "post-apply split link (slave re-flashed)"
         self.log("[runner] re-flashing the slave with its own image so the split "
@@ -1177,15 +1016,10 @@ class TestRunner:
             return {"name": name, "status": "fail", "error": str(exc)}
 
         try:
-            # ⚠️ Settle BEFORE measuring, or the reconnect lands INSIDE the
-            # window and is graded as the fault. A master that exhausted
-            # SPLIT_MAX_CONNECTION_ERRORS (200 here) throttles to one attempt per
-            # SPLIT_CONNECTION_CHECK_TIMEOUT (500 ms) and zeroes its error count
-            # on the first success — quantum/split_common/split_util.c
-            # transport_master_if_connected — so the link does come back on its
-            # own, but every failing attempt before it is a real transport_fail.
-            # The soak's tolerance is 1% of ~450 frames, i.e. about 4, which a
-            # reconnect window clears easily.
+            # ⚠️ Settle BEFORE measuring. A master past SPLIT_MAX_CONNECTION_ERRORS
+            # (200) retries once per 500 ms and zeroes the count on success
+            # (split_util.c transport_master_if_connected); each failed attempt
+            # is a transport_fail. The soak tolerates ~4 (1% of ~450 frames).
             time.sleep(self.POST_APPLY_LINK_SETTLE_S)
             self.wait_for_master_ready()
 
@@ -1201,11 +1035,8 @@ class TestRunner:
             # that cannot exist would report a firmware fault for a rig problem.
             masters = self._masters_after_apply(unknown=self.MASTERS_UNKNOWN)
             if masters == self.MASTERS_UNKNOWN:
-                # SKIP, not FAIL. An unknown rig state is not evidence about the
-                # firmware, and this runs inside the job the release gate
-                # requires green — the same reason measure_split_link reports
-                # LINK_NO_SUMMARY rather than a dead slave when it cannot read
-                # the counters.
+                # SKIP, not FAIL: an unknown rig state is not evidence about the
+                # firmware, and this job gates releases.
                 reason = ("could not enumerate Raw HID interfaces after the "
                           "re-flash, so the rig state is unknown — measuring "
                           "here would attribute a rig fault to the applied "
@@ -1252,30 +1083,17 @@ class TestRunner:
     def reboot_persistence(self) -> dict:
         """Set a persisted setting, flush it, POWER-CYCLE the master, read it back.
 
-        This is the only check in the suite that survives a reboot, and it covers
-        the subsystem with the longest field-bug list in the firmware: the
-        suspend-only dirty-flag EEPROM model. Everything else the rig asserts is
-        RAM state, so a value that is applied correctly and then never actually
-        persisted (or persisted and then read back wrong on the next boot) passes
-        every other test. The shipped bugs of exactly that shape include brightness
-        coming up 0 after a reboot, the default layer not surviving, the latin
-        assignment map reading back all-zeros through QMK's wear levelling (whose
-        recovery needed a *second* fix because a stale-but-stamped-valid EEPROM
-        had already shipped), and auto-brightness losing its mode.
+        The only check that survives a reboot. It covers the suspend-only
+        dirty-flag EEPROM model, whose shipped bugs (brightness 0 after reboot,
+        lost default layer, all-zero latin map, lost auto-brightness mode) pass
+        every RAM-state test.
 
-        Three commands are exercised, two of them for the first time:
+        * **cmd 28** (idle style) is the carrier; PULSE/JITTER start no animation.
+        * **cmd 26** (``save_all_dirty``) flushes.
+        * the RUN-pin power cycle via :class:`FlashController`.
 
-        * **cmd 28** (idle style) as the carrier — one byte in ``poly_eeconf_t``,
-          restored afterwards, and PULSE/JITTER keep the display quiet (unlike
-          IDDQD/EDEN, which would start an animation).
-        * **cmd 26** (``save_all_dirty``) — the host's "flush now" signal, on the
-          path the whole persistence model funnels through, previously untested.
-        * the RUN-pin power cycle via :class:`FlashController` — the rig has always
-          had ``reset()`` and no test had ever used it.
-
-        Runner-level (it needs the GPIO), so it is not in ``TESTS``, and it runs
-        LAST: rebooting the master alone leaves the slave mid-session and the split
-        link to re-establish, which nothing after it should have to absorb.
+        Not in ``TESTS`` (needs GPIO). Runs LAST: the split link must
+        re-establish afterwards.
         """
         caps = self._device_caps()
         proto = caps.get("protocol")
@@ -1462,30 +1280,22 @@ class TestRunner:
         """USB-suspend the master while Eden runs on core1, wake it, and check that
         the suspend flush wrote EEPROM without stalling core1.
 
-        The field bug (2026-10-12, fixed in qmk_firmware#385 and #387): an EEPROM
-        write takes the QSPI flash out of XIP mode with only core0's interrupts
-        off. An Eden keycap job on core1 that fetched from flash during the
-        suspend flush stopped core1 for good, or wedged the bus and the watchdog
-        reset the master (crash record phase=suspend). The hub kept VBUS on, so
-        the flush ran on every sleep, and LTR-559 auto-brightness made it write
-        almost every time.
+        Field bug (2026-10-12, fixed in qmk_firmware#385 and #387): an EEPROM write
+        leaves XIP with only core0's interrupts off. An Eden job on core1 fetching
+        from flash during the suspend flush stopped core1 or wedged the bus
+        (watchdog reset, crash record phase=suspend).
 
-        Each round: idle is started with style Eden (confirmed from the console),
-        Eden runs for ``SUSPEND_EDEN_RUN_S``, the Pi suspends the port
-        (:mod:`station.usb_suspend`, no power cut), holds it for
-        ``SUSPEND_HOLD_S``, and wakes it. A round FAILS on a fresh-boot ``*``
-        (the master reset while suspended), a master that does not come back, or
-        a ``core1 stalled`` line. After the rounds a new crash record on either
-        half fails the test.
+        Each round: start Eden idle (confirmed on the console), run
+        ``SUSPEND_EDEN_RUN_S``, suspend the port (:mod:`station.usb_suspend`, no
+        power cut) for ``SUSPEND_HOLD_S``, wake. A round FAILS on a fresh-boot
+        ``*``, a master that does not return, or ``core1 stalled``. A new crash
+        record on either half fails the test.
 
-        The carrier is the idle style. A non-Eden style is first flushed with
-        cmd 26, then Eden is set over cmd 28 and never flushed, so only the
-        suspend flush can write it. A RUN-pin reset
-        then reboots the master without ``shutdown_user()`` (whose flush would
-        hide a missing one), and the style must read back as Eden.
+        The idle style proves the flush: a non-Eden style is flushed with cmd 26,
+        Eden is set over cmd 28 and never flushed, then a RUN-pin reset (no
+        ``shutdown_user()`` flush) must read back Eden.
 
-        Runner-level (it needs sysfs and the GPIO reset) and it reboots the
-        master, so it runs after the graded suite, with the console still live.
+        Runs after the graded suite (needs sysfs and GPIO, reboots the master).
         """
         name = SUSPEND_TEST_NAME
         caps = dict(self._device_caps())
@@ -1520,11 +1330,8 @@ class TestRunner:
             drivers = interface_drivers(device)
             self.log("[runner] suspend/wake: interfaces " + (", ".join(
                 f"{i}={d or '-'}" for i, d in drivers.items()) or "none"))
-            # EEPROM must hold something other than Eden, or the read-back below
-            # proves nothing. Park it every time: the RAM style read above says
-            # nothing about EEPROM, which can hold Eden from an earlier session
-            # that was never flushed over. This one flush is cmd 26's, before any
-            # round.
+            # EEPROM must hold a non-Eden style, or the read-back proves nothing.
+            # The RAM style says nothing about EEPROM, so park it every time.
             parked = True   # from here the cleanup restores the original, flushed
             if not (self._set_idle_style(0) and self._save_eeprom()):
                 raise RuntimeError("could not park a non-Eden idle style in EEPROM")
@@ -1642,12 +1449,11 @@ class TestRunner:
                      ("lost_replies", "stale_replies", "timeouts_failed", "handle_opens"))
 
     def _diagnose_reply(self, before: tuple, pin: int, held: tuple) -> str:
-        """Why a cmd 29 pin got no ACK: the handle's counters since ``before``, a
-        single-attempt GET_ID, and the OS state now against ``held``, the (active
-        OS, auto) it had before the pin.
+        """Why a cmd 29 pin got no ACK: handle counters since ``before``, a
+        single-attempt GET_ID, and the OS state now against ``held``.
 
-        Run 48733539491 logged "Set OS to 2" three times while the rig saw no
-        reply, so a lost reply and a refusal need telling apart."""
+        Run 48733539491 logged "Set OS to 2" three times with no reply seen; this
+        tells a lost reply from a refusal."""
         after = self._reply_counts()
         lost, stale, failed, opens = (a - b for a, b in zip(after, before))
         parts = [f"lost replies {lost}, stale replies {stale}, "
@@ -1816,10 +1622,8 @@ class TestRunner:
     def _save_eeprom(self) -> bool:
         """cmd 26 — flush every dirty user-state block to EEPROM now.
 
-        The persistence model is suspend-only by design (a per-housekeeping write
-        is what the "slave goes unresponsive" bug was about), so without this the
-        setting above would still be RAM-only at the reset and the test would fail
-        for the wrong reason."""
+        Persistence is suspend-only by design, so without this the setting would
+        still be RAM-only at the reset."""
         resp = self._raw.send(bytes([POLY_CHANNEL, CMD_SAVE_EEPROM]))
         return bool(resp and len(resp) >= 3 and resp[0] == POLY_CHANNEL
                     and resp[1] == CMD_SAVE_EEPROM and resp[2] == ACK)
@@ -1828,23 +1632,13 @@ class TestRunner:
                                probe_timeout_ms: int = 800, spacing: float = 0.3) -> bool:
         """Block until the master is *stably* servicing HID, before the suite runs.
 
-        After a cold flash the master answers an HID exchange or two, then blocks
-        its main loop for several seconds doing the initial 72-keycap OLED render
-        and split-sync to the just-booted slave (longer the larger the glyph
-        set), during which Raw HID reads time out — then it recovers and stays
-        responsive. The CI logs show the very first GET_ID succeeding (it catches
-        the brief gap *before* that render starts) and the next two timing out,
-        which fails the fresh-boot and GET_ID tests for a reason that has nothing
-        to do with the firmware under test. So a single successful probe is not
-        enough — require ``need`` consecutive replies to confirm the render is
-        actually over, not just a momentary pre-render gap.
+        After a cold flash the master answers once or twice, then blocks for
+        seconds on the initial keycap render and slave sync. So ``need``
+        consecutive replies are required.
 
-        Probes GET_LANG (cmd 7), which is read-only and — unlike GET_ID — does
-        NOT consume the one-shot fresh-boot '*' marker that test_fresh_boot_marker
-        asserts on, so this gate never disturbs that test. Best-effort: if the
-        master never stabilises within ``timeout`` we log and run anyway, so a
-        genuine hang still surfaces as the test failures it causes rather than
-        being hidden here."""
+        Probes GET_LANG, which does not consume the fresh-boot '*' marker.
+        Best-effort: on timeout it logs and runs anyway, so a hang still shows as
+        test failures."""
         deadline = time.monotonic() + timeout
         streak = 0
         probes = 0
@@ -1856,11 +1650,8 @@ class TestRunner:
                                       timeout_ms=probe_timeout_ms)
             except Exception as exc:
                 resp = None
-                # Treat any send error as "not ready yet" and keep polling, but
-                # surface it (deduped, so the normal window doesn't flood the
-                # log) so a *persistent* fault — e.g. the Raw HID interface never
-                # reappearing, or a wrong VID/PID — is visible rather than hiding
-                # behind a silent wait until the timeout.
+                # "not ready yet", but log it (deduped) so a persistent fault such
+                # as a wrong VID/PID is visible.
                 msg = f"{type(exc).__name__}: {exc}"
                 if msg != last_err:
                     self.log(f"[runner] readiness probe error (still waiting): {msg}")
@@ -1887,32 +1678,15 @@ class TestRunner:
         window, so the graded suite never starts inside the post-cold-flash
         split-sync settling window.
 
-        The read-only readiness gate (GET_LANG) can pass while the slave is still
-        unreachable: with no state change there's no master->slave sync, so the
-        main loop isn't stalled and probes return fast. The earlier mitigations
-        assumed the stall is *triggered by a state-changing command* (the keymap
-        reset's slave sync, or a test that toggles state) and placed settles around
-        those. But the rig's slave half connects asynchronously, and when it does
-        the master runs its boot-time 72-keycap OLED render plus the initial
-        split-sync to the just-booted slave, which blocks the main loop for
-        *several seconds*. This is NOT a link-quality issue: the rig uses the same
-        clean full-duplex two-wire split link as a shipping keyboard, so the cause
-        is purely *timing* — the rig fires HID queries within ~2 s of the master
-        booting, inside a boot-time busy window a human user never reaches. That
-        window is NOT triggered by any host command, so it can land on a pure
-        read-only query (a `legacy ASCII lang list NACKs` cmd-8 timed out this way,
-        between a healthy cmd 7 and cmd 27 — a >9 s silence that even send()'s 3x
-        retry could not ride out).
+        The slave connects asynchronously; then the master's boot render and
+        initial split-sync block the main loop for several seconds, with no host
+        command involved. This is timing, not link quality. It once hit a
+        read-only cmd 8 (>9 s silence, beyond send()'s 3 attempts).
 
-        A short settle is the hole: requiring only ~0.6 s of fast replies, the gate
-        passed during the pre-connect lull and the burst hit mid-suite. So require a
-        SUSTAINED streak (``need`` consecutive GET_LANG replies, each <= ``fast_ms``;
-        a stalled loop blows past that and **resets the streak**), which only
-        completes once the master has been continuously responsive long enough that
-        the one-shot connect burst is behind us. GET_LANG is used (not GET_ID) so the
-        one-shot fresh-boot '*' marker is left intact for test_fresh_boot_marker.
-        Best-effort: logs and proceeds on timeout (a genuine hang then surfaces as
-        the test failures it causes, not hidden here)."""
+        A ~0.6 s settle passed in the pre-connect lull. So ``need`` consecutive
+        GET_LANG replies, each <= ``fast_ms``, are required; a slow reply resets
+        the streak. GET_LANG keeps the '*' marker intact. Best-effort: logs and
+        proceeds on timeout."""
         deadline = time.monotonic() + timeout
         streak = 0
         probes = 0
@@ -1947,12 +1721,9 @@ class TestRunner:
         """Read & cache the device's advertised capabilities (fw + protocol
         version) from GET_ID, for the per-test capability gate.
 
-        Lazy and cached: only invoked when a gated test is first reached, which
-        is after test_fresh_boot_marker has consumed the one-shot '*' marker, so
-        this GET_ID doesn't disturb that test. Returns ``{}`` if the identity
-        can't be read or parsed — ``skip_reason`` then runs the gated test rather
-        than skipping it, so a read failure surfaces as a real result instead of
-        being silently hidden. The empty dict is still cached to avoid re-probing.
+        Lazy: first called after test_fresh_boot_marker consumed the '*' marker.
+        Returns (and caches) ``{}`` when unreadable; ``skip_reason`` then runs the
+        test.
         """
         if self._caps is not None:
             return self._caps
@@ -2005,12 +1776,9 @@ class TestRunner:
             self.log(f"[runner] display-off sent; unexpected/no ACK: {resp!r}")
 
     def _reset_keymap(self) -> None:
-        """Reset the dynamic keymap (host-remappable layers 0..8) to the compiled
-        firmware defaults so a stale keymap stored in EEPROM by an earlier build
-        can't taint the run. Uses the existing VIA reset report (0x06) — the same
-        path PolyKybdHost uses; the master resets its own copy, bridges the reset
-        to the slave, and echoes the request back. Best-effort: a failure here is
-        logged but must not fail the run."""
+        """Reset the dynamic keymap (layers 0..8) to the firmware defaults with VIA
+        report 0x06, so a keymap stored by an earlier build cannot taint the run.
+        Best-effort: a failure is logged only."""
         try:
             resp = self._raw.send(bytes([VIA_DYNAMIC_KEYMAP_RESET]))
         except Exception as exc:
@@ -2053,8 +1821,7 @@ _STATUS_WORD = [
 def _status_of(r: dict) -> str:
     """Status of a result record, tolerating older bool-``passed`` records.
 
-    The compatibility layer between legacy ``{"passed": bool}`` records and the
-    newer ``{"status": str}`` ones; ``status`` wins when both are present.
+    ``status`` takes priority when both are present.
 
     >>> _status_of({"status": "skip"})
     'skip'
@@ -2071,13 +1838,8 @@ def _status_of(r: dict) -> str:
 def write_github_summary(result: dict, label: str = "") -> None:
     """Surface each test as its own line in the GitHub Actions run.
 
-    Writes a per-test markdown bullet to ``$GITHUB_STEP_SUMMARY`` (rendered on the
-    job summary page) marked by status — ✅ pass, ❌ fail, ⏭️ skip (gated off on
-    this firmware), 🟡 xfail (expected fail), ❗ xpass (xfail that unexpectedly
-    passed) — and emits one ``::error::`` workflow annotation per real failure
-    (plus a ``::warning::`` per xpass so a stale marker gets noticed), so it is
-    obvious what happened without scrolling the raw log. No-ops when not under
-    Actions / when the env vars are absent, so local runs are unaffected.
+    One markdown bullet per test in ``$GITHUB_STEP_SUMMARY``, one ``::error::``
+    per failure and one ``::warning::`` per xpass. No-op outside Actions.
     """
     results = result.get("results", [])
     fatal = result.get("fatal")
@@ -2145,11 +1907,8 @@ def write_github_summary(result: dict, label: str = "") -> None:
 def build_parser():
     """The CLI, as a function so its DEFAULTS are reachable from a test.
 
-    Built inline under ``__main__`` until 2026-09-03, which meant no test
-    could assert what a flag defaults to — and ``--reflash-slave`` defaulting
-    off is the whole safety argument for it (it runs inside the job the
-    release gate requires green). A mutation flipping that default escaped
-    the suite; this is what closes it.
+    ``--reflash-slave`` defaulting off is its safety argument; a mutation that
+    flipped it once escaped the suite.
     """
     import argparse
 
@@ -2228,11 +1987,8 @@ def build_parser():
 if __name__ == "__main__":
     import argparse
     import faulthandler
-    # A native crash (SIGSEGV, SIGABRT) in hidapi or OpenCV kills the runner with
-    # no Python trace. With this, stderr gets every thread's stack: the runner
-    # has a few threads (the HID console reader, the status camera, the test
-    # thread), so the dump names the crashing call. Round 13 of the boot loop
-    # crashed on 2026-12-17 (qmk run 50134244189) and the log said nothing more.
+    # A native crash in hidapi or OpenCV leaves no Python trace; this dumps every
+    # thread's stack to stderr (qmk run 50134244189 crashed with nothing logged).
     faulthandler.enable(all_threads=True)
     from .hil_tests import TESTS, set_doom_pack, tutorial_suite
     parser = build_parser()
@@ -2278,12 +2034,8 @@ if __name__ == "__main__":
 
     write_github_summary(result, label=args.label or _derive_label(args.left))
 
-    # Hard-exit after flushing. The native hid / RPi.GPIO libraries can double-
-    # free during interpreter shutdown ("free(): invalid pointer"), which aborts
-    # the process with SIGABRT — turning a passing run into a CI failure (exit
-    # 134) and dropping buffered stdout (the PASS/FAIL lines). os._exit() skips
-    # that teardown entirely; flush first (and the summary above is already
-    # written to disk) so the logs are complete.
+    # Hard-exit after flushing: hid / RPi.GPIO can double-free at interpreter
+    # shutdown (SIGABRT, exit 134), failing a passing run and losing stdout.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0 if result["passed"] else 1)

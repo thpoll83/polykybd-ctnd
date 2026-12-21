@@ -1,21 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline tests for the performance harness — no rig, no keyboard required.
 
-The rig is not reachable from a development session, so the parts of
-``station.perf`` / ``station.perf_runner`` that can be pinned down without
-hardware are pinned down here:
-
-* ``FakeProfilerDevice`` re-implements the firmware's cmd-32 replies **byte for
-  byte** from the C in ``keyboards/polykybd/dev/profiling/loop_profile.c``. That makes
-  this a real contract test of the wire format: if the C encoder and the Python
-  decoder ever disagree about layout, ordering or endianness, this fails here
-  instead of producing plausible-looking nonsense on the rig.
-* The workloads are driven end to end against that fake, so the report plumbing
-  (report shape, baseline comparison, markdown) is exercised too.
-
-Run with::
-
-    python -m unittest discover -s tests -p "*_test.py"
+* ``FakeProfilerDevice`` re-implements the firmware's cmd-32 replies byte for
+  byte from ``keyboards/polykybd/dev/profiling/loop_profile.c``, so a layout,
+  order or endianness mismatch between C encoder and Python decoder fails here.
+* The workloads run end to end against that fake (report shape, baseline
+  comparison, markdown).
 """
 import struct
 import sys
@@ -50,11 +40,9 @@ ACK, NACK = ord("."), ord("!")
 class FakeProfilerDevice:
     """A stand-in keyboard that answers the profiler command like the firmware.
 
-    Mirrors ``hid_com.c`` case 32 and ``loop_profile.c``: a 4-byte reply header
-    (``P``, cmd, status, page) followed by the little-endian snapshot body, padded
-    to a 64-byte report. ``profiling=False`` reproduces a NORMAL build, where the
-    case is compiled out and the dispatcher's default branch NACKs — the signal
-    the harness uses to detect a non-profiling firmware.
+    Mirrors ``hid_com.c`` case 32 and ``loop_profile.c``: a 4-byte header (``P``,
+    cmd, status, page), then the little-endian snapshot body, padded to 64 bytes.
+    ``profiling=False`` is a normal build, which NACKs.
     """
 
     def __init__(self, profiling: bool = True, drop_every: int = 0,
@@ -929,9 +917,7 @@ class TestConsoleCapture(unittest.TestCase):
     def test_line_split_across_reads_is_reassembled(self):
         """The exact failure from the first rig run: lines chopped mid-word.
 
-        Previously each chunk was matched against the prefix list on its own, so
-        continuations were dropped and the retained line ended at the chunk
-        boundary (`ovltot wall=0ms b`)."""
+        Matching each chunk alone dropped continuations (`ovltot wall=0ms b`)."""
         runner = self._runner()
         self._feed(runner, [
             "LoopProf: iters=781 ovl=8 worst=",
