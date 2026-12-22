@@ -28,7 +28,7 @@ import re
 import struct
 import termios
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 from .console_log import TAP, classify_link_health, link_delta
 from .hid import RawHID, enumerate_raw_interfaces
@@ -964,6 +964,14 @@ def test_enumerate_languages_packed(raw: RawHID, log: Callable[[str], None]) -> 
     cur = raw.send(bytes([POLY_CHANNEL, CMD_GET_LANG]))
     if _resp_ok(cur, CMD_GET_LANG, log, expect_status=None):
         current = _reply_text(cur)
+        # From protocol 51 cmd 27 lists user languages 0..2 only: an active user
+        # language 3..15 ("qdZZ".."qpZZ") is valid and not in the list.
+        user_codes = [user_lang.slot_code(s) for s in range(user_lang.SLOTS_V48, user_lang.SLOTS)]
+        proto = _device_protocol(raw)
+        if current and current not in codes and proto is not None \
+                and proto >= user_lang.SLOTS16_MIN_PROTOCOL and current in user_codes:
+            log(f"  current language {current!r} is a user language cmd 27 does not list (protocol {proto})")
+            return True
         if current and current not in codes:
             log(f"  FAIL: current language {current!r} not present in packed list")
             return False
@@ -2709,9 +2717,32 @@ def test_overlay_flags_round_trip(raw: RawHID, log: Callable[[str], None]) -> bo
     return True
 
 
+def _slot_tags_op4(raw: RawHID, log: Callable[[str], None]) -> Optional[list]:
+    """Every user language as cmd 53 op 4 (protocol 51) lists it: [(index, filled,
+    override, code, tag record)], or None when a reply is missing or wrong."""
+    out, first = [], 0
+    while first < user_lang.SLOTS:
+        got = user_lang.parse_list(raw.send(user_lang.list_request(first)))
+        if got is None or got[0] != first or got[1] != user_lang.SLOTS or not got[2] \
+                or len(got[2]) > user_lang.SLOTS - first:
+            log(f"  cmd 53 op 4 from {first} -> {got}")
+            return None
+        out += got[2]
+        first += len(got[2])
+    return out
+
+
 def _slot_tags_published(raw: RawHID, log: Callable[[str], None]) -> dict:
     """{slot code: tag} as cmd 53 publishes them: op 0 lists the slots' codes, op 3
-    their tags in the same order. {} when a reply is missing."""
+    their tags in the same order (at most three); from protocol 51 op 4 lists every
+    user language. {} when a reply is missing."""
+    proto = _device_protocol(raw)
+    if proto is not None and proto >= user_lang.SLOTS16_MIN_PROTOCOL:
+        listed = _slot_tags_op4(raw, log)
+        if listed is None:
+            return {}
+        return {code: _lang_tag(tag) for _i, filled, override, code, tag in listed
+                if filled and not override}
     info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
     tinfo = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 3]))
     if (not _resp_ok(info, CMD_LANG_SET, log) or not _resp_ok(tinfo, CMD_LANG_SET, log)
@@ -2726,29 +2757,37 @@ def _slot_tags_published(raw: RawHID, log: Callable[[str], None]) -> dict:
 def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
     """USER LANGUAGE SLOTS (cmd 51, protocol v48 form): store, find, switch to and read back a user language.
 
-    Last slot, fixed code "qcZZ", language number 254; waits until the other half
-    holds the slot. A 3-letter tag ("haw-NZ") reads back the same. Refusals: a
+    Last slot (2, "qcZZ", before protocol 51; 15, "qpZZ", from 51): language number
+    8191, byte form 254; from protocol 51 cmd 53 op 4 lists it. Waits until the other
+    half holds the slot. A 3-letter tag ("haw-NZ") reads back the same. Refusals: a
     built-in's tag without override, a legend with a placement code. An override
     of a built-in must not add a list entry. Restores slot and language.
 
     Checks the stored slot and the switch, not the drawing.
     """
-    slot = user_lang.SLOTS - 1
+    proto = _device_protocol(raw)
+    slots = user_lang.slot_count(proto)
+    slot = slots - 1
     info = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
     log(f"user lang info -> {info}")
-    if info is None or not info["available"] or info["slots"] != user_lang.SLOTS:
-        log("  FAIL: no valid cmd 51 info reply, or the build has no user language slots")
+    if info is None or not info["available"] or info["slots"] != slots:
+        log(f"  FAIL: no valid cmd 51 info reply, or the build does not have {slots} user language slots")
         return False
-    if info["lang_number"] != user_lang.FIRST_LANG + slot:
+    if info["lang_number"] != user_lang.byte_form(slot, slots):
         log(f"  FAIL: slot {slot} has language number {info['lang_number']}, "
-            f"not {user_lang.FIRST_LANG + slot}")
+            f"not {user_lang.byte_form(slot, slots)}")
         return False
-    proto = _device_protocol(raw)
     if proto is not None and proto >= user_lang.LANG16_MIN_PROTOCOL and \
-            info["lang_number16"] != user_lang.FIRST_LANG16 + slot:
+            info["lang_number16"] != user_lang.lang_number16(slot, slots):
         log(f"  FAIL: slot {slot} has 16-bit language number {info['lang_number16']}, "
-            f"not {user_lang.FIRST_LANG16 + slot} (protocol {proto})")
+            f"not {user_lang.lang_number16(slot, slots)} (protocol {proto})")
         return False
+    if slots == user_lang.SLOTS:
+        first = user_lang.parse_info(raw.send(user_lang.info_request(0)))
+        if first is None or first["lang_number16"] != user_lang.lang_number16(0, slots) \
+                or first["lang_number"] != 0xFF:
+            log(f"  FAIL: slot 0 info {first}: expected number {user_lang.lang_number16(0, slots)}, no byte form")
+            return False
     original_slot = None
     if info["filled"]:
         got = [user_lang.parse_read(raw.send(r)) for r in user_lang.read_requests(slot)]
@@ -2789,14 +2828,20 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         if not before:
             log("  FAIL: could not read the packed language list before the test")
             return False
+        # cmd 27 lists user languages 0..2 only (the frozen table's codes): the test
+        # slot 15 of protocol 51 never appears there.
+        expect_append = slot < user_lang.SLOTS_V48
         st = store(new_tag, cells)
         log(f"  store {new_tag} -> {st}")
         if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
             log("  FAIL: the slot was not stored")
             return False
         codes = _read_packed_lang_codes(raw, log) or []
-        if not codes or codes[-1] != new_code or len(codes) != len(before) + 1:
+        if expect_append and (not codes or codes[-1] != new_code or len(codes) != len(before) + 1):
             log(f"  FAIL: {new_code} is not appended to the packed list ({len(before)} -> {len(codes)})")
+            ok = False
+        if not expect_append and codes != before:
+            log(f"  FAIL: the packed list changed although cmd 27 does not list slot {slot}")
             ok = False
         got = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
         if not got or got["tag"] != user_lang.tag_record(new_tag):

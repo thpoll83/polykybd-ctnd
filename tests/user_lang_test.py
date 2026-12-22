@@ -26,7 +26,7 @@ class UserLangPackingTest(unittest.TestCase):
         for bad in ("laVA", "LA-va", "la-latn-VA"):
             with self.assertRaises(ValueError):
                 ul.tag_record(bad)
-        self.assertEqual([ul.slot_code(s) for s in range(ul.SLOTS)], ["qaZZ", "qbZZ", "qcZZ"])
+        self.assertEqual([ul.slot_code(s) for s in range(ul.SLOTS_V48)], ["qaZZ", "qbZZ", "qcZZ"])
 
     def test_chunks_cover_the_legends_in_order(self):
         cells = bytes(range(256)) * (ul.CELLS_BYTES // 256) + bytes(ul.CELLS_BYTES % 256)
@@ -59,6 +59,41 @@ class UserLangPackingTest(unittest.TestCase):
         self.assertEqual((info["base_lang16"], info["lang_number16"]), (300, ul.FIRST_LANG16 + 2))
         self.assertIsNone(ul.parse_info(b"P\x30." + bytes(61)))
 
+
+
+class UserLang16Test(unittest.TestCase):
+    """Protocol 51: 16 user languages, number 8176 + index."""
+
+    def test_count_follows_the_protocol(self):
+        self.assertEqual(ul.slot_count(50), 3)
+        self.assertEqual(ul.slot_count(None), 3)
+        self.assertEqual(ul.slot_count(51), 16)
+
+    def test_the_last_slot_is_8191_on_every_protocol(self):
+        self.assertEqual(ul.lang_number16(2, 3), 8191)
+        self.assertEqual(ul.lang_number16(15, 16), 8191)
+        self.assertEqual(ul.lang_number16(0, 16), 8176)
+        self.assertEqual(ul.lang_number16(0, 3), 8189)
+
+    def test_byte_form_only_for_8189_to_8191(self):
+        self.assertEqual([ul.byte_form(s, 3) for s in range(3)], [252, 253, 254])
+        self.assertEqual([ul.byte_form(s, 16) for s in (12, 13, 14, 15)], [0xFF, 252, 253, 254])
+        self.assertEqual(ul.byte_form(0, 16), 0xFF)
+
+    def test_codes_reach_qp(self):
+        self.assertEqual(ul.slot_code(15), "qpZZ")
+
+    def test_list_request_and_reply(self):
+        self.assertEqual(ul.list_request(4), bytes([ord("P"), 53, 4, 4, 0]))
+        entry = bytes([1]) + b"qeZZ" + ul.tag_record("la-VA")
+        empty = bytes(14)
+        resp = bytes([ord("P"), 53, ord("."), 4, 16, 2]) + entry + empty + bytes(64 - 34)
+        first, count, items = ul.parse_list(resp)
+        self.assertEqual((first, count), (4, 16))
+        self.assertEqual(items[0], (4, True, False, "qeZZ", ul.tag_record("la-VA")))
+        self.assertEqual(items[1][:3], (5, False, False))
+        self.assertIsNone(ul.parse_list(resp[:20]))
+        self.assertIsNone(ul.parse_list(resp[:2] + b"!" + resp[3:]))   # a NACK never counts
 
 if __name__ == "__main__":
     unittest.main()

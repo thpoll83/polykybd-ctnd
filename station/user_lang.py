@@ -12,7 +12,12 @@ Mirrors qmk_firmware keyboards/polykybd/keys_com/user_lang.c and base/user_lang_
            [24] language number (252 + slot). READ [5..6] offset, [7] length, [8..] bytes.
 
 A slot with a new language has the fixed code of its slot on cmd 7, 9 and 27
-(slot_code: "qaZZ", "qbZZ", "qcZZ"); an override has its built-in's code.
+(slot_code: "qaZZ" .. "qpZZ"); an override has its built-in's code.
+
+Protocol 51 has 16 user languages instead of 3. User language i is number 8176 + i, so
+the last one is 8191 on every protocol (lang_number16()), and the byte form 252..254
+belongs to the last three (byte_form()). cmd 27 and cmd 53 op 0/3 list indices 0..2 only;
+cmd 53 op 4 lists them all (list_request(), parse_list()).
 """
 
 import re
@@ -32,7 +37,12 @@ POLY_CHANNEL = ord("P")
 OP_INFO, OP_BEGIN, OP_DATA, OP_COMMIT, OP_CLEAR, OP_READ = 0, 1, 2, 3, 4, 5
 FLAG_OVERRIDE = 0x01
 INFO_AVAILABLE, INFO_FILLED, INFO_OVERRIDE, INFO_OTHER_HALF = 0x01, 0x02, 0x04, 0x08
-SLOTS, KEYS, VARIANTS, CELL_WORDS = 3, 54, 4, 4
+SLOTS_V48 = 3              # user languages before protocol 51
+SLOTS = 16                 # from protocol 51; also the most slot codes a list can hold
+SLOTS16_MIN_PROTOCOL = 51
+KEYS, VARIANTS, CELL_WORDS = 54, 4, 4
+CMD_LANG_SET, LANG_SET_OP_USER_LANGS = 53, 4
+LIST_ENTRY_BYTES = 14
 CELLS_BYTES = KEYS * VARIANTS * CELL_WORDS * 4      # 3456
 MAX_CHUNK = 56
 ST_OK, ST_CELL, ST_TAKEN = 0, 5, 8
@@ -44,8 +54,44 @@ def info_request(slot: int) -> bytes:
 
 
 def slot_code(slot: int) -> str:
-    """The fixed code of a slot with a new language: "qaZZ", "qbZZ", "qcZZ"."""
+    """The fixed code of a slot with a new language: "qaZZ" .. "qpZZ"."""
     return f"q{chr(ord('a') + slot)}ZZ"
+
+
+def slot_count(protocol: Optional[int]) -> int:
+    return SLOTS if protocol is not None and protocol >= SLOTS16_MIN_PROTOCOL else SLOTS_V48
+
+
+def lang_number16(slot: int, slots: int) -> int:
+    """The 16-bit language number of a slot: 8189 + slot with 3 slots, 8176 + slot with 16."""
+    return 8192 - slots + slot
+
+
+def byte_form(slot: int, slots: int) -> int:
+    """info [24]: 252..254 for the numbers 8189..8191, else 0xFF."""
+    n = lang_number16(slot, slots)
+    return FIRST_LANG + (n - 8189) if n >= 8189 else 0xFF
+
+
+def list_request(first: int) -> bytes:
+    """cmd 53 op 4 (protocol 51): the user languages from index `first`."""
+    return bytes([POLY_CHANNEL, CMD_LANG_SET, LANG_SET_OP_USER_LANGS, first & 0xFF, first >> 8])
+
+
+def parse_list(resp) -> Optional[Tuple[int, int, list]]:
+    """(first, count, [(index, filled, override, code, tag record)]) of one op 4 reply,
+    or None."""
+    if not resp or len(resp) < 6 or resp[0] != POLY_CHANNEL or resp[1] != CMD_LANG_SET \
+            or resp[2] != ord("."):
+        return None
+    first, count, n = resp[3], resp[4], resp[5]
+    if len(resp) < 6 + n * LIST_ENTRY_BYTES:
+        return None
+    out = []
+    for i in range(n):
+        e = bytes(resp[6 + i * LIST_ENTRY_BYTES:6 + (i + 1) * LIST_ENTRY_BYTES])
+        out.append((first + i, bool(e[0] & 1), bool(e[0] & 2), e[1:5].decode("ascii", "replace"), e[5:14]))
+    return first, count, out
 
 
 def tag_record(tag: str) -> bytes:
