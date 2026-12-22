@@ -32,7 +32,7 @@ from typing import Callable, Optional
 
 from .console_log import TAP, classify_link_health, link_delta
 from .hid import RawHID, enumerate_raw_interfaces
-from .iso_lang_country import PRIVATE_LANGS, decode_packed
+from .iso_lang_country import decode_packed
 from . import bulk_pipe
 from . import tap_terms
 from . import via_values
@@ -865,13 +865,17 @@ def _lang_tag(raw9: bytes):
     return tag if padded == bytes(raw9) else None
 
 
+#: Private codes of a language's second layout, and the language of their tag. The other
+#: private codes (hw, pz, ...) have a 3-letter tag.
+SECOND_LAYOUT_LANG = {"rl": "sr", "tf": "tr", "bp": "bg", "gp": "el"}
+
+
 def _tag_fits_code(tag: str, code: str) -> bool:
-    """The same country, and the same language. The language can differ when the tag has
-    3 letters (hwUS -> haw-US) or the code is a private one: rlRS is the second Serbian
-    layout, tag sr-Latn-RS."""
+    """The same country, and the same language: hwUS -> haw-US (3 letters are not
+    compared), rlRS -> sr-Latn-RS (SECOND_LAYOUT_LANG)."""
     lang, country = tag.split("-")[0], tag.split("-")[-1]
-    return country == code[2:] and (len(lang) == 3 or lang == code[:2]
-                                    or code[:2] in PRIVATE_LANGS)
+    want = SECOND_LAYOUT_LANG.get(code[:2], code[:2])
+    return country == code[2:] and (len(lang) == 3 or lang == want)
 
 
 def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
