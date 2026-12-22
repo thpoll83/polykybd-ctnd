@@ -111,6 +111,13 @@ and relative links were adjusted to suit a standalone file.
     code (5). Last, an override of a built-in must leave the list length unchanged. It
     restores the slot (or clears it) and the language. The rig cannot read the
     keycaps, so the drawing is not checked.
+  - The **`user language outputs: store, other half, refusal, typing mode (v52 cmd 51)`**
+    test (`test_user_lang_outputs`, `min_protocol: 52`) stores what the keys of the last
+    slot type (ops 6..8), reads it back (op 9), waits up to 10 s for the info bit that
+    the other half holds legends and outputs, and requires status 11 for a wrong CRC.
+    Storing legends again must drop the outputs. Op 10 must take the modes 0..2 and
+    refuse 0xFE. It restores the slot and the mode. It presses no key, so what a key
+    types is not checked.
   - Three **agent key** tests (cmd 45 AI, cmd 46 AI_CARD, `min_protocol: 31`;
     packer and parser `station/agent_keys.py`). The rig cannot press keys, so AI
     mode, the key events and the cards on the keycaps are not observable; these
