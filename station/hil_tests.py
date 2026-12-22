@@ -32,7 +32,7 @@ from typing import Callable, Optional
 
 from .console_log import TAP, classify_link_health, link_delta
 from .hid import RawHID, enumerate_raw_interfaces
-from .iso_lang_country import decode_packed
+from .iso_lang_country import PRIVATE_LANGS, decode_packed
 from . import bulk_pipe
 from . import tap_terms
 from . import via_values
@@ -865,13 +865,21 @@ def _lang_tag(raw9: bytes):
     return tag if padded == bytes(raw9) else None
 
 
+def _tag_fits_code(tag: str, code: str) -> bool:
+    """The same country, and the same language. The language can differ when the tag has
+    3 letters (hwUS -> haw-US) or the code is a private one: rlRS is the second Serbian
+    layout, tag sr-Latn-RS."""
+    lang, country = tag.split("-")[0], tag.split("-")[-1]
+    return country == code[2:] and (len(lang) == 3 or lang == code[:2]
+                                    or code[:2] in PRIVATE_LANGS)
+
+
 def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Language tags (cmd 53 ops 2 and 3, protocol v47).
 
     Op 3 = op 0 with a CRC32 of the 9-byte tags; op 2 pages tags, 6 per report.
-    Each tag must name the same country as its code, and the same language unless
-    it has 3 letters (hwUS -> haw-US). The CRC32 must match. Op 2 at the count
-    must NACK.
+    Each tag must fit its code (_tag_fits_code). The CRC32 must match. Op 2 at the
+    count must NACK.
     """
     import zlib
     info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
@@ -925,8 +933,7 @@ def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
             return False
         if code in [user_lang.slot_code(s) for s in range(user_lang.SLOTS)]:
             continue          # v48: a slot's fixed code ("qaZZ") is not made from its tag
-        lang, country = tag.split("-")[0], tag.split("-")[-1]
-        if country != code[2:] or (len(lang) == 2 and lang != code[:2]):
+        if not _tag_fits_code(tag, code):
             log(f"  FAIL: tag {tag} does not belong to code {code}")
             return False
     three = [f"{c}={t}" for c, t in zip(codes, tags) if len(t.split("-")[0]) == 3]
