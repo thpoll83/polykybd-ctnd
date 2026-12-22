@@ -95,5 +95,40 @@ class UserLang16Test(unittest.TestCase):
         self.assertIsNone(ul.parse_list(resp[:20]))
         self.assertIsNone(ul.parse_list(resp[:2] + b"!" + resp[3:]))   # a NACK never counts
 
+
+class UserLangOutputsTest(unittest.TestCase):
+    """Protocol 52: what the keys of a user language type."""
+
+    def test_the_section_is_the_firmware_format(self):
+        section = ul.outputs_for({(0x1C, 0): (0x1D, 0), (0x1C, 1): (0x1D, 2)},
+                                 {(0x04, 0): None, (0x04, 1): None, (0x08, 0): "ks"})
+        self.assertEqual(section[:8], b"PKLO\x01\x00" + bytes([len(section), 0]))
+        kinds = bytearray(54)
+        kinds[0], kinds[4], kinds[24] = 0b0101, 0b01, 0b1010
+        self.assertEqual(section[8:62], kinds)
+        self.assertEqual(section[62:-4], bytes([96, 0x1D, 0, 97, 0x1D, 2, 16, 2]) + b"k\0\0s\0\0")
+        self.assertEqual(section[-4:], ul.crc(section[:-4]).to_bytes(4, "little"))
+
+    def test_requests(self):
+        self.assertEqual(ul.out_begin_request(15, 0x123), bytes([ord("P"), 51, 6, 15, 0x23, 1]))
+        self.assertEqual(ul.out_commit_request(15, b"abcdWXYZ"), b"P\x33\x08\x0fWXYZ")
+        self.assertEqual(ul.typing_request(), bytes([ord("P"), 51, 10, 0, 0xFF]))
+        self.assertEqual([r[2:7] for r in ul.data_requests(1, bytes(60), ul.OP_OUT_DATA)],
+                         [bytes([7, 1, 0, 0, 56]), bytes([7, 1, 56, 0, 4])])
+        self.assertEqual([r[2:7] for r in ul.read_requests(1, ul.OP_OUT_READ, 60)],
+                         [bytes([9, 1, 0, 0, 56]), bytes([9, 1, 56, 0, 4])])
+        self.assertEqual(list(ul.read_requests(1, ul.OP_OUT_READ, 0)), [])
+
+    def test_replies(self):
+        resp = bytearray(64)
+        resp[0:6] = bytes([ord("P"), 51, ord("."), 0, 15, 2])
+        self.assertEqual(ul.parse_typing(bytes(resp)), 2)
+        self.assertIsNone(ul.parse_typing(bytes(resp[:2]) + b"!" + bytes(resp[3:])))
+        resp[30:37] = bytes([0x23, 1, 1, 2, 3, 4, 1])
+        info = ul.parse_info(bytes(resp))
+        self.assertEqual((info["output_length"], info["output_crc"], info["typing"]),
+                         (0x123, 0x04030201, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

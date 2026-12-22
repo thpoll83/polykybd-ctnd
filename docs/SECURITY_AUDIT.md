@@ -1098,6 +1098,14 @@ SCAN-5. Updated anyway in host#1115 with `npm update minimatch --package-lock-on
 the lock file changes, `npm audit` finds 0 vulnerabilities, `build.sh` passes, and the
 built `.vsix` has the same files with the same content as the shipped one.
 
+### SCAN-10: a fixed path in `/tmp` in a layout test script (FIXED, polykybd-claude #113)
+
+A reviewer reported that the macOS test script of the keyboard-layout study wrote
+`/tmp/x.keylayout` (CWE-61, CWE-377): another account on the same computer can place a
+link there first, and the script then writes through it. The script is a developer tool
+in `polykybd-claude/docs/investigations/`, no product runs it. Fixed in `af108a2d`: it
+writes into a folder made with `mktemp -d`.
+
 ### If a scan lands again, the disposition goes here — even when nothing changes
 
 The three inert findings above cost real verification and produced no artifact at the time;

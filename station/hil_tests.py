@@ -2940,6 +2940,136 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
     return ok
 
 
+def test_user_lang_outputs(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """USER LANGUAGE OUTPUTS (cmd 51 ops 6..10, protocol v52): what the keys type.
+
+    Uses the last slot. Stores legends, then an output section (a remap, a legend typed
+    as itself, a text of two characters): length, CRC and bytes read back, and the other
+    half holds both within 10 s. A section with a wrong CRC is refused with status 11.
+    New legends drop the outputs. The typing mode takes 0..2, refuses 0xFE and reads
+    back. Restores the slot and the mode.
+
+    The rig presses no keys here, so it does not check what a key types.
+    """
+    slot = user_lang.slot_count(_device_protocol(raw)) - 1
+
+    def info(**kw):
+        return user_lang.parse_info(raw.send(user_lang.info_request(slot), **kw))
+
+    def run(*requests):
+        """The first refusal of the requests, or the last reply."""
+        st = None
+        for req in requests:
+            st = user_lang.parse_status(raw.send(req))
+            if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
+                break
+        return st
+
+    def stored(st):
+        return st is not None and st[0] == ACK and st[1] == user_lang.ST_OK
+
+    def read(op, total):
+        got = [user_lang.parse_read(raw.send(r)) for r in user_lang.read_requests(slot, op, total)]
+        return None if any(g is None for g in got) else b"".join(got)
+
+    def store(tag, cells, override=False):
+        return run(user_lang.begin_request(slot, tag, override),
+                   *user_lang.data_requests(slot, cells), user_lang.commit_request(slot, cells))
+
+    def store_outputs(section):
+        return run(user_lang.out_begin_request(slot, len(section)),
+                   *user_lang.data_requests(slot, section, user_lang.OP_OUT_DATA),
+                   user_lang.out_commit_request(slot, section))
+
+    first = info()
+    mode = user_lang.parse_typing(raw.send(user_lang.typing_request()))
+    log(f"user lang info -> {first}, typing mode {mode}")
+    if first is None or not first["available"] or mode is None:
+        log("  FAIL: no valid info or typing-mode reply")
+        return False
+    original = None
+    if first["filled"]:
+        cells = read(user_lang.OP_READ, user_lang.CELLS_BYTES)
+        section = read(user_lang.OP_OUT_READ, first["output_length"])
+        if cells is None or section is None:
+            log("  FAIL: could not read the slot to restore it later")
+            return False
+        original = (first["tag"], first["override"], cells, section)
+
+    cells = user_lang.cells_for({0x04: ("\u0167", "\u0166", "", ""), 0x1C: ("z", "Z", "", ""),
+                                 0x08: ("x", "", "", "")})
+    section = user_lang.outputs_for({(0x1C, 0): (0x1D, 0), (0x1C, 1): (0x1D, 0x02)},
+                                    {(0x04, 0): None, (0x04, 1): None, (0x08, 0): "ks"})
+    ok = True
+    try:
+        st = store("la-VA", cells)
+        if not stored(st):
+            log(f"  FAIL: the legends were not stored ({st})")
+            return False
+        st = store_outputs(section)
+        got = info()
+        log(f"  store {len(section)} bytes of outputs -> {st}, info {got}")
+        if not stored(st) or not got or got["output_length"] != len(section) \
+                or got["output_crc"] != int.from_bytes(section[-4:], "little"):
+            log("  FAIL: the outputs were not stored, or info does not report them")
+            ok = False
+        if read(user_lang.OP_OUT_READ, len(section)) != section:
+            log("  FAIL: the outputs read back differ")
+            ok = False
+        deadline = time.monotonic() + 10.0
+        synced = False
+        while not synced and time.monotonic() < deadline:
+            left_ms = int((deadline - time.monotonic()) * 1000)
+            got = info(timeout_ms=max(100, left_ms), attempts=1)
+            synced = bool(got and got["other_half"]) and time.monotonic() <= deadline
+            if not synced:
+                time.sleep(0.25)
+        log(f"  other half holds legends and outputs: {synced}")
+        if not synced:
+            log("  FAIL: the other half did not report the same outputs within 10 s")
+            ok = False
+
+        bad = section[:-1] + bytes([section[-1] ^ 1])
+        st = store_outputs(bad)
+        log(f"  store a wrong CRC -> {st}")
+        if st is None or st[0] != NACK or st[1] != user_lang.ST_OUTPUT:
+            log("  FAIL: damaged outputs were not refused with status 11")
+            ok = False
+        if not stored(store_outputs(section)):
+            log("  FAIL: outputs could not be stored after a refusal")
+            ok = False
+        st = store("la-VA", cells)
+        got = info()
+        if not stored(st) or not got or got["output_length"] != 0:
+            log(f"  FAIL: new legends kept the old outputs ({st}, {got})")
+            ok = False
+
+        for want in (user_lang.TYPE_REMAP, user_lang.TYPE_ALL, user_lang.TYPE_KEYS):
+            took = user_lang.parse_typing(raw.send(user_lang.typing_request(want)))
+            now = user_lang.parse_typing(raw.send(user_lang.typing_request()))
+            if (took, now) != (want, want):
+                log(f"  FAIL: typing mode {want}: reply {took}, read back {now}")
+                ok = False
+        if user_lang.parse_typing(raw.send(user_lang.typing_request(0xFE))) is not None:
+            log("  FAIL: typing mode 0xFE was not refused")
+            ok = False
+    finally:
+        with stop_points.held():
+            if original:
+                tag, override, cells, section = original
+                st = store(tag, cells, override)
+                if stored(st) and section:
+                    st = store_outputs(section)
+            else:
+                st = user_lang.parse_status(raw.send(user_lang.clear_request(slot)))
+            log(f"  restored the slot -> {st}")
+            back = user_lang.parse_typing(raw.send(user_lang.typing_request(mode)))
+            if not stored(st) or back != mode:
+                log("  FAIL: the slot or the typing mode was not restored")
+                ok = False
+    return ok
+
+
 def test_language_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """CHANGE_LANG (cmd 9) switches language, reads it back, then restores it.
 
@@ -5190,6 +5320,8 @@ TESTS = [
     # language round-trip, with the other tests that change the language.
     {"name": "user language slot: store, list, switch, other half, refusals (v41 cmd 51)",
      "fn": test_user_lang_slots, "min_protocol": user_lang.USER_LANG_MIN_PROTOCOL},
+    {"name": "user language outputs: store, other half, refusal, typing mode (v52 cmd 51)",
+     "fn": test_user_lang_outputs, "min_protocol": user_lang.OUTPUTS_MIN_PROTOCOL},
     # Every layout, one after another: the demo-mode crash (hy-AM, 2026-10-01) was
     # one layout's legend drawing a glyph no font had. v16 for the cmd 39 crash
     # records it compares; EXTENDED for the ~160 switches.
