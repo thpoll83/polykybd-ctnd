@@ -865,13 +865,25 @@ def _lang_tag(raw9: bytes):
     return tag if padded == bytes(raw9) else None
 
 
+#: Private codes of a language's second layout, and the language of their tag. The other
+#: private codes (hw, pz, ...) have a 3-letter tag.
+SECOND_LAYOUT_LANG = {"rl": "sr", "tf": "tr", "bp": "bg", "gp": "el"}
+
+
+def _tag_fits_code(tag: str, code: str) -> bool:
+    """The same country, and the same language: hwUS -> haw-US (3 letters are not
+    compared), rlRS -> sr-Latn-RS (SECOND_LAYOUT_LANG)."""
+    lang, country = tag.split("-")[0], tag.split("-")[-1]
+    want = SECOND_LAYOUT_LANG.get(code[:2], code[:2])
+    return country == code[2:] and (len(lang) == 3 or lang == want)
+
+
 def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Language tags (cmd 53 ops 2 and 3, protocol v47).
 
     Op 3 = op 0 with a CRC32 of the 9-byte tags; op 2 pages tags, 6 per report.
-    Each tag must name the same country as its code, and the same language unless
-    it has 3 letters (hwUS -> haw-US). The CRC32 must match. Op 2 at the count
-    must NACK.
+    Each tag must fit its code (_tag_fits_code). The CRC32 must match. Op 2 at the
+    count must NACK.
     """
     import zlib
     info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
@@ -925,8 +937,7 @@ def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
             return False
         if code in [user_lang.slot_code(s) for s in range(user_lang.SLOTS)]:
             continue          # v48: a slot's fixed code ("qaZZ") is not made from its tag
-        lang, country = tag.split("-")[0], tag.split("-")[-1]
-        if country != code[2:] or (len(lang) == 2 and lang != code[:2]):
+        if not _tag_fits_code(tag, code):
             log(f"  FAIL: tag {tag} does not belong to code {code}")
             return False
     three = [f"{c}={t}" for c, t in zip(codes, tags) if len(t.split("-")[0]) == 3]
