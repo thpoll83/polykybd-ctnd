@@ -114,7 +114,21 @@ The light strip goes to J2. Plug the HAT onto the Pi with the Pi switched off.
 
 ## Software
 
-[`station/rig_hat.py`](../../station/rig_hat.py) drives the HAT. Enable it on the Pi:
+[`station/rig_hat.py`](../../station/rig_hat.py) drives the HAT.
+
+To bench-test a board on a separate Pi 3 or 4 (Raspberry Pi OS Bookworm or newer),
+run this as the normal user, before the HAT is plugged on:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/thpoll83/polykybd-ctnd/main/scripts/hat-bench-setup.sh | bash
+```
+
+[`scripts/hat-bench-setup.sh`](../../scripts/hat-bench-setup.sh) clones the repo into
+`~/polykybd-ctnd`, installs the packages the driver needs, turns I2C on and sets
+`hat: enabled: true`. It does not install the station and refuses to run on the rig.
+On a Pi 3 the light is only on or off.
+
+On the rig, enable the HAT by hand:
 
 1. I2C for the ADS1115: `sudo raspi-config nonint do_i2c 0`. It sets
    `dtparam=i2c_arm=on` and loads the `i2c-dev` module, which makes
