@@ -1,0 +1,21 @@
+{
+ "format": 1,
+ "repo": "polykybd-ctnd",
+ "commit": "6f09daca615d8e8eb4fa6a449fa9e0259a644867",
+ "dirty": false,
+ "scope": [
+  "station/",
+  "tests/",
+  "scripts/",
+  "perf/",
+  "hardware/"
+ ],
+ "variants": [],
+ "created": "2026-12-25T22:39:54+00:00",
+ "stats": {
+  "files": 87,
+  "symbols": 2880,
+  "calls": 18218,
+  "imports": 762
+ }
+}
