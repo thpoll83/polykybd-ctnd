@@ -74,12 +74,11 @@ poke the keyboard, paste the `LoopProf:` block from the console".
   exits non-zero. It is ordered `needs: [build-perf, hil-test]` with `always()`,
   so the two rig jobs can't interleave their flashes but a red HIL suite still
   gets a perf number (often exactly what explains a timing-related HIL failure).
-- **Baselines** live in `perf/baselines/<label>.json`, committed. ⚠️ There is
-  **deliberately no automatic baseline update** — a self-rewriting baseline
-  ratchets a slow regression in silently. Move it by committing a run's JSON (see
-  `perf/baselines/README.md`). `--update-baseline` exists for local iteration, but
-  CI force-syncs the rig checkout to `origin/main` before every run, so anything
-  written there is discarded next run.
+- **Two references: the last release and the run before the change.** `--baseline` is the
+  report of the last release (default `perf/baselines/<label>.json`), `--before` a run on
+  `PolyKybd` just before the change. The verdict is against `--before` when there is one.
+  `qmk-test.yml` finds both. When to measure, and why nothing updates a baseline
+  by itself: `perf/baselines/README.md`.
 - **Reuse, don't duplicate, the readiness gates.** `PerfRunner` composes
   `TestRunner` and calls its (now public) `flash_halves()`, `wait_for_master_ready()`
   and `settle_master()`. The sustained-settle logic is subtle and load-bearing (see
