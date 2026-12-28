@@ -252,10 +252,43 @@ def compare_to_baseline(report: dict, baseline: dict,
     return out
 
 
+def three_way_table(release: list, before: list, release_name: str, before_name: str) -> list:
+    """The last release, the measurement before the change and this run, one row per
+    metric. ``release`` and ``before`` are compare_to_baseline() results; a metric
+    that only one of them has shows a dash for the other.
+
+    >>> rep = {"hid_latency": {"p50": 12.0}}
+    >>> rel = compare_to_baseline(rep, {"hid_latency": {"p50": 10.0}})
+    >>> bef = compare_to_baseline(rep, {"hid_latency": {"p50": 12.0}})
+    >>> print(three_way_table(rel, bef, "1.0", "abc")[-1])
+    | ▪️ HID round-trip p50 | 10.0 ms | 12.0 ms | 12.0 ms | +20.0% | +0.0% |
+    """
+    mark = {"regression": "🔺", "improvement": "🟢", "same": "▪️"}
+    rel = {c["metric"]: c for c in release}
+    bef = {c["metric"]: c for c in before}
+
+    def change(c):
+        return "–" if c is None or c["delta_pct"] is None else f"{c['delta_pct']:+.1f}%"
+
+    lines = [f"| metric | release {release_name} | before ({before_name}) | this run "
+             "| vs release | vs before |", "|---|---:|---:|---:|---:|---:|"]
+    for path, label, unit, _ in TRACKED_METRICS:
+        a, b = rel.get(path), bef.get(path)
+        if a is None and b is None:
+            continue
+        old = ["–" if c is None else f"{c['baseline']} {unit}" for c in (a, b)]
+        lines.append(f"| {mark[b['verdict']] if b else '▪️'} {label} | {old[0]} | {old[1]} "
+                     f"| {(b or a)['current']} {unit} | {change(a)} | {change(b)} |")
+    return lines
+
+
 def format_markdown(report: dict, comparison: list = None,
                     tolerance_pct: float = DEFAULT_TOLERANCE_PCT,
-                    notes: list = None) -> str:
+                    notes: list = None, before: list = None,
+                    baseline_name: str = "", before_name: str = "") -> str:
     """Render the report as the markdown posted to the CI job summary.
+    ``comparison`` is against the last release. ``before`` is against a measurement
+    taken just before the change; with it, the verdict is about the change.
     ``notes`` are lines shown as information under the comparison, such as a
     row that was not compared and why."""
     label = report.get("label") or "PolyKybd"
@@ -295,15 +328,26 @@ def format_markdown(report: dict, comparison: list = None,
         lines += [f"> ⚠️ The idle rate was timed on the **{idle['window_source']}** clock: "
                   "the firmware predates snapshot v2, which reports the window itself.", ""]
 
-    regressions = [c for c in (comparison or []) if c["verdict"] == "regression"]
-    if comparison:
+    regressions = [c for c in (before or comparison or []) if c["verdict"] == "regression"]
+    if before:
+        if regressions:
+            lines.append(f"> ⚠️ **{len(regressions)} metric(s) regressed** against the "
+                         f"measurement before this change, beyond the ±{tolerance_pct:g}% "
+                         "tolerance. Confirm with a re-run before treating one as real.")
+        else:
+            lines.append(f"> ✅ No metric moved beyond the ±{tolerance_pct:g}% tolerance "
+                         "against the measurement before this change.")
+        lines += ["", *three_way_table(comparison or [], before, baseline_name or "?",
+                                       before_name or "?"), ""]
+    elif comparison:
         if regressions:
             lines.append(f"> ⚠️ **{len(regressions)} metric(s) regressed** beyond the "
                          f"±{tolerance_pct:g}% tolerance. Perf numbers are measured on "
                          "shared hardware — confirm with a re-run before treating one as real.")
         else:
             lines.append(f"> ✅ No metric moved beyond the ±{tolerance_pct:g}% tolerance.")
-        lines += ["", "| metric | current | baseline | change |", "|---|---:|---:|---:|"]
+        against = f"release {baseline_name}" if baseline_name else "baseline"
+        lines += ["", f"| metric | current | {against} | change |", "|---|---:|---:|---:|"]
         mark = {"regression": "🔺", "improvement": "🟢", "same": "▪️"}
         for c in comparison:
             delta = "n/a" if c["delta_pct"] is None else f"{c['delta_pct']:+.1f}%"
@@ -665,8 +709,14 @@ def main(argv=None) -> int:
     parser.add_argument("--markdown", dest="md_path", default=None,
                         help="Write the markdown summary here (also posted to the CI summary)")
     parser.add_argument("--baseline", default=None,
-                        help="Baseline report to compare against "
+                        help="Report of the last release to compare against "
                              "(default: perf/baselines/<label>.json)")
+    parser.add_argument("--baseline-name", default=None,
+                        help="Its name in the report (default: the firmware version in it)")
+    parser.add_argument("--before", default=None,
+                        help="Report measured just before the change, shown next to the release")
+    parser.add_argument("--before-name", default="",
+                        help="Its name in the report, such as the commit")
     parser.add_argument("--update-baseline", action="store_true",
                         help="Record this run as the new baseline")
     parser.add_argument("--tolerance", type=float, default=DEFAULT_TOLERANCE_PCT,
@@ -708,9 +758,16 @@ def main(argv=None) -> int:
     baseline = load_baseline(baseline_path)
     comparison = compare_to_baseline(report, baseline, args.tolerance) if baseline else []
     notes = resource_size_notes(report, baseline) if baseline else []
+    baseline_name = args.baseline_name or dig(baseline, "device.fw") or ""
+    before_report = load_baseline(args.before) if args.before else {}
+    before = compare_to_baseline(report, before_report, args.tolerance) if before_report else []
+    if args.before and not before:
+        notes.append("The measurement before this change could not be read, so the "
+                     "comparison is against the release only.")
     for note in notes:
         print(f"[perf] {note}")
-    markdown = format_markdown(report, comparison, args.tolerance, notes)
+    markdown = format_markdown(report, comparison, args.tolerance, notes, before,
+                               baseline_name, args.before_name)
 
     print(markdown)
     write_github_summary(markdown)
@@ -722,10 +779,11 @@ def main(argv=None) -> int:
             json.dump(report, fh, indent=2, sort_keys=True)
         print(f"[perf] wrote {args.json_path}")
 
-    for c in comparison:
+    against = "before" if before else f"release {baseline_name}".rstrip()
+    for c in before or comparison:
         if c["verdict"] == "regression" and os.environ.get("GITHUB_ACTIONS") == "true":
             print(f"::warning title=Perf regression::{c['label']}: "
-                  f"{c['current']}{c['unit']} vs baseline {c['baseline']}{c['unit']} "
+                  f"{c['current']}{c['unit']} vs {against} {c['baseline']}{c['unit']} "
                   f"({c['delta_pct']:+.1f}%)")
 
     if args.update_baseline:

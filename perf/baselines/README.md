@@ -1,36 +1,35 @@
 # Performance baselines
 
-One JSON file per board (`split72.json`, …), each a full report emitted by
-`python -m station.perf_runner --json …`. The perf run compares the current
-measurement against the file matching its `--label` and reports any metric that
-moved by more than the tolerance (±15% by default).
+A perf report compares a run with two earlier ones:
 
-**There is deliberately no automatic baseline update.** A baseline that rewrites
-itself every run ratchets a slow regression in silently — each run looks fine
-against yesterday, and a 3× slowdown accumulated over a month is never flagged.
-Moving the baseline is a deliberate, reviewable commit.
+| column | what it is | where it comes from |
+|---|---|---|
+| **release** | the last firmware release | the asset `perf_split72_v<version>.json` of the newest release that has one, else `<label>.json` here |
+| **before** | `PolyKybd` just before the change | the newest perf run on the `PolyKybd` branch |
+| **this run** | the change | the run itself |
 
-## Recording or moving a baseline
+The verdict (🔺 / 🟢, ±15 % by default) is against **before**, so it is about the change.
+The release column shows the drift since the last release, which small steps would hide.
+Without a "before" the verdict is against the release.
 
-1. Run the measurement — from CI (the opt-in `Performance measurement (split72)`
-   job in `qmk_firmware`'s `qmk-test.yml`) or on the rig directly.
-2. Take the run's `perf-report.json` (a CI artifact, or the `--json` output).
-3. Commit it here as `<label>.json`, with a message saying *why* the numbers
-   moved — a firmware change that legitimately costs time, new hardware, a
-   changed workload size.
+## When to measure
 
-The runner also accepts `--update-baseline` for local iteration, but note that CI
-force-syncs the rig's checkout to `origin/main` before every run, so anything it
-writes there is discarded on the next one. The committed file is the only
-baseline that survives.
+- **Every release**: `release.yml` in qmk_firmware starts the run, and its report becomes
+  an asset of the release.
+- **Before a change that can move the timing**, such as an upstream merge: start
+  `qmk-test.yml` on `PolyKybd` with `tier: perf`, and wait for it. Then label the PR
+  `hil-perf`.
 
-## No baseline yet?
+No file is rewritten by a run. A baseline that rewrites itself hides a slow regression,
+because each run looks fine against the one before it.
 
-The first run reports its numbers and says *"No baseline recorded yet — this run
-establishes the reference"*. Nothing fails; commit that run's JSON here when the
-numbers look sane, and subsequent runs get a comparison table.
+## The files here
 
-A baseline whose `schema` does not match the runner's `REPORT_SCHEMA` is ignored
-with a warning rather than compared — fields can change meaning between schema
-versions, and a silently wrong comparison is worse than none. Re-record it after
-a schema bump.
+`split72.json` is the report of release 1.29.6 (`5e3e1b7c53`, 2026-12-26). It is the
+release column until a newer release has a perf asset, and the baseline of **Measure
+Perf** in the station UI. To move it, commit the `perf-report.json` of a release run and
+say why in the message.
+
+A file whose `schema` does not match `REPORT_SCHEMA` of the runner is ignored with a
+warning. The runner also accepts `--update-baseline` for local work; CI resets the rig's
+checkout before every run, so only a committed file stays.

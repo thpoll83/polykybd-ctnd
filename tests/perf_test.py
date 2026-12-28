@@ -971,6 +971,24 @@ class TestMarkdown(unittest.TestCase):
         self.assertIn("1 metric(s) regressed", md)
         self.assertIn("LoopProf:", md)
 
+    def test_before_and_release_are_shown_side_by_side(self):
+        """The verdict is about the change; the drift since the release is visible."""
+        rep = {"label": "split72", "hid_latency": {"p50": 12.0, "p95": 6.0}}
+        rel = compare_to_baseline(rep, {"hid_latency": {"p50": 8.0, "p95": 6.0}})
+        bef = compare_to_baseline(rep, {"hid_latency": {"p50": 12.0}})
+        md = format_markdown(rep, rel, before=bef, baseline_name="1.29.6", before_name="abc123")
+        self.assertIn("| metric | release 1.29.6 | before (abc123) | this run |", md)
+        self.assertIn("| ▪️ HID round-trip p50 | 8.0 ms | 12.0 ms | 12.0 ms | +50.0% | +0.0% |", md)
+        self.assertIn("| ▪️ HID round-trip p95 | 6.0 ms | – | 6.0 ms | +0.0% | – |", md)
+        self.assertIn("No metric moved", md)
+
+    def test_a_regression_against_before_is_counted(self):
+        rep = {"label": "split72", "hid_latency": {"p50": 12.0}}
+        bef = compare_to_baseline(rep, {"hid_latency": {"p50": 6.0}})
+        md = format_markdown(rep, [], before=bef, before_name="abc123")
+        self.assertIn("1 metric(s) regressed", md)
+        self.assertIn("| 🔺 HID round-trip p50 | – | 6.0 ms | 12.0 ms | – | +100.0% |", md)
+
     def test_first_run_says_it_is_establishing_the_baseline(self):
         md = format_markdown({"label": "split72", "hid_latency": {"p50": 4.0}}, [])
         self.assertIn("No baseline recorded yet", md)
