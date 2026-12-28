@@ -819,6 +819,10 @@ runner user cannot write means a rig provisioned before the dialout/udev step of
   already covered by `doom game-data slot round-trip`, which runs just before it.
   The size crosses one 64 KB erase block into a sector tail. Same gate as the
   FW_CHUNK probe.
+  ⚠️ The DOOM tier starts the engine on this stub, and the engine reads table
+  addresses from its header without a check. So both game-data tests use `whx_stub()`,
+  which has a valid header. A byte pattern behind the magic made core1 hard-fault in
+  `W_CheckNumForName()` (2026-12-28), and the closing crash scan failed the run.
 
 ## USB MIDI (send-only)
 

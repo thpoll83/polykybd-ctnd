@@ -323,6 +323,36 @@ class ResourceSlotOverPipeTest(unittest.TestCase):
         # the pipe never wrote.
         self.assertNotIn(b"\xff" * 64, p)
 
+    def test_the_engine_lookup_stays_inside_the_stub(self):
+        """W_CheckNumForName() of the DOOM engine, on the image the rig flashes.
+
+        The engine reads these addresses without a check. A read outside the image can
+        be unmapped, which is a hard fault on core1."""
+        import struct
+        from station import hil_tests
+        for size in (64, 96 * 1024):
+            image = hil_tests.whx_stub(size)
+            self.assertEqual(len(image), size)
+            numlumps, table = struct.unpack_from("<II", image, 4)
+            self.assertLessEqual(table + (numlumps + 1) * 4, size)
+            names = 12 + 24 + (numlumps + 1) * 4
+            for wanted in ("MAP01", "E1M1", "FREEDOOM", "ZZZ", "AAA"):
+                left, right = 0, struct.unpack_from("<H", image, 12 + 22)[0]
+                for _ in range(20):
+                    center = (left + right) // 2
+                    entry = names + center * 12
+                    self.assertLessEqual(entry + 12, size)
+                    name = image[entry:entry + 10].split(b"\0")[0].decode("ascii")
+                    self.assertNotEqual(wanted, name)
+                    if wanted < name:
+                        right = center
+                    else:
+                        left = center + 1
+                    if left == right:
+                        break
+                else:
+                    self.fail(f"the lookup of {wanted} does not end")
+
     def _drive(self, stream=(True, 96 * 1024, ""), begin=(True, b"P\x50."),
                commit=bytes([0x50, 0x52, ord(".")]), find_port="/dev/ttyACM0"):
         """Run the HIL test against mocks: BEGIN and COMMIT answers, the pipe

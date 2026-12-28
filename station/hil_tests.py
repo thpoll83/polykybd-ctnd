@@ -4694,14 +4694,33 @@ def _doom_slot_flash(raw: RawHID, log: Callable[[str], None],
     return raw.send(bytes([POLY_CHANNEL, CMD_FONTPACK_COMMIT]), timeout_ms=8000)
 
 
+def whx_stub(size: int) -> bytes:
+    """A game-data image with a valid header, one named lump and no game in it.
+
+    ⚠️ The DOOM tier starts the engine on whatever the slot holds. Behind the magic the
+    engine takes the table addresses from the header without a check, so a byte pattern
+    there sends W_CheckNumForName() to an unmapped address: core1 hard-faulted at
+    0x107db940 on 2026-12-28 (qmk_firmware run 52402672390). With this header the lookups
+    end inside the image and the engine stops with I_Error, which parks core1.
+
+    Layout: wadinfo_t and lump_name_info_t (doom/engine/src/w_wad.c), whdheader_t
+    (whddata.h). The rest is a byte pattern that no erased flash can read back."""
+    name = b"HILSTUB"
+    header = (struct.pack("<4sII", b"IWHX", 0, 36)             # numlumps, infotableofs
+              + struct.pack("<II14sH", size, 0, name, 1)       # num_named_lumps = 1
+              + struct.pack("<I", 0)                           # lump offsets: the end mark
+              + struct.pack("<10sH", name, 0))                 # the named lump
+    return header + bytes((i * 7 + (i >> 8)) & 0xFF for i in range(size - len(header)))
+
+
 def test_doomwad_slot_roundtrip(raw: RawHID, log: Callable[[str], None]) -> bool:
     """Flash a stub WHX (2 chunks) to the DOOMWAD pseudo bundle (0x7F); COMMIT must ACK.
 
     The COMMIT gate checks the WHX magic in the written slot, so '.' proves the
     routing pseudo-bundle -> FW_TARGET_DOOMWAD -> game-data slot on both halves.
-    Side effect: the rig's game-data slot holds the stub (the rig never starts the
-    game). A BEGIN NACK is a FAIL, not tolerated."""
-    stub = b"IWHX" + bytes(range(60))   # 64 bytes -> exercises a 2-chunk transfer
+    Side effect: the rig's game-data slot holds the stub, and the DOOM tier starts the
+    engine on it (see whx_stub). A BEGIN NACK is a FAIL, not tolerated."""
+    stub = whx_stub(64)                 # 64 bytes -> exercises a 2-chunk transfer
     reply = _doom_slot_flash(raw, log, stub, DOOMWAD_BUNDLE_ID)
     if not (reply and len(reply) >= 3 and reply[2] == ord('.')):
         log(f"  FAIL: DOOMWAD COMMIT rejected (in-place WHX magic gate): {reply!r}")
@@ -5228,16 +5247,14 @@ def test_bulk_pipe_fw_chunk_probe(raw: RawHID, log: Callable[[str], None]) -> bo
     return True
 
 
-# A resource-slot payload for the pipe test: the WHX magic the DOOMWAD COMMIT gate
-# checks in place, then a byte pattern that no erased flash can read back. The size
-# crosses a 64 KB erase block into a sector tail, so the staging erase runs both
-# unit sizes (fw_staging.c: a block where aligned, 4 KB sectors for the rest).
+# The size of the pipe test's payload. It crosses a 64 KB erase block into a sector
+# tail, so the staging erase runs both unit sizes (fw_staging.c: a block where aligned,
+# 4 KB sectors for the rest).
 RESOURCE_PIPE_PAYLOAD_SIZE = 96 * 1024
 
 
 def resource_pipe_payload(size: int = RESOURCE_PIPE_PAYLOAD_SIZE) -> bytes:
-    body = bytes((i * 7 + (i >> 8)) & 0xFF for i in range(size - 4))
-    return b"IWHX" + body
+    return whx_stub(size)
 
 
 def test_bulk_pipe_resource_slot(raw: RawHID, log: Callable[[str], None]) -> bool:
