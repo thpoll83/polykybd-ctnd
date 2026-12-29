@@ -1766,6 +1766,44 @@ def test_rgb_save_refusals(raw: RawHID, log: Callable[[str], None]) -> bool:
     return ok
 
 
+def test_rgb_set_while_off(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """Brightness and colour are taken while the matrix is off, and a brightness of 255 is
+    held at the firmware's maximum (protocol v57+). Older firmware ACKed and dropped them.
+    RAM only; every value is restored."""
+    V = via_values
+    start = {vid: _rgb_get(raw, vid) for vid in (V.BRIGHTNESS, V.COLOR, V.EFFECT)}
+    log(f"rgb matrix state -> {start}")
+    if any(v is None for v in start.values()):
+        log("  FAIL: no valid 0x08 channel 3 reply")
+        return False
+    bright = 51 if start[V.BRIGHTNESS][0] != 51 else 255
+    hue, sat = start[V.COLOR]
+    want = {V.EFFECT: (0,),
+            V.BRIGHTNESS: (V.brightness_round_trip(bright, RIG_RGB_MAX_BRIGHTNESS),),
+            V.COLOR: ((hue + 40) & 0xFF, sat ^ 0x10)}
+    ok = True
+    try:
+        raw.send(V.rgb_set_request(V.EFFECT, 0))
+        raw.send(V.rgb_set_request(V.BRIGHTNESS, bright))
+        raw.send(V.rgb_set_request(V.COLOR, *want[V.COLOR]))
+        for vid, value in want.items():
+            back = _rgb_get(raw, vid)
+            log(f"  value id {vid} set while off -> {back}")
+            if back != value:
+                log(f"  FAIL: expected {value}")
+                ok = False
+    finally:
+        for vid, value in start.items():
+            try:
+                raw.send(V.rgb_set_request(vid, *value))
+                if _rgb_get(raw, vid) != value:
+                    raise ValueError("read back another value")
+            except Exception as e:  # noqa: BLE001 - logged, the next restore still runs
+                log(f"  FAIL: restoring value id {vid}: {e!r}")
+                ok = False
+    return ok
+
+
 def test_rgb_backlight_camera(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The backlight of BOTH halves, seen by the camera (protocol v39+).
 
@@ -5363,6 +5401,8 @@ TESTS = [
      "fn": test_via_rgb_matrix, "min_protocol": via_values.VIA_VALUES_MIN_PROTOCOL},
     {"name": "RGB matrix save refuses a get and a bad value (v57)",
      "fn": test_rgb_save_refusals, "min_protocol": via_values.RGB_SAVE_MIN_PROTOCOL},
+    {"name": "RGB matrix takes brightness and colour while off (v57)",
+     "fn": test_rgb_set_while_off, "min_protocol": via_values.RGB_SAVE_MIN_PROTOCOL},
     {"name": "RGB backlight lights both halves (camera, v39)", "fn": test_rgb_backlight_camera,
      "min_protocol": via_values.VIA_VALUES_MIN_PROTOCOL, "skip_if": camera.skip_reason},
     {"name": "VIA uptime advances (v39)", "fn": test_via_uptime,
