@@ -6,6 +6,7 @@ from typing import Callable
 
 from . import tap_terms
 from . import combos
+from . import via_values
 from .console_log import TAP, console_sink
 from .flash import FlashController
 from .hid import HIDConsole, RawHID, enumerate_raw_interfaces
@@ -1161,11 +1162,25 @@ class TestRunner:
                         "status": "fail", "error": "combo slot unreadable"}
             combo_target = ([0x0D, 0x0E, 0, 0, 0x29] if combo0 != [0x0D, 0x0E, 0, 0, 0x29]
                             else [0x0F, 0x33, 0, 0, 0x2A])
+        # v57: the key lighting is QMK's own EEPROM block, written by the save value of
+        # the RGB channel itself (not by cmd 26). The brightness is the carrier.
+        rgb0 = None
+        rgb_target = None
+        rgb_written = False
+        if proto is not None and proto >= via_values.RGB_SAVE_MIN_PROTOCOL:
+            rgb0 = self._rgb_brightness()
+            if rgb0 is None:
+                self.log("[test] FAIL: reboot persistence: could not read the lighting "
+                         "brightness before the reboot")
+                return {"name": "reboot persistence (EEPROM survives a power cycle)",
+                        "status": "fail", "error": "lighting brightness unreadable"}
+            rgb_target = 51 if rgb0 != 51 else 102   # both are values a get returns
         self.log(f"[runner] reboot persistence: idle style {original} -> {target}"
                  + ("" if place0 is None else f", placement {place0} -> {place_target}")
                  + ("" if terms0 is None else f", tap terms {terms0} -> {terms_target}")
                  + ("" if as0 is None else f", auto shift {as0} -> {as_target}")
                  + ("" if combo0 is None else f", combo {combo0} -> {combo_target}")
+                 + ("" if rgb0 is None else f", lighting brightness {rgb0} -> {rgb_target}")
                  + ", flushing to EEPROM, then power-cycling the master")
 
         try:
@@ -1181,6 +1196,11 @@ class TestRunner:
                 combo_written = True   # restore even if the set was refused half-way
                 if not self._set_combo_slot(combo_target, need_other_half):
                     raise RuntimeError(f"the keyboard refused combo {combo_target} or its commit")
+            if rgb_target is not None:
+                rgb_written = True
+                if not self._save_rgb_brightness(rgb_target):
+                    raise RuntimeError(f"the keyboard refused lighting brightness {rgb_target} "
+                                       "or its save")
             if not self._save_eeprom():
                 raise RuntimeError("cmd 26 (save_all_dirty) was not ACKed")
 
@@ -1225,11 +1245,18 @@ class TestRunner:
                     raise RuntimeError(
                         f"combo read back as {combo_after}, expected {combo_target} "
                         "— the combo flash sector did not survive the power cycle")
+            if rgb_target is not None:
+                rgb_after = self._rgb_brightness()
+                if rgb_after != rgb_target:
+                    raise RuntimeError(
+                        f"lighting brightness read back as {rgb_after}, expected {rgb_target} "
+                        "— the saved key lighting did not survive the power cycle")
             self.log(f"[test] PASS: reboot persistence — idle style {target}"
                      + ("" if place_target is None else f" and placement {place_target}")
                      + ("" if terms_target is None else f" and tap terms {terms_target}")
                      + ("" if as_target is None else f" and auto shift {as_target}")
                      + ("" if combo_target is None else f" and combo {combo_target}")
+                     + ("" if rgb_target is None else f" and lighting brightness {rgb_target}")
                      + " survived the power cycle")
             return {"name": "reboot persistence (EEPROM survives a power cycle)",
                     "status": "pass"}
@@ -1262,6 +1289,13 @@ class TestRunner:
                 if combo_written:
                     restored = self._set_combo_slot(combo0, need_other_half)
                     self.log(f"[runner] restore combo {combo0}: "
+                             + ("ok" if restored else "FAILED — the rig keeps the test "
+                                "value until someone sets it back"))
+                # Written whenever this run saved it: EEPROM can hold the test value
+                # while RAM shows the original.
+                if rgb_written:
+                    restored = self._save_rgb_brightness(rgb0)
+                    self.log(f"[runner] restore lighting brightness {rgb0}: "
                              + ("ok" if restored else "FAILED — the rig keeps the test "
                                 "value until someone sets it back"))
                 if as0 is not None and self._auto_shift() != as0:
@@ -1611,6 +1645,24 @@ class TestRunner:
             self.log(f"[runner] combo write error: {exc}")
             return False
         return bool(done and done[0] == ACK and (done[1] or not need_other_half))
+
+    def _rgb_brightness(self):
+        """Key lighting brightness on VIA's scale (v39+), or None."""
+        try:
+            got = via_values.parse_rgb(self._raw.send(
+                via_values.rgb_get_request(via_values.BRIGHTNESS)), via_values.BRIGHTNESS)
+        except Exception as exc:
+            self.log(f"[runner] lighting brightness read error: {exc}")
+            return None
+        return None if got is None else got[0]
+
+    def _save_rgb_brightness(self, value: int) -> bool:
+        """Set the brightness and store the lights (v57+), the switch not changed."""
+        for vid, v in ((via_values.BRIGHTNESS, value),
+                       (via_values.SAVE, via_values.SAVE_KEEP)):
+            if via_values.parse_rgb(self._raw.send(via_values.rgb_set_request(vid, v, 0)), vid) is None:
+                return False
+        return True
 
     def _save_eeprom(self) -> bool:
         """cmd 26 — flush every dirty user-state block to EEPROM now.

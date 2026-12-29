@@ -1750,6 +1750,22 @@ def test_via_rgb_matrix(raw: RawHID, log: Callable[[str], None]) -> bool:
     return bool(ok)
 
 
+def test_rgb_save_refusals(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """The save value of the RGB matrix channel (value id 5, protocol v57+) refuses a get
+    and an unknown data[3]. reboot_persistence (test_runner.py) covers the EEPROM."""
+    V = via_values
+    ok = True
+    for req, what in ((V.rgb_get_request(V.SAVE), "get"),
+                      (V.rgb_set_request(V.SAVE, 3, 0), "set with 3"),
+                      (V.rgb_set_request(V.SAVE, 0xFF, 0), "set with 0xff")):
+        resp = raw.send(req)
+        log(f"  save: {what} -> {resp[:5].hex() if resp else None}")
+        if not V.is_unhandled(resp):
+            log("  FAIL: expected id_unhandled (0xff)")
+            ok = False
+    return ok
+
+
 def test_rgb_backlight_camera(raw: RawHID, log: Callable[[str], None]) -> bool:
     """The backlight of BOTH halves, seen by the camera (protocol v39+).
 
@@ -5345,6 +5361,8 @@ TESTS = [
      "min_protocol": tap_terms.TAP_TERMS_MIN_PROTOCOL},
     {"name": "VIA RGB matrix channel: off/on, brightness, speed, colour (v39)",
      "fn": test_via_rgb_matrix, "min_protocol": via_values.VIA_VALUES_MIN_PROTOCOL},
+    {"name": "RGB matrix save refuses a get and a bad value (v57)",
+     "fn": test_rgb_save_refusals, "min_protocol": via_values.RGB_SAVE_MIN_PROTOCOL},
     {"name": "RGB backlight lights both halves (camera, v39)", "fn": test_rgb_backlight_camera,
      "min_protocol": via_values.VIA_VALUES_MIN_PROTOCOL, "skip_if": camera.skip_reason},
     {"name": "VIA uptime advances (v39)", "fn": test_via_uptime,

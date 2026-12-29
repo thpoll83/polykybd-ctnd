@@ -25,13 +25,13 @@ if "RPi" not in sys.modules:  # pragma: no cover - environment shim
     sys.modules["RPi"], sys.modules["RPi.GPIO"] = _rpi, _gpio
 
 import station.test_runner as tr  # noqa: E402
-from station import combos, tap_terms  # noqa: E402
+from station import combos, tap_terms, via_values  # noqa: E402
 
 
 class _Board:
     def __init__(self, protocol=26, keeps_placement=True, keeps_tap_terms=True,
                  keeps_auto_shift=True, keeps_combos=True, combo_reaches_other_half=True,
-                 combo_echo_index=None):
+                 combo_echo_index=None, keeps_rgb=True):
         self.protocol = protocol
         self.keeps_placement = keeps_placement
         self.keeps_tap_terms = keeps_tap_terms
@@ -44,10 +44,15 @@ class _Board:
         self.ram = {"idle": 0, "place": 0, "script": 7, "tap": 200, "flow": 150,
                     "as_on": False, "as_ms": 180}
         self.eeprom = dict(self.ram)
+        self.keeps_rgb = keeps_rgb
+        self.rgb_ram = 255             # the lighting brightness
+        self.rgb_eeprom = 255          # written by the save value, not by cmd 26
         self.sent = []
 
     def send(self, data, **_):
         self.sent.append(bytes(data))
+        if data[0] in (via_values.ID_CUSTOM_GET_VALUE, via_values.ID_CUSTOM_SET_VALUE):
+            return self._rgb(bytearray(bytes(data).ljust(64, b"\0")))
         cmd, arg = data[1], data[2] if len(data) > 2 else 0
         op = data[3] if len(data) > 3 else 0
         ok = bytes([tr.POLY_CHANNEL, cmd, tr.ACK])
@@ -96,7 +101,21 @@ class _Board:
             return (ok + body).ljust(64, b"\0")
         raise AssertionError(f"unexpected cmd {cmd}")
 
+    def _rgb(self, r):
+        V = via_values
+        is_set = r[0] == V.ID_CUSTOM_SET_VALUE
+        if r[2] == V.BRIGHTNESS:
+            if is_set:
+                self.rgb_ram = V.brightness_round_trip(r[3], 100)
+            r[3] = self.rgb_ram
+        elif r[2] == V.SAVE and is_set and self.protocol >= V.RGB_SAVE_MIN_PROTOCOL:
+            self.rgb_eeprom = self.rgb_ram
+        else:
+            r[0] = V.ID_UNHANDLED
+        return bytes(r)
+
     def reset(self, _side, _log):
+        self.rgb_ram = self.rgb_eeprom if self.keeps_rgb else 255
         self.ram = dict(self.eeprom)
         if not self.keeps_placement:
             self.ram["place"] = 0
@@ -209,6 +228,27 @@ class RebootPersistenceTest(unittest.TestCase):
     def test_a_reply_for_another_slot_is_not_the_last_slot(self):
         result = self._run(_Board(protocol=33, combo_echo_index=3))
         self.assertEqual(result["status"], "fail")
+
+    def test_v57_carries_a_saved_brightness_and_restores_it(self):
+        for start in (255, 51):
+            board = _Board(protocol=57)
+            board.rgb_ram = board.rgb_eeprom = start
+            result = self._run(board)
+            self.assertEqual(result["status"], "pass", result)
+            self.assertIn(bytes([0x07, 3, 5, 2, 0]), board.sent)
+            self.assertEqual((board.rgb_ram, board.rgb_eeprom), (start, start))
+
+    def test_a_board_that_loses_the_saved_brightness_fails(self):
+        board = _Board(protocol=57, keeps_rgb=False)
+        result = self._run(board)
+        self.assertEqual(result["status"], "fail")
+        self.assertIn("lighting brightness", result["error"])
+        self.assertEqual(board.rgb_eeprom, 255)           # not the test value
+
+    def test_v56_never_sends_the_save_value(self):
+        board = _Board(protocol=56)
+        self.assertEqual(self._run(board)["status"], "pass")
+        self.assertFalse(any(p[0] == 0x07 for p in board.sent))
 
     def test_v32_never_sends_cmd_48(self):
         board = _Board(protocol=32)
