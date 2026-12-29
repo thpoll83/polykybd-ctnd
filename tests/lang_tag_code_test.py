@@ -23,7 +23,11 @@ class TagFitsCodeTest(unittest.TestCase):
                           ("uz-Cyrl-UZ", "ucUZ"), ("syr-SY", "sySY"), ("sat-IN", "olIN"),
                           ("sah-RU", "ykRU"), ("az-Cyrl-AZ", "acAZ"), ("osa-US", "ozUS"),
                           ("mni-Mtei-IN", "mmIN"), ("ms-Arab-MY", "mjMY"),
-                          ("bs-Cyrl-BA", "bcBA"), ("nso-ZA", "nsZA")):
+                          ("bs-Cyrl-BA", "bcBA"), ("nso-ZA", "nsZA"),
+                          # Language set 11
+                          ("smj-SE", "ljSE"), ("sma-SE", "ajSE"), ("smn-FI", "njFI"),
+                          ("sms-FI", "tjFI"), ("kok-IN", "kqIN"), ("brx-IN", "bxIN"),
+                          ("doi-IN", "dgIN"), ("mai-IN", "mqIN")):
             self.assertTrue(_tag_fits_code(tag, code), f"{tag} {code}")
 
     def test_tags_that_do_not_fit(self):
