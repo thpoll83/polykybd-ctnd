@@ -6,6 +6,8 @@ ports these from QMK's quantum/via.c (VIA_ENABLE is off):
   0x07 / 0x08 channel 3  RGB matrix set / get. data[2] value id: 1 brightness
                          (0..255, VIA's scale), 2 effect (0 = off), 3 speed,
                          4 colour (data[3] hue, data[4] sat). RAM only.
+                         5 (v57+, set only) stores the current lights in EEPROM:
+                         data[3] 0 as off, 1 as on, 2 switch not changed.
   0x02 value 0x01        uptime: ms since boot, big-endian in data[2..5].
   0x02 value 0x03        switch matrix state: data[2] first row, rows from data[3],
                          one byte per row. Only while debug_enable is on.
@@ -15,6 +17,7 @@ with data[0] = 0xFF (id_unhandled). Firmware older than v39 sends no reply.
 """
 
 VIA_VALUES_MIN_PROTOCOL = 39
+RGB_SAVE_MIN_PROTOCOL = 57
 
 ID_GET_KEYBOARD_VALUE = 0x02
 ID_SET_KEYBOARD_VALUE = 0x03
@@ -27,7 +30,8 @@ SWITCH_MATRIX_STATE = 0x03
 DEVICE_INDICATION = 0x05
 
 RGB_MATRIX_CHANNEL = 3
-BRIGHTNESS, EFFECT, SPEED, COLOR = 1, 2, 3, 4
+BRIGHTNESS, EFFECT, SPEED, COLOR, SAVE = 1, 2, 3, 4, 5
+SAVE_OFF, SAVE_ON, SAVE_KEEP = 0, 1, 2
 
 
 def rgb_get_request(value_id: int) -> bytes:

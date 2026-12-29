@@ -9,6 +9,7 @@ class RequestTest(unittest.TestCase):
     def test_request_bytes(self):
         self.assertEqual(V.rgb_get_request(V.EFFECT), bytes([0x08, 3, 2, 0, 0]))
         self.assertEqual(V.rgb_set_request(V.COLOR, 10, 300), bytes([0x07, 3, 4, 10, 300 & 0xFF]))
+        self.assertEqual(V.rgb_set_request(V.SAVE, V.SAVE_KEEP, 0), bytes([0x07, 3, 5, 2, 0]))
         self.assertEqual(V.uptime_request(), bytes([0x02, 0x01, 0, 0, 0, 0]))
         self.assertEqual(V.switch_matrix_request(), bytes([0x02, 0x03, 0]))
         self.assertEqual(V.indication_request(5), bytes([0x03, 0x05, 5]))

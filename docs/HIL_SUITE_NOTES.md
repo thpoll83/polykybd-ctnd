@@ -321,6 +321,8 @@ and relative links were adjusted to suit a standalone file.
   the same cycle and reads it back from the reply's `data[4]`, then restores both.
   On v29+ it also changes both tap-hold terms (cmd 44: tapping 300 or 250 ms, Flow
   Tap 90 or 60 ms, whichever differs from the current value) and reads them back.
+  On v57+ it also saves a key-lighting effect and brightness (value id 5 of the RGB
+  channel, not cmd 26) and reads them back.
   Everything else in the suite asserts RAM state, so a value that is applied
   correctly and never actually persisted passes every other test — which is the
   shape of most of the firmware's EEPROM field bugs (brightness coming up 0, the

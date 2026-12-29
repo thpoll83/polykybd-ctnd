@@ -25,13 +25,13 @@ if "RPi" not in sys.modules:  # pragma: no cover - environment shim
     sys.modules["RPi"], sys.modules["RPi.GPIO"] = _rpi, _gpio
 
 import station.test_runner as tr  # noqa: E402
-from station import combos, tap_terms  # noqa: E402
+from station import combos, tap_terms, via_values  # noqa: E402
 
 
 class _Board:
     def __init__(self, protocol=26, keeps_placement=True, keeps_tap_terms=True,
                  keeps_auto_shift=True, keeps_combos=True, combo_reaches_other_half=True,
-                 combo_echo_index=None):
+                 combo_echo_index=None, loses_rgb=None):
         self.protocol = protocol
         self.keeps_placement = keeps_placement
         self.keeps_tap_terms = keeps_tap_terms
@@ -44,10 +44,15 @@ class _Board:
         self.ram = {"idle": 0, "place": 0, "script": 7, "tap": 200, "flow": 150,
                     "as_on": False, "as_ms": 180}
         self.eeprom = dict(self.ram)
+        self.loses_rgb = loses_rgb     # the RGB value id a reset puts back to the start value
+        self.rgb_ram = {via_values.EFFECT: 7, via_values.BRIGHTNESS: 255}
+        self.rgb_eeprom = dict(self.rgb_ram)   # written by the save value, not by cmd 26
         self.sent = []
 
     def send(self, data, **_):
         self.sent.append(bytes(data))
+        if data[0] in (via_values.ID_CUSTOM_GET_VALUE, via_values.ID_CUSTOM_SET_VALUE):
+            return self._rgb(bytearray(bytes(data).ljust(64, b"\0")))
         cmd, arg = data[1], data[2] if len(data) > 2 else 0
         op = data[3] if len(data) > 3 else 0
         ok = bytes([tr.POLY_CHANNEL, cmd, tr.ACK])
@@ -96,7 +101,23 @@ class _Board:
             return (ok + body).ljust(64, b"\0")
         raise AssertionError(f"unexpected cmd {cmd}")
 
+    def _rgb(self, r):
+        V = via_values
+        is_set = r[0] == V.ID_CUSTOM_SET_VALUE
+        if r[2] in self.rgb_ram:
+            if is_set:
+                self.rgb_ram[r[2]] = V.brightness_round_trip(r[3], 100) if r[2] == V.BRIGHTNESS else r[3]
+            r[3] = self.rgb_ram[r[2]]
+        elif r[2] == V.SAVE and is_set and self.protocol >= V.RGB_SAVE_MIN_PROTOCOL:
+            self.rgb_eeprom = dict(self.rgb_ram)
+        else:
+            r[0] = V.ID_UNHANDLED
+        return bytes(r)
+
     def reset(self, _side, _log):
+        self.rgb_ram = dict(self.rgb_eeprom)
+        if self.loses_rgb is not None:
+            self.rgb_ram[self.loses_rgb] = 7 if self.loses_rgb == via_values.EFFECT else 255
         self.ram = dict(self.eeprom)
         if not self.keeps_placement:
             self.ram["place"] = 0
@@ -209,6 +230,33 @@ class RebootPersistenceTest(unittest.TestCase):
     def test_a_reply_for_another_slot_is_not_the_last_slot(self):
         result = self._run(_Board(protocol=33, combo_echo_index=3))
         self.assertEqual(result["status"], "fail")
+
+    def test_v57_carries_the_saved_lighting_and_restores_it(self):
+        V = via_values
+        for effect, brightness in ((7, 255), (2, 51), (0, 255)):
+            board = _Board(protocol=57)
+            start = {V.EFFECT: effect, V.BRIGHTNESS: brightness}
+            board.rgb_ram, board.rgb_eeprom = dict(start), dict(start)
+            result = self._run(board)
+            self.assertEqual(result["status"], "pass", result)
+            self.assertIn(bytes([0x07, 3, 5, 2, 0]), board.sent)
+            # Lights that are off stay off: no effect is sent.
+            self.assertEqual(any(p[:3] == bytes([0x07, 3, 2]) for p in board.sent), effect != 0)
+            self.assertEqual((board.rgb_ram, board.rgb_eeprom), (start, start))
+
+    def test_a_board_that_loses_a_saved_light_setting_fails(self):
+        for lost in (via_values.EFFECT, via_values.BRIGHTNESS):
+            board = _Board(protocol=57, loses_rgb=lost)
+            start = dict(board.rgb_ram)
+            result = self._run(board)
+            self.assertEqual(result["status"], "fail")
+            self.assertIn("lighting", result["error"])
+            self.assertEqual(board.rgb_eeprom, start)     # not the test values
+
+    def test_v56_never_sends_the_save_value(self):
+        board = _Board(protocol=56)
+        self.assertEqual(self._run(board)["status"], "pass")
+        self.assertFalse(any(p[0] == 0x07 for p in board.sent))
 
     def test_v32_never_sends_cmd_48(self):
         board = _Board(protocol=32)
