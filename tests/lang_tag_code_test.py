@@ -27,7 +27,11 @@ class TagFitsCodeTest(unittest.TestCase):
                           # Language set 11
                           ("smj-SE", "ljSE"), ("sma-SE", "ajSE"), ("smn-FI", "njFI"),
                           ("sms-FI", "tjFI"), ("kok-IN", "kqIN"), ("brx-IN", "bxIN"),
-                          ("doi-IN", "dgIN"), ("mai-IN", "mqIN")):
+                          ("doi-IN", "dgIN"), ("mai-IN", "mqIN"),
+                          # Language set 12
+                          ("kv-RU", "kvRU"), ("chm-RU", "maRU"), ("xal-RU", "xlRU"),
+                          ("udm-RU", "umRU"), ("inh-RU", "ihRU"), ("ab-GE", "abGE"),
+                          ("az-Arab-IR", "azIR"), ("ht-HT", "htHT")):
             self.assertTrue(_tag_fits_code(tag, code), f"{tag} {code}")
 
     def test_tags_that_do_not_fit(self):
