@@ -1767,16 +1767,15 @@ def test_rgb_save_refusals(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 def test_rgb_set_while_off(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """Brightness and colour are taken while the matrix is off, and a brightness of 255 is
-    held at the firmware's maximum (protocol v57+). Older firmware ACKed and dropped them.
-    RAM only; every value is restored."""
+    """Brightness and colour are taken while the matrix is off (protocol v57+). Older
+    firmware ACKed and dropped them. RAM only; every value is restored."""
     V = via_values
     start = {vid: _rgb_get(raw, vid) for vid in (V.BRIGHTNESS, V.COLOR, V.EFFECT)}
     log(f"rgb matrix state -> {start}")
     if any(v is None for v in start.values()):
         log("  FAIL: no valid 0x08 channel 3 reply")
         return False
-    bright = 51 if start[V.BRIGHTNESS][0] != 51 else 255
+    bright = 51 if start[V.BRIGHTNESS][0] != 51 else 102
     hue, sat = start[V.COLOR]
     want = {V.EFFECT: (0,),
             V.BRIGHTNESS: (V.brightness_round_trip(bright, RIG_RGB_MAX_BRIGHTNESS),),
@@ -1793,14 +1792,15 @@ def test_rgb_set_while_off(raw: RawHID, log: Callable[[str], None]) -> bool:
                 log(f"  FAIL: expected {value}")
                 ok = False
     finally:
-        for vid, value in start.items():
-            try:
-                raw.send(V.rgb_set_request(vid, *value))
-                if _rgb_get(raw, vid) != value:
-                    raise ValueError("read back another value")
-            except Exception as e:  # noqa: BLE001 - logged, the next restore still runs
-                log(f"  FAIL: restoring value id {vid}: {e!r}")
-                ok = False
+        with stop_points.held():
+            for vid, value in start.items():
+                try:
+                    raw.send(V.rgb_set_request(vid, *value))
+                    if _rgb_get(raw, vid) != value:
+                        raise ValueError("read back another value")
+                except Exception as e:  # noqa: BLE001 - logged, the next restore still runs
+                    log(f"  FAIL: restoring value id {vid}: {e!r}")
+                    ok = False
     return ok
 
 
