@@ -121,6 +121,21 @@ window: 25 graded HIL or apply jobs failed, 22 of them for a rig or unexplained 
 
 ## Closed
 
+### 2026-12-28: language tests without the new code `jw`
+- **Run:** 52409269795 a1 (qmk#606, language set 9).
+- **Symptom:** five language tests failed, with two different lines:
+  - `FAIL: decoded 253 codes but the count says 254 (unknown/skipped index pairs: [(252, 214, 100)])`
+    in the packed list, the language set, the round trip and the user language slot
+  - `FAIL: tag jv-Java-ID does not belong to code jwID` in the language tags
+
+  The settle line read `need=15`.
+- **Class:** rig test.
+- **Cause and fix:** the firmware has a new private code `jw` (Javanese in its own script).
+  The rig on `main` did not know it in two places: `station/iso_lang_country.py`
+  (`PRIVATE_LANGS`) and `SECOND_LAYOUT_LANG` in `station/hil_tests.py`. ctnd#243 adds both.
+  A private code whose tag has a 2-letter language needs both entries.
+- **Cost:** qmk#606's HIL check red until ctnd#243 is on `main` and HIL is re-run.
+
 ### 2026-11-18: host tutorial tests for a v37 that was never merged
 - **Run:** 44295732221 a1 (qmk#445, protocol 37: hardware IDs, cmd 50).
 - **Symptom:** two log lines, each failing one test:

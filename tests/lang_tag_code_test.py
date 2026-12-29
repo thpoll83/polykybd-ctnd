@@ -18,7 +18,7 @@ class TagFitsCodeTest(unittest.TestCase):
         for tag, code in (("de-DE", "deDE"), ("sr-Cyrl-RS", "srRS"), ("haw-US", "hwUS"),
                           ("sr-Latn-RS", "rlRS"), ("tr-Fkey-TR", "tfTR"),
                           ("bg-Phon-BG", "bpBG"), ("el-Poly-GR", "gpGR"),
-                          ("iu-Latn-CA", "ilCA")):
+                          ("iu-Latn-CA", "ilCA"), ("jv-Java-ID", "jwID")):
             self.assertTrue(_tag_fits_code(tag, code), f"{tag} {code}")
 
     def test_tags_that_do_not_fit(self):
