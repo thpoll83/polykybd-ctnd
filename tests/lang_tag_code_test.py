@@ -35,7 +35,12 @@ class TagFitsCodeTest(unittest.TestCase):
                           # Language set 13
                           ("cho-US", "cwUS"), ("cic-US", "ciUS"), ("mus-US", "muUS"),
                           ("apw-US", "apUS"), ("nez-US", "npUS"), ("lut-US", "lsUS"),
-                          ("mic-CA", "mcCA"), ("pqm-CA", "pqCA")):
+                          ("mic-CA", "mcCA"), ("pqm-CA", "pqCA"),
+                          # Language set 14
+                          ("sat-Deva-IN", "jhIN"), ("ks-Deva-IN", "jkIN"),
+                          ("sd-Deva-IN", "sdIN"), ("mni-Beng-IN", "mbIN"),
+                          ("gag-MD", "gzMD"), ("rsk-RS", "ryRS"), ("sgs-LT", "zmLT"),
+                          ("eo-XW", "eoXW")):
             self.assertTrue(_tag_fits_code(tag, code), f"{tag} {code}")
 
     def test_tags_that_do_not_fit(self):
