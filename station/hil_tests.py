@@ -925,7 +925,8 @@ def _lang_tag(raw9: bytes):
 #: private codes (hw, pz, ...) have a 3-letter tag.
 SECOND_LAYOUT_LANG = {"rl": "sr", "tf": "tr", "bp": "bg", "gp": "el", "il": "iu", "jw": "jv",
                       "uc": "uz", "ac": "az", "bc": "bs", "mj": "ms", "jk": "ks",
-                      "oy": "so"}
+                      "oy": "so", "nt": "iu", "nk": "iu", "cx": "cv", "bl": "be", "pe": "id",
+                      "gc": "ga"}
 
 
 def _tag_fits_code(tag: str, code: str) -> bool:
