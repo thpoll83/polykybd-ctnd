@@ -121,6 +121,16 @@ window: 25 graded HIL or apply jobs failed, 22 of them for a rig or unexplained 
 
 ## Closed
 
+### 2026-12-31: language tags without the new code `oy`
+- **Run:** 52983432817 a1 (qmk#622, language set 17).
+- **Symptom:** `FAIL: tag so-Osma-SO does not belong to code oySO`
+- **Class:** rig test.
+- **Cause and fix:** `oy` is Somali in Osmanya, a second layout with a 2-letter language in its
+  tag, and `SECOND_LAYOUT_LANG` in `station/hil_tests.py` did not have it. Repeat of the entry for `jw`
+  below. A new code in `PRIVATE_TAG_VARIANTS` (qmk `lang/lang_sets.py`) with a 2-letter language needs an
+  entry there, and the rig change goes to `main` before the firmware's HIL run.
+- **Cost:** qmk#622's HIL check red until the fix is on `main` and HIL is run again.
+
 ### 2026-12-28: language tests without the new code `jw`
 - **Run:** 52409269795 a1 (qmk#606, language set 9).
 - **Symptom:** five language tests failed, with two different lines:
