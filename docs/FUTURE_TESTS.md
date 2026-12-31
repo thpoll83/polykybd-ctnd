@@ -47,12 +47,12 @@ unattended rig now has a test. Covered:
 - [x] **raw HID GET_ID** (cmd 6) — master answers with a well-formed `Split72` identity string.
 - [x] **get current language** (cmd 7) — `P\x07.<llCC>`, well-formed language code.
 - [x] **legacy ASCII lang list NACKs (retired)** (cmd 8) — the old multi-packet ASCII list was
-  retired in protocol v2; the firmware now answers a single `P\x08!` NACK (hosts use cmd 27).
+  retired in protocol v2; the firmware now answers a single `P\x08!` NACK (hosts use cmd 53).
   Regression guard against the ASCII table coming back.
-- [x] **enumerate language list (packed, v2)** (cmd 27) — the compact 2-byte ISO-index list,
-  reassembled by raw byte slices and decoded via the frozen `iso_lang_country.py`. Self-validating
-  (no ASCII ground truth): staple locales present, every code well-formed `llCC`, decoded count
-  matches the count byte, current language present. The only language-list command now.
+- [x] **enumerate language list (v2)** (cmd 53 from v46, cmd 27 below it) — staple locales
+  present, every code well-formed `llCC`, current language present.
+- [x] **packed lang list NACKs (retired, v59)** (cmd 27) — the list with one-byte ISO indices was
+  retired in protocol 59; the firmware answers a single `P\x1b!` NACK.
 - [x] **get default layer** (cmd 22) — plausible default-layer index (`< DYNAMIC_KEYMAP_LAYER_COUNT`).
 - [x] **unknown command NACKs** — an undefined command id (0x7E) gets status `!`, dispatcher
   error path exercised.
@@ -65,7 +65,7 @@ unattended rig now has a test. Covered:
 - [x] **language round-trip** (cmd 9) — switch to a different language, read back via GET_LANG,
   restore the original in a `finally`. Exercises the `save_user_latin` EEPROM + slave sync path.
 - [x] **every language draws without a crash** (cmd 9 sweep, extended, v16) — switches to each
-  language in the packed list, then a single-attempt GET_ID tells a live master from a rebooted
+  language in the list, then a single-attempt GET_ID tells a live master from a rebooted
   one ('*'), and GET_LANG confirms the switch. Compares both halves' cmd 39 crash records before
   and after. Added after hy-AM's U+2014 legend (in no font) HardFaulted the master in demo mode,
   2026-10-01. It draws base, Shift preview and AltGr hint; the Caps column and the held-Shift and

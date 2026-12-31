@@ -14,6 +14,7 @@ import sys
 import threading
 import types
 import unittest
+import zlib
 
 # The station package imports hidapi and RPi.GPIO at module load; neither exists
 # (nor is needed) off the rig. Stub them before importing anything from station.
@@ -32,6 +33,7 @@ from station.hil_tests import (  # noqa: E402
     FONTPACK_COMMIT_OK,
     FONTPACK_COMMIT_REJECTED,
     FRESH_BOOT,
+    NACK,
     POLY_CHANNEL,
     describe_fontpack_commit,
     test_fresh_boot_marker,
@@ -978,7 +980,7 @@ class LayerNamesRetryTest(unittest.TestCase):
 
 
 class PackedLangListTest(unittest.TestCase):
-    """cmd 27 has a 1-byte count before protocol 49 and a 2-byte count (LE) from it."""
+    """cmd 27 has a 1-byte count before protocol 49 and a 2-byte count (LE) from it (to 58)."""
 
     class FakeDevice:
         def __init__(self, proto: int, pairs: bytes, count: int):
@@ -1027,6 +1029,91 @@ class PackedLangListTest(unittest.TestCase):
         codes = hil_tests._read_packed_lang_codes(dev, lambda m: None)
         self.assertEqual(len(codes), 300)
         self.assertEqual(codes[255:257], ["deDE", "enUS"])
+
+
+class LangSetListTest(unittest.TestCase):
+    """The rig reads the language list with cmd 53 from protocol 46 and with cmd 27 below it.
+    From protocol 59 the firmware NACKs cmd 27, so no test may need it there."""
+
+    CODES = ["enUS", "deDE", "frFR"] + [f"{a}{b}SE" for a in "ab" for b in "abcdefghijklmn"]
+
+    class Board:
+        """A keyboard with cmd 6, 7, 27 and 53. `packed`: it still answers cmd 27."""
+
+        def __init__(self, proto, codes, slots=(), packed=None, crc=None, current="deDE"):
+            self.proto, self.codes, self.slots = proto, list(codes), list(slots)
+            self.packed = proto < hil_tests.PACKED_LIST_RETIRED_PROTOCOL if packed is None else packed
+            self.crc = zlib.crc32("".join(codes).encode()) if crc is None else crc
+            self.current, self.sent = current, []
+
+        def _reply(self, cmd, body=b"", status=ACK):
+            return (bytes([POLY_CHANNEL, cmd, status]) + bytes(body)).ljust(64, b"\x00")
+
+        def send(self, data, timeout_ms: int = 3000, attempts: int = 3):
+            cmd, args = data[1], data[2:]
+            self.sent.append(cmd)
+            if cmd == hil_tests.CMD_GET_ID:
+                return self._reply(cmd, f"Split72 1.33.0 P{self.proto} HW1 ".encode())
+            if cmd == hil_tests.CMD_GET_LANG:
+                return self._reply(cmd, self.current.encode())
+            if cmd == hil_tests.CMD_LANG_SET and args[0] == 0:
+                return self._reply(cmd, (15).to_bytes(2, "little") + self.crc.to_bytes(4, "little")
+                                   + len(self.codes).to_bytes(2, "little") + bytes([len(self.slots)])
+                                   + "".join(self.slots).encode())
+            if cmd == hil_tests.CMD_LANG_SET and args[0] == 1:
+                first = int.from_bytes(args[1:3], "little")
+                page = self.codes[first:first + hil_tests.LANG_SET_CODES_PER_REPORT]
+                if page:
+                    return self._reply(cmd, first.to_bytes(2, "little") + bytes([len(page)])
+                                       + "".join(page).encode())
+            return self._reply(cmd, status=NACK)   # cmd 27 too, once it is retired
+
+        def send_and_read_all(self, data, **kwargs):
+            from station.iso_lang_country import LANG_CODES, COUNTRY_CODES
+            self.sent.append(data[1])
+            if not self.packed:
+                return [self._reply(data[1], status=NACK)]
+            listed = self.codes + self.slots
+            body = len(listed).to_bytes(2 if self.proto >= hil_tests.LANG16_MIN_PROTOCOL else 1, "little")
+            body += b"".join(bytes([LANG_CODES.index(c[:2]), COUNTRY_CODES.index(c[2:])]) for c in listed)
+            return [self._reply(data[1], body[i:i + 61]) for i in range(0, len(body), 61)]
+
+    KNOWN = ["enUS", "deDE", "frFR"] * 10   # codes the frozen table has, over two pages
+
+    def test_the_list_comes_from_cmd_53_without_cmd_27(self):
+        board = self.Board(59, self.CODES, ["qaZZ"])
+        self.assertEqual(hil_tests._read_lang_codes(board, lambda m: None), self.CODES + ["qaZZ"])
+        self.assertNotIn(hil_tests.CMD_GET_LANG_LIST_PACKED, board.sent)
+
+    def test_older_firmware_is_read_with_cmd_27(self):
+        board = self.Board(45, self.KNOWN)
+        self.assertEqual(hil_tests._read_lang_codes(board, lambda m: None), self.KNOWN)
+        self.assertNotIn(hil_tests.CMD_LANG_SET, board.sent)
+
+    def test_a_wrong_crc_is_no_list(self):
+        self.assertIsNone(hil_tests._read_lang_codes(self.Board(59, self.CODES, crc=1), lambda m: None))
+
+    def test_language_set_test_compares_with_cmd_27_only_where_it_exists(self):
+        self.assertTrue(hil_tests.test_lang_set(self.Board(59, self.CODES), lambda m: None))
+        old = self.Board(58, self.KNOWN)
+        self.assertTrue(hil_tests.test_lang_set(old, lambda m: None))
+        self.assertIn(hil_tests.CMD_GET_LANG_LIST_PACKED, old.sent)
+        self.assertFalse(hil_tests.test_lang_set(self.Board(58, self.KNOWN, packed=False), lambda m: None))
+
+    def test_the_retired_list_must_nack(self):
+        self.assertTrue(hil_tests.test_packed_lang_list_nacked(self.Board(59, self.CODES), lambda m: None))
+        board = self.Board(59, self.CODES)
+        board.send = lambda data, **kw: board._reply(data[1], b"\x02\x00")
+        self.assertFalse(hil_tests.test_packed_lang_list_nacked(board, lambda m: None))
+        entry = next(t for t in hil_tests.TESTS if t["fn"] is hil_tests.test_packed_lang_list_nacked)
+        self.assertEqual(entry["min_protocol"], 59)
+
+    def test_the_current_language_must_be_in_the_list(self):
+        self.assertTrue(hil_tests.test_enumerate_languages(self.Board(59, self.CODES), lambda m: None))
+        self.assertTrue(hil_tests.test_enumerate_languages(
+            self.Board(59, self.CODES, current="qpZZ"), lambda m: None))   # user language 15
+        self.assertFalse(hil_tests.test_enumerate_languages(
+            self.Board(59, self.CODES, current="jaJP"), lambda m: None))
 
 
 class DoomSlotFlashBeginTest(unittest.TestCase):
@@ -1375,7 +1462,7 @@ class LanguageSweepTest(unittest.TestCase):
     def _run_test(self, board):
         from unittest import mock
         logged = []
-        with mock.patch.object(hil_tests, "_read_packed_lang_codes", return_value=self.CODES), \
+        with mock.patch.object(hil_tests, "_read_lang_codes", return_value=self.CODES), \
              mock.patch.object(hil_tests.time, "sleep"):
             ok = hil_tests.test_language_sweep(board, logged.append)
         return ok, logged

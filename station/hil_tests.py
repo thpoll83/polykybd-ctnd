@@ -56,7 +56,7 @@ POLY_CHANNEL = ord("P")  # 0x50
 CMD_GET_ID                  = 6   # device identity string
 CMD_GET_LANG                = 7   # current language code ("llCC")
 CMD_GET_LANG_LIST           = 8   # legacy ASCII list — RETIRED in protocol v2; firmware NACKs it
-CMD_GET_LANG_LIST_PACKED    = 27  # language codes as 2-byte ISO index pairs (protocol v2+; the only list cmd)
+CMD_GET_LANG_LIST_PACKED    = 27  # language codes as 2-byte ISO index pairs (protocol 2..58; NACKs from 59)
 CMD_CHANGE_LANG             = 9   # set language by 4-char code
 CMD_SEND_OVERLAY            = 10  # uncompressed overlay segment (no ACK)
 CMD_SEND_OVERLAY_MAPPING_W  = 33  # overlay mapping, host-chosen value width (protocol v12+; no ACK)
@@ -624,6 +624,7 @@ def test_get_lang(raw: RawHID, log: Callable[[str], None]) -> bool:
 
 
 LANG16_MIN_PROTOCOL = 49   # cmd 27 starts with a 2-byte count (LE) from protocol 49
+PACKED_LIST_RETIRED_PROTOCOL = 59   # cmd 27 NACKs from here: cmd 53 is the only language list
 
 
 def _device_protocol(raw: RawHID):
@@ -723,6 +724,61 @@ def _read_packed_lang_codes(raw: RawHID, log: Callable[[str], None],
     return None
 
 
+def _read_lang_set(raw: RawHID, log: Callable[[str], None]):
+    """Read cmd 53 op 0 and page every built-in code with op 1 (protocol 46+).
+
+    Returns {"version", "crc", "codes", "slots"}, or None (already logged): a page that
+    does not start where it was asked, or codes that do not match op 0's count and CRC32."""
+    import zlib
+    info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
+    if not _resp_ok(info, CMD_LANG_SET, log) or len(info) < 12:
+        log(f"  FAIL: no language set info: {info!r}")
+        return None
+    version = int.from_bytes(bytes(info[3:5]), "little")
+    crc = int.from_bytes(bytes(info[5:9]), "little")
+    count = int.from_bytes(bytes(info[9:11]), "little")
+    nslots = info[11]
+    if len(info) < 12 + 4 * nslots:
+        log(f"  FAIL: {nslots} slot codes do not fit the {len(info)}-byte reply")
+        return None
+    slots = [bytes(info[12 + 4 * i:16 + 4 * i]).decode("ascii", "replace") for i in range(nslots)]
+    codes = []
+    while len(codes) < count:
+        first = len(codes)
+        page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
+        if (not _resp_ok(page, CMD_LANG_SET, log) or len(page) < 6
+                or int.from_bytes(bytes(page[3:5]), "little") != first):
+            log(f"  FAIL: page at {first}: {page!r}")
+            return None
+        n = page[5]
+        if not 0 < n <= LANG_SET_CODES_PER_REPORT or len(page) < 6 + 4 * n:
+            log(f"  FAIL: page at {first} holds {n} codes in {len(page)} bytes")
+            return None
+        codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(n)]
+    if len(codes) != count:
+        log(f"  FAIL: paged {len(codes)} codes, op 0 says {count}")
+        return None
+    if zlib.crc32("".join(codes).encode("ascii", "replace")) & 0xFFFFFFFF != crc:
+        log("  FAIL: the paged codes do not match the reported CRC32")
+        return None
+    return {"version": version, "crc": crc, "codes": codes, "slots": slots}
+
+
+def _read_lang_codes(raw: RawHID, log: Callable[[str], None]):
+    """The language list: the built-ins, then user languages 0..2 when they are filled.
+
+    cmd 53 from protocol 46, cmd 27 below it; both list the same codes in the same order.
+    None on failure (already logged)."""
+    proto = _device_protocol(raw)
+    if proto is None:
+        log("  FAIL: GET_ID gave no protocol, so the language list command is unknown")
+        return None
+    if proto < LANG_SET_MIN_PROTOCOL:
+        return _read_packed_lang_codes(raw, log)
+    found = _read_lang_set(raw, log)
+    return None if found is None else found["codes"] + found["slots"]
+
+
 def test_legacy_lang_list_nacked(raw: RawHID, log: Callable[[str], None]) -> bool:
     """GET_LANG_LIST (cmd 8, the legacy ASCII list) was RETIRED in protocol v2.
 
@@ -733,59 +789,48 @@ def test_legacy_lang_list_nacked(raw: RawHID, log: Callable[[str], None]) -> boo
     log(f"GET_LANG_LIST (legacy ASCII) response: {resp!r}")
     if not _resp_ok(resp, CMD_GET_LANG_LIST, log, expect_status=NACK):
         log("  FAIL: legacy ASCII GET_LANG_LIST must NACK "
-            "(retired in protocol v2 — hosts use cmd 27)")
+            "(retired in protocol v2)")
+        return False
+    return True
+
+
+def test_packed_lang_list_nacked(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """GET_LANG_LIST_PACKED (cmd 27) was RETIRED in protocol 59: exactly one NACK.
+
+    Its one-byte index has no room for another language code. An ACK means that the
+    firmware still sends the list."""
+    resp = raw.send(bytes([POLY_CHANNEL, CMD_GET_LANG_LIST_PACKED]))
+    log(f"GET_LANG_LIST_PACKED (retired) response: {resp!r}")
+    if not _resp_ok(resp, CMD_GET_LANG_LIST_PACKED, log, expect_status=NACK):
+        log("  FAIL: cmd 27 must NACK from protocol 59 (hosts use cmd 53)")
         return False
     return True
 
 
 def test_lang_set(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """LANG_SET (cmd 53, protocol v46): the language set the host looks up instead of
-    reading cmd 27.
+    """LANG_SET (cmd 53, protocol v46): the language set the host looks up.
 
     Op 0: set version, CRC32 of the built-in codes, count, user slot codes. Op 1
-    pages the codes, 14 per report. The pages must equal the cmd 27 list and their
-    CRC32 must match op 0 (a host trusts it). Op 1 past the count and an unknown op
-    must NACK.
+    pages the codes, 14 per report. Their CRC32 must match op 0 (a host trusts it), and
+    the pages must equal the cmd 27 list where the firmware still has it (below protocol
+    59). Op 1 past the count and an unknown op must NACK.
     """
-    import zlib
-    info = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 0]))
-    if not _resp_ok(info, CMD_LANG_SET, log) or len(info) < 12:
-        log(f"  FAIL: no language set info: {info!r}")
+    found = _read_lang_set(raw, log)
+    if found is None:
         return False
-    version = int.from_bytes(bytes(info[3:5]), "little")
-    crc = int.from_bytes(bytes(info[5:9]), "little")
-    count = int.from_bytes(bytes(info[9:11]), "little")
-    nslots = info[11]
-    if len(info) < 12 + 4 * nslots:
-        log(f"  FAIL: {nslots} slot codes do not fit the {len(info)}-byte reply")
+    codes, slots, count = found["codes"], found["slots"], len(found["codes"])
+    log(f"  set {found['version']}, crc32 0x{found['crc']:08x}, {count} built-ins, slots {slots}")
+    proto = _device_protocol(raw)
+    if proto is None:
+        log("  FAIL: GET_ID gave no protocol")
         return False
-    slots = [bytes(info[12 + 4 * i:16 + 4 * i]).decode("ascii", "replace") for i in range(nslots)]
-    log(f"  set {version}, crc32 0x{crc:08x}, {count} built-ins, slots {slots}")
-    codes = []
-    while len(codes) < count:
-        first = len(codes)
-        page = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
-        if (not _resp_ok(page, CMD_LANG_SET, log) or len(page) < 6
-                or int.from_bytes(bytes(page[3:5]), "little") != first):
-            log(f"  FAIL: page at {first}: {page!r}")
+    if proto < PACKED_LIST_RETIRED_PROTOCOL:
+        packed = _read_packed_lang_codes(raw, log)
+        if packed is None:
             return False
-        n = page[5]
-        if not 0 < n <= LANG_SET_CODES_PER_REPORT or len(page) < 6 + 4 * n:
-            log(f"  FAIL: page at {first} holds {n} codes in {len(page)} bytes")
+        if packed != codes + slots:
+            log(f"  FAIL: cmd 53 list differs from cmd 27: {codes + slots} vs {packed}")
             return False
-        codes += [bytes(page[6 + 4 * i:10 + 4 * i]).decode("ascii", "replace") for i in range(n)]
-    if len(codes) != count:
-        log(f"  FAIL: paged {len(codes)} codes, op 0 says {count}")
-        return False
-    if zlib.crc32("".join(codes).encode("ascii")) & 0xFFFFFFFF != crc:
-        log("  FAIL: the paged codes do not match the reported CRC32")
-        return False
-    packed = _read_packed_lang_codes(raw, log)
-    if packed is None:
-        return False
-    if packed != codes + slots:
-        log(f"  FAIL: cmd 53 list differs from cmd 27: {codes + slots} vs {packed}")
-        return False
     for first in (count, count + 1):   # the first index with no code, and the next
         past = raw.send(bytes([POLY_CHANNEL, CMD_LANG_SET, 1, first & 0xFF, first >> 8]))
         if not _resp_ok(past, CMD_LANG_SET, log, expect_status=NACK):
@@ -961,16 +1006,16 @@ def test_lang_tags(raw: RawHID, log: Callable[[str], None]) -> bool:
     return True
 
 
-def test_enumerate_languages_packed(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """GET_LANG_LIST_PACKED (cmd 27) — the ONLY language-list command in protocol v2.
+def test_enumerate_languages(raw: RawHID, log: Callable[[str], None]) -> bool:
+    """The language list (cmd 53 from protocol 46, cmd 27 below it).
 
     Asserts a positive count, canonical 'llCC' codes, the staple locales, and the
-    current language (cmd 7) in the list. Guards against index drift between the
-    firmware table and the rig's frozen copy.
+    current language (cmd 7) in the list. Below protocol 46 it guards against index drift
+    between the firmware table and the rig's frozen copy.
     """
-    codes = _read_packed_lang_codes(raw, log)
+    codes = _read_lang_codes(raw, log)
     if not codes:
-        log("  FAIL: packed language list is empty or could not be read")
+        log("  FAIL: the language list is empty or could not be read")
         return False
     log(f"  {len(codes)} languages decoded: {codes}")
 
@@ -987,16 +1032,16 @@ def test_enumerate_languages_packed(raw: RawHID, log: Callable[[str], None]) -> 
     cur = raw.send(bytes([POLY_CHANNEL, CMD_GET_LANG]))
     if _resp_ok(cur, CMD_GET_LANG, log, expect_status=None):
         current = _reply_text(cur)
-        # From protocol 51 cmd 27 lists user languages 0..2 only: an active user
+        # From protocol 51 the list holds user languages 0..2 only: an active user
         # language 3..15 ("qdZZ".."qpZZ") is valid and not in the list.
         user_codes = [user_lang.slot_code(s) for s in range(user_lang.SLOTS_V48, user_lang.SLOTS)]
         proto = _device_protocol(raw)
         if current and current not in codes and proto is not None \
                 and proto >= user_lang.SLOTS16_MIN_PROTOCOL and current in user_codes:
-            log(f"  current language {current!r} is a user language cmd 27 does not list (protocol {proto})")
+            log(f"  current language {current!r} is a user language the list leaves out (protocol {proto})")
             return True
         if current and current not in codes:
-            log(f"  FAIL: current language {current!r} not present in packed list")
+            log(f"  FAIL: current language {current!r} not present in the list")
             return False
         log(f"  current language {current!r} present in list")
     return True
@@ -2901,11 +2946,11 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
             if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
                 log("  FAIL: could not empty the slot before the test")
                 return False
-        before = _read_packed_lang_codes(raw, log)
+        before = _read_lang_codes(raw, log)
         if not before:
-            log("  FAIL: could not read the packed language list before the test")
+            log("  FAIL: could not read the language list before the test")
             return False
-        # cmd 27 lists user languages 0..2 only (the frozen table's codes): the test
+        # The list (cmd 53 op 0, cmd 27) holds user languages 0..2 only: the test
         # slot 15 of protocol 51 never appears there.
         expect_append = slot < user_lang.SLOTS_V48
         st = store(new_tag, cells)
@@ -2913,12 +2958,12 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         if st is None or st[0] != ACK or st[1] != user_lang.ST_OK:
             log("  FAIL: the slot was not stored")
             return False
-        codes = _read_packed_lang_codes(raw, log) or []
+        codes = _read_lang_codes(raw, log) or []
         if expect_append and (not codes or codes[-1] != new_code or len(codes) != len(before) + 1):
-            log(f"  FAIL: {new_code} is not appended to the packed list ({len(before)} -> {len(codes)})")
+            log(f"  FAIL: {new_code} is not appended to the list ({len(before)} -> {len(codes)})")
             ok = False
         if not expect_append and codes != before:
-            log(f"  FAIL: the packed list changed although cmd 27 does not list slot {slot}")
+            log(f"  FAIL: the list changed although it does not hold slot {slot}")
             ok = False
         got = user_lang.parse_info(raw.send(user_lang.info_request(slot)))
         if not got or got["tag"] != user_lang.tag_record(new_tag):
@@ -2988,7 +3033,7 @@ def test_user_lang_slots(raw: RawHID, log: Callable[[str], None]) -> bool:
         if target:
             st = store(f"{target[:2]}-{target[2:]}", cells, override=True)
             log(f"  override {target} -> {st}")
-            codes = _read_packed_lang_codes(raw, log) or []
+            codes = _read_lang_codes(raw, log) or []
             if st is None or st[1] != user_lang.ST_OK or codes.count(target) != 1 \
                     or len(codes) != len(before):
                 log("  FAIL: the override did not replace the built-in in the list")
@@ -3162,9 +3207,9 @@ def test_language_round_trip(raw: RawHID, log: Callable[[str], None]) -> bool:
     original = _reply_text(cur)
     log(f"  original language: {original!r}")
 
-    codes = _read_packed_lang_codes(raw, log)
+    codes = _read_lang_codes(raw, log)
     if not codes:
-        log("  FAIL: could not read packed language list to pick a target")
+        log("  FAIL: could not read the language list to pick a target")
         return False
     target = next((c for c in codes if c != original), None)
     if target is None:
@@ -3308,7 +3353,7 @@ def _sweep_languages(raw: RawHID, log: Callable[[str], None], codes,
 
 
 def test_language_sweep(raw: RawHID, log: Callable[[str], None]) -> bool:
-    """Every layout in the packed list (cmd 27) is switched to (cmd 9) and drawn.
+    """Every layout in the language list is switched to (cmd 9) and drawn.
 
     After each switch and ``LANG_SWEEP_DWELL_S``, a single-attempt GET_ID tells a
     live master ('.') from a rebooted one ('*'), and GET_LANG confirms the switch.
@@ -3325,9 +3370,9 @@ def test_language_sweep(raw: RawHID, log: Callable[[str], None]) -> bool:
         log("  FAIL: could not read the current language")
         return False
     original = _reply_text(cur)
-    codes = _read_packed_lang_codes(raw, log)
+    codes = _read_lang_codes(raw, log)
     if not codes:
-        log("  FAIL: could not read the packed language list")
+        log("  FAIL: could not read the language list")
         return False
     log(f"  original language: {original!r}; sweeping {len(codes)} languages")
 
@@ -5369,10 +5414,12 @@ TESTS = [
     {"name": "raw HID GET_ID",                  "fn": test_get_id},
     {"name": "font-pack version block (v6)",     "fn": test_fontpack_version_block, "min_protocol": 6},
     {"name": "get current language",            "fn": test_get_lang},
-    # cmd 8 retiring + the packed list (cmd 27) only exist on protocol v2+; on a
+    # cmd 8 retiring + the language list only exist on protocol v2+; on a
     # pre-v2 board these SKIP instead of failing the run (see skip_reason).
     {"name": "legacy ASCII lang list NACKs (retired)", "fn": test_legacy_lang_list_nacked, "min_protocol": 2},
-    {"name": "enumerate language list (packed, v2)", "fn": test_enumerate_languages_packed, "min_protocol": 2},
+    {"name": "enumerate language list (v2)",    "fn": test_enumerate_languages, "min_protocol": 2},
+    {"name": "packed lang list NACKs (retired, v59)", "fn": test_packed_lang_list_nacked,
+     "min_protocol": PACKED_LIST_RETIRED_PROTOCOL},
     {"name": "language set (cmd 53, v46)",      "fn": test_lang_set, "min_protocol": LANG_SET_MIN_PROTOCOL},
     {"name": "language tags (cmd 53, v47)",     "fn": test_lang_tags, "min_protocol": LANG_TAGS_MIN_PROTOCOL},
     {"name": "regional flags (cmd 54, v50)",    "fn": test_regional_flags,
@@ -5447,7 +5494,7 @@ TESTS = [
     {"name": "idle engages + Eden screensaver keeps HID alive (cmd 15/28)",
      "fn": test_idle_eden_screensaver, "min_protocol": 4, "min_fw": EDEN_MIN_FW,
      "needs_console": True, "tier": TIER_EXTENDED},
-    # picks a second language from the packed list (cmd 27) — protocol v2+ only.
+    # picks a second language from the language list — protocol v2+ only.
     {"name": "language round-trip",             "fn": test_language_round_trip, "min_protocol": 2},
     # Writes a user language slot to flash and switches the language: after the plain
     # language round-trip, with the other tests that change the language.
