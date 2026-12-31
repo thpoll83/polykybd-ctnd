@@ -40,7 +40,11 @@ class TagFitsCodeTest(unittest.TestCase):
                           ("sat-Deva-IN", "jhIN"), ("ks-Deva-IN", "jkIN"),
                           ("sd-Deva-IN", "sdIN"), ("mni-Beng-IN", "mbIN"),
                           ("gag-MD", "gzMD"), ("rsk-RS", "ryRS"), ("sgs-LT", "zmLT"),
-                          ("eo-XW", "eoXW")):
+                          ("eo-XW", "eoXW"),
+                          # Language set 17
+                          ("bug-ID", "buID"), ("rej-ID", "rjID"), ("fil-Tglg-PH", "fbPH"),
+                          ("mid-IQ", "mdIQ"), ("so-Osma-SO", "oySO"), ("mnc-CN", "mzCN"),
+                          ("sjo-CN", "xbCN"), ("xal-Mong-CN", "oiCN")):
             self.assertTrue(_tag_fits_code(tag, code), f"{tag} {code}")
 
     def test_tags_that_do_not_fit(self):
