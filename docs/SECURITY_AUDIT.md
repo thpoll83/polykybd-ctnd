@@ -12,7 +12,7 @@ them. That scan also reached a **fifth** repo the ID scheme did not cover
 (`Adafruit-GFX-Library`); tracked under `SCAN-1` rather than a new prefix, since the
 finding was in an accidentally-committed build directory rather than in our code.
 
-**2026-12-18**: HOST-10 raised by CodeQL on host#1215 (exponential bind regex in the niri config reader), and a second part by CodeRabbit on ctnd#219 (quadratic block-comment strip in the same reader); both fixed in host#1215 before merge. **2026-12-17**: SCAN-8 re-checked after Dependabot alert 13 (critical, `vite` dev-server code execution): same verdict, not in CI or the firmware; a local `qmk docs` run is now exposed to code execution, not only file reads. **2026-12-06**: SCAN-8, ten Dependabot alerts on upstream QMK's docs generator in
+**2026-12-31**: FW-14, two CodeRabbit concerns on qmk#620 about typed text that reaches another window: one fixed on that branch, one accepted. **2026-12-18**: HOST-10 raised by CodeQL on host#1215 (exponential bind regex in the niri config reader), and a second part by CodeRabbit on ctnd#219 (quadratic block-comment strip in the same reader); both fixed in host#1215 before merge. **2026-12-17**: SCAN-8 re-checked after Dependabot alert 13 (critical, `vite` dev-server code execution): same verdict, not in CI or the firmware; a local `qmk docs` run is now exposed to code execution, not only file reads. **2026-12-06**: SCAN-8, ten Dependabot alerts on upstream QMK's docs generator in
 qmk_firmware (not in CI or the firmware; the `vite` alerts apply only to a local `qmk docs` run, accepted), and SCAN-9, a low
 Dependabot alert on `minimatch` in the VS Code extension's packaging tool (dev-only,
 lock file updated in host#1115). **2026-12-03**: SCAN-7, a Sourcery `defusedxml` finding on the rig-hat fab export
@@ -59,6 +59,7 @@ signing the firmware image alone was not enough.**
 | FW-11 | Font-pack (`.plyf`) glyph offset unvalidated — persistent HardFault DoS from an unsigned resource | qmk | ✅ fixed (offset alignment + extent checks) |
 | FW-12 | Bulk pipe (CDC) frame parser: bounds of the one buffer; FW_CHUNK writes staging | qmk | ✅ checked, not vulnerable (same gate as HID's FW_UP_CHUNK) |
 | FW-13 | Split-link slave `set_buffer` trusted the peer's `size` byte — read past the 36-byte frame into the keymap | qmk | ✅ fixed (qmk#479) |
+| FW-14 | 2026-12-31 CodeRabbit on qmk#620 (Japanese kana typed by the keyboard), two concerns about text that reaches another window. (1) A change of the typing mode or the language typed the unfinished kana or Hangul into the window with the focus. (2) Text that Enter ended goes out one character at a time, about 60 ms each (calculated), so a click on another window sends the rest there | qmk | (1) 🟡 fixed on the branch of qmk#620 (`c825a468`), not merged yet: a switch forgets the unfinished text. (2) 🟡 accepted by the maintainer and documented (`docs/features/user-languages.md` → *Japanese kana*): the keyboard cannot know which window has the focus |
 | HOST-1 | Legacy plaintext window relay on by default | host | ✅ fixed (PR #133) |
 | HOST-2 | Confirmation polling holds `worker.exclusive()` for up to 75 s | host | 🟡 accepted + documented |
 | HOST-3 | Usage telemetry: new outbound surface, unauthenticated collector, on by default | host | 🟡 accepted + documented |
