@@ -926,7 +926,7 @@ def _lang_tag(raw9: bytes):
 SECOND_LAYOUT_LANG = {"rl": "sr", "tf": "tr", "bp": "bg", "gp": "el", "il": "iu", "jw": "jv",
                       "uc": "uz", "ac": "az", "bc": "bs", "mj": "ms", "jk": "ks",
                       "oy": "so", "nt": "iu", "nk": "iu", "cx": "cv", "bl": "be", "pe": "id",
-                      "gc": "ga"}
+                      "gc": "ga", "cl": "cu", "rv": "hu", "gk": "ka", "mv": "mr", "vq": "sq"}
 
 
 def _tag_fits_code(tag: str, code: str) -> bool:

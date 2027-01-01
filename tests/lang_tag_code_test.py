@@ -51,7 +51,11 @@ class TagFitsCodeTest(unittest.TestCase):
                           ("ats-US", "axUS"), ("cst-US", "ohUS"), ("hch-MX", "wxMX"),
                           ("lld-IT", "ldIT"), ("ovd-SE", "ovSE"), ("crh-RO", "ctRO"),
                           ("fox-TW", "fxTW"), ("xsy-TW", "xsTW"), ("cv-Latn-RU", "cxRU"),
-                          ("be-Latn-BY", "blBY"), ("id-Arab-ID", "peID"), ("ga-Latg-IE", "gcIE")):
+                          ("be-Latn-BY", "blBY"), ("id-Arab-ID", "peID"), ("ga-Latg-IE", "gcIE"),
+                          ("cu-RU", "cuRU"), ("cu-Glag-BG", "clBG"), ("cop-EG", "cpEG"),
+                          ("ota-TR", "otTR"), ("ae-IR", "aeIR"), ("otk-MN", "okMN"),
+                          ("hu-Hung-HU", "rvHU"), ("ett-IT", "ecIT"), ("ka-Geok-GE", "gkGE"),
+                          ("lzh-Phag-CN", "pgCN"), ("mr-Modi-IN", "mvIN"), ("sq-Vith-AL", "vqAL")):
             self.assertTrue(_tag_fits_code(tag, code), f"{tag} {code}")
 
     def test_tags_that_do_not_fit(self):
